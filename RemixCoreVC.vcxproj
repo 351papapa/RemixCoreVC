@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup Label="ProjectConfigurations"><ProjectConfiguration Include="Release GTA-VC|Win32"><Configuration>Release GTA-VC</Configuration><Platform>Win32</Platform></ProjectConfiguration></ItemGroup>
+  <PropertyGroup Label="Globals"><ProjectGuid>{B2C9F0E9-8AFB-46AF-9BA9-4E6E50C5F7F4}</ProjectGuid><Keyword>Win32Proj</Keyword><RootNamespace>RemixCoreVC</RootNamespace><WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion></PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release GTA-VC|Win32'" Label="Configuration"><ConfigurationType>DynamicLibrary</ConfigurationType><UseDebugLibraries>false</UseDebugLibraries><CharacterSet>MultiByte</CharacterSet><PlatformToolset>v145</PlatformToolset><WholeProgramOptimization>true</WholeProgramOptimization></PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <PropertyGroup Label="UserMacros" />
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release GTA-VC|Win32'"><OutDir>$(ProjectDir)bin\GTA-VC\Release\</OutDir><IntDir>$(ProjectDir)obj\GTA-VC\Release\</IntDir><TargetName>RemixCoreVC</TargetName><TargetExt>.asi</TargetExt></PropertyGroup>
+  <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release GTA-VC|Win32'"><ClCompile><PrecompiledHeader>NotUsing</PrecompiledHeader><WarningLevel>Level3</WarningLevel><PreprocessorDefinitions>_CRT_NON_CONFORMING_SWPRINTFS;TARGET_NAME=R&quot;($(TargetName))&quot;;GTAVC;GTAGAME_NAME=&quot;Vice City&quot;;GTAGAME_ABBR=&quot;VC&quot;;GTAGAME_ABBRLOW=&quot;vc&quot;;GTAGAME_PROTAGONISTNAME=&quot;Tommy&quot;;GTAGAME_CITYNAME=&quot;Vice City&quot;;PLUGIN_SGV_10EN;RW;_CRT_SECURE_NO_WARNINGS;%(PreprocessorDefinitions)</PreprocessorDefinitions><AdditionalIncludeDirectories>$(ProjectDir);$(ProjectDir)include;$(ProjectDir)include\rtxsphere;$(ProjectDir)include\waterlab;$(ProjectDir)include\remixapi;$(ProjectDir)include\remix;$(PLUGIN_SDK_DIR)\Plugin_VC;$(PLUGIN_SDK_DIR)\Plugin_VC\game_vc;$(PLUGIN_SDK_DIR)\Plugin_VC\game_vc\enums;$(PLUGIN_SDK_DIR)\Plugin_VC\game_vc\rw;$(PLUGIN_SDK_DIR)\shared;$(PLUGIN_SDK_DIR)\shared\game;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories><DebugInformationFormat>ProgramDatabase</DebugInformationFormat><Optimization>Full</Optimization><FunctionLevelLinking>true</FunctionLevelLinking><IntrinsicFunctions>true</IntrinsicFunctions><RuntimeLibrary>MultiThreaded</RuntimeLibrary><MultiProcessorCompilation>true</MultiProcessorCompilation><AdditionalOptions>/sdl- /std:c++latest /utf-8 %(AdditionalOptions)</AdditionalOptions><LanguageStandard>stdcpplatest</LanguageStandard></ClCompile><Link><SubSystem>Windows</SubSystem><GenerateDebugInformation>true</GenerateDebugInformation><EnableCOMDATFolding>true</EnableCOMDATFolding><OptimizeReferences>true</OptimizeReferences><LinkTimeCodeGeneration>UseLinkTimeCodeGeneration</LinkTimeCodeGeneration><AdditionalDependencies>plugin_vc.lib;windowscodecs.lib;ole32.lib;%(AdditionalDependencies)</AdditionalDependencies><AdditionalLibraryDirectories>$(PLUGIN_SDK_DIR)\output\lib;$(DXSDK_DIR)\Lib\x86;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories><OutputFile>$(OutDir)RemixCoreVC.asi</OutputFile></Link></ItemDefinitionGroup>
+  <ItemGroup>
+    <ClCompile Include="source\host_lifecycle.cpp" />
+    <ClCompile Include="source\rtx_lights_module.cpp" />
+    <ClCompile Include="source\StadiumLed.cpp" />
+    <ClCompile Include="source\CityLights.cpp" />
+    <ClCompile Include="source\CoronaBoard.cpp" /><ClCompile Include="source\EmissiveControl.cpp" /><ClCompile Include="source\IniConfig.cpp" /><ClCompile Include="source\LightCulling.cpp" /><ClCompile Include="source\LightRayOcclusion.cpp" /><ClCompile Include="source\PreloadLOD.cpp" /><ClCompile Include="source\RemixLights.cpp" /><ClCompile Include="source\RoughnessControl.cpp" /><ClCompile Include="source\Utils.cpp" /><ClCompile Include="source\WeatherBridge.cpp" /><ClCompile Include="source\WetTagProbe.cpp" />
+    <ClCompile Include="source\veh_lights_module.cpp" />
+    <ClCompile Include="source\colorfix.cpp" /><ClCompile Include="source\skybox.cpp" /><ClCompile Include="source\SkyBrightness.cpp" /><ClCompile Include="source\SunMoon.cpp" />
+    <ClCompile Include="source\water_lab_module.cpp" /><ClCompile Include="vendor\xxhash\xxhash.c" />
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="include\StadiumLed.h" />
+    <ClInclude Include="include\LightSourceLog.h" />
+    <ClInclude Include="include\LightSourceLog.inc" />
+  </ItemGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+</Project>

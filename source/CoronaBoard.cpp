@@ -1,0 +1,1362 @@
+#include "CoronaBoard.h"
+#include "CoronaBoardMath.h"
+
+#include <windows.h>
+
+#include "Config.h"
+#include "CDraw.h"
+#include "CScene.h"
+#include "RemixLights.h"
+#include "GameLogPath.h"
+
+#include "rw/rwcore.h"
+#include "remix/remix_c.h"
+
+#include <cstdio>
+#include <cmath>
+
+// NOTE: this file is compiled in the project's MBCS (GBK/936) code page, so the
+// source is kept pure ASCII on purpose: a stray multi-byte sequence in a comment
+// can swallow the following line. Do not add non-ASCII text here.
+//
+// Also note <minwindef.h> defines near and far as empty macros, so no identifier
+// in this file may start with either word, and neither may be #undef'd (that
+// breaks wincodec.h and friends).
+
+namespace coronaboard {
+
+// Upper bound on boards submitted in one frame. The list is filled first-come-
+// first-served, so an undersized cap does not drop a few: it drops whatever
+// happened to be pushed last, which is why the producer applies the same distance
+// gate before pushing (see CoronaBoard.h).
+//
+// Measured history, which is why this is now sized for the whole corpus rather
+// than for a guess: 512 boards gave dropped=7545581 with boards=0 drawn; 1024 gave
+// dropped=1544711; 2048 still gave dropped=1292367 once the group filter stopped
+// blocking 3346 lamp rows. 4096 leaves headroom, and the largest index
+// (4096*4-1 = 16383) still fits RwImVertexIndex.
+static const int kMaxBoards = 4096;
+
+// Fallback corona image for lamp-database boards. VCLodLights.dat carries no
+// per-lamp texture, so all city lamps share this one: index 1 of gpCoronaTexture
+// is "corona", the plain round glow the game uses for ordinary coronas.
+static const int kCoronaTextureAddress = 0x695538;
+static const int kFallbackCoronaIndex = 1;
+
+static RwTexture* FallbackCoronaTexture()
+{
+    __try {
+        RwTexture** gp = (RwTexture**)kCoronaTextureAddress;
+        return gp[kFallbackCoronaIndex];
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return nullptr;
+    }
+}
+
+// ============================================================
+// Per-frame board list.
+//
+// Filled by CityLights through PushLamp(), once per frame, immediately before it
+// emits the matching RTX light. There used to be a second input here fed by the
+// legacy 2DFX sprite capture; it was removed because that path cannot see the city
+// lamp coronas (see CoronaBoard.h) and, worse, its records carried no position or
+// colour, so any sprite draw would have injected zero-valued boards at the world
+// origin and eaten the board budget.
+// ============================================================
+static LampRecord g_lamps[kMaxBoards];
+static int g_lampCount = 0;
+static unsigned int g_diagPushed = 0;
+static unsigned int g_diagDropped = 0;
+static unsigned int g_diagBeginCalls = 0;
+
+// The position-based de-duplication ring that used to live here was removed; see
+// the note in PushLampAt. These are the remaining rejection counters.
+static unsigned int g_diagGated = 0;
+static unsigned int g_diagSection = 0;     // rejected by the Sections list
+static unsigned int g_diagDuplicate = 0;   // skipped as a provider duplicate
+
+// Which producer supplied the boards, for attribution in the diagnostic line.
+static unsigned int g_srcPushed[kSrcCount] = { 0 };
+static unsigned int g_srcDrawn[kSrcCount] = { 0 };
+// What the im3d path actually bound as the corona image. A null texture or raster
+// means the boards draw untextured, which reads as a solid-colour card.
+static bool g_texOk = false;
+
+static int g_texW = 0, g_texH = 0, g_texDepth = 0;
+
+void BeginLamps()
+{
+    ++g_diagBeginCalls;
+    g_lampCount = 0;
+}
+
+void PushLamp(const LampRecord& rec)
+{
+    ++g_diagPushed;
+    if (g_lampCount < kMaxBoards)
+        g_lamps[g_lampCount++] = rec;
+    else
+        ++g_diagDropped;
+}
+
+// Config lives further down (it needs windows.h for the INI calls), but the push
+// entry point above it needs the parsed limits, so it is forward declared here.
+struct BoardConfig;
+static BoardConfig& Cfg();
+static void LoadConfig();
+
+
+// Called by the producer at the end of its frame, so the count can be observed
+// on the producer side too. If PushLamp ran and this reads non-zero while
+// Render() reads zero, something clears the list in between.
+void DiagProducerFrame()
+{
+    static unsigned int lastLog = 0;
+    static unsigned int prevPushed = 0;
+    static unsigned int prevBegin = 0;
+    static unsigned int prevGated = 0;
+    static unsigned int prevSection = 0;
+    static unsigned int prevDuplicate = 0;
+    const unsigned int now = GetTickCount();
+    if (now - lastLog < 4000) return;
+    lastLog = now;
+
+    char dbg[256];
+    _snprintf_s(dbg, sizeof(dbg), _TRUNCATE,
+        "[CoronaBoard] producer begin=%u pushed=%u gated=%u sec=%u dup=%u | countNow=%d dropped=%u",
+        g_diagBeginCalls - prevBegin, g_diagPushed - prevPushed,
+        g_diagGated - prevGated, g_diagSection - prevSection, g_diagDuplicate - prevDuplicate,
+        g_lampCount, g_diagDropped);
+    OutputDebugStringA(dbg);
+    FILE* cbLog = fopen(GameLogPath("CoronaBoard.log"), "a");
+    if (cbLog) { fprintf(cbLog, "%s\n", dbg); fclose(cbLog); }
+    prevBegin = g_diagBeginCalls;
+    prevPushed = g_diagPushed;
+    prevGated = g_diagGated;
+    prevSection = g_diagSection;
+    prevDuplicate = g_diagDuplicate;
+}
+
+// ---- diagnostics ----
+static unsigned int g_diagSpriteCalls = 0;
+static unsigned int g_diagSpritePending = 0;
+static unsigned int g_diagSpriteFrom2DFX = 0;
+static unsigned int g_diagSpritePrev[3] = { 0, 0, 0 };
+
+// Render() path accounting. Every early return has its own counter so a single
+// run shows exactly which guard stopped the boards, instead of leaving a silent
+// empty frame. Reported by DiagRenderPath().
+enum {
+    kExitDisabled = 0,
+    kExitNoLamps,
+    kExitNoCamera,
+    kExitNoFrame,
+    kExitNoMatrix,
+    kExitBadBasis,
+    kExitBadFov,
+    kExitReached,        // ran to the end and reported
+    kExitCount
+};
+static unsigned int g_diagEnter = 0;
+static unsigned int g_diagExit[kExitCount] = { 0 };
+
+void DiagRenderPath()
+{
+    static unsigned int lastLog = 0;
+    static unsigned int prevEnter = 0;
+    static unsigned int prevExit[kExitCount] = { 0 };
+
+    const unsigned int now = GetTickCount();
+    if (now - lastLog < 4000) return;
+    lastLog = now;
+
+    char dbg[320];
+    _snprintf_s(dbg, sizeof(dbg), _TRUNCATE,
+        "[CoronaBoard] path enter=%u disabled=%u noLamps=%u noCam=%u noFrame=%u noMat=%u badBasis=%u badFov=%u ok=%u lamps=%d cam=%d",
+        g_diagEnter - prevEnter,
+        g_diagExit[kExitDisabled] - prevExit[kExitDisabled],
+        g_diagExit[kExitNoLamps] - prevExit[kExitNoLamps],
+        g_diagExit[kExitNoCamera] - prevExit[kExitNoCamera],
+        g_diagExit[kExitNoFrame] - prevExit[kExitNoFrame],
+        g_diagExit[kExitNoMatrix] - prevExit[kExitNoMatrix],
+        g_diagExit[kExitBadBasis] - prevExit[kExitBadBasis],
+        g_diagExit[kExitBadFov] - prevExit[kExitBadFov],
+        g_diagExit[kExitReached] - prevExit[kExitReached],
+        g_lampCount,
+        Scene.m_pCamera ? 1 : 0);
+    OutputDebugStringA(dbg);
+    FILE* cbLog = fopen(GameLogPath("CoronaBoard.log"), "a");
+    if (cbLog) { fprintf(cbLog, "%s\n", dbg); fclose(cbLog); }
+
+    prevEnter = g_diagEnter;
+    for (int i = 0; i < kExitCount; i++) prevExit[i] = g_diagExit[i];
+}
+
+void DiagSpriteCall(bool pendingCapture)
+{
+    ++g_diagSpriteCalls;
+    if (pendingCapture) ++g_diagSpritePending;
+}
+
+// ============================================================
+// Config: [CoronaBoard] in VCRTXRemix\RTXLights.ini
+// ============================================================
+struct BoardConfig {
+    bool  enabled = false;
+    float dIn0 = 40.0f;     // <= this distance: fully invisible
+    float dIn1 = 80.0f;     // >= this distance: fade-in complete (full)
+    float dOut0 = 400.0f;   // <= this distance: stays at full brightness
+    float dOut1 = 700.0f;   // >= this distance: fully gone
+    float dMax = 900.0f;    // hard distance cut (0 = use dOut1)
+    float szScale = 1.0f;   // world size multiplier
+    float minHalf = 0.02f;  // world-unit floor, avoids degenerate quads
+    float maxHalf = 12.0f;  // world-unit ceiling on the grown board half size
+    // Board half height as a fraction of the half-view height at that distance.
+    // 0.02 means the glow spans about 4% of the screen height, at any distance.
+    float angSize = 0.02f;
+    // Distant-corona size growth, ported from Project2DFX (LODLights.ixx:856-857).
+    // 1.0 disables it and gives a constant on-screen size.
+    float growStart = 260.0f;
+    float growEnd = 1000.0f;
+    float growMax = 4.0f;
+    // Which lamp groups may NOT draw a board. Empty = every group draws. The DAT mixes
+    // street lamps with traffic signals, billboards, floodlights and interior
+    // lights in one format, and drawing all of them is not what was asked for.
+    char sections[512] = { 0 };
+    // The DAT marks rows with "# @2dfx". That marks them as part of the
+    // Project2DFX effect family, NOT as something already drawn: on this install
+    // Project2DFX's own corona pool is empty (VCLodLights.ini has
+    // MaxNumberOfLodLights=0), so nothing else renders them.
+    //
+    // Measured: 1071 of the 1283 street-lamp rows carry the marker, against 212
+    // without. Skipping them removes 83% of the street lamps and is why the lamps
+    // were invisible. Kept as a switch only because an install that does run
+    // Project2DFX's own pool would otherwise double up.
+    bool skipProviderDuplicates = false;
+    // Diagnostic: export the bound vanilla raster to VCRTXRemix\Textures\corona_vanilla.dds.
+    bool dumpTexture = false;
+    unsigned char alphaBase = 255;
+    // Overall glow brightness, applied on top of the distance band. The im3d
+    // backend has no emissive material to scale (that is Backend=1's
+    // EmissiveIntensity), so without this it has no intensity control at all:
+    // its brightness comes from the vertex colour, which was only ever the fade.
+    float brightness = 1.0f;
+
+    // Backend: 0 = im3d raster only (stock-like look, proven path),
+    //          1 = Remix API mesh + emissive material (ray-traced, reflections).
+    int   backend = 0;
+    // Emissive strength for Backend=1, multiplied by Brightness.
+    //
+    // The chain is emissive = emissiveColorConstant * emissiveTexture.rgb * intensity,
+    // and the exported texture's rgb IS the glow mask (255 at the centre, 0 at the
+    // edge), so the mask supplies the falloff and this only sets the level.
+    //
+    // 1.0 is the ceiling that keeps the brightest possible lamp from clipping: a lamp
+    // with max channel 255 gives 1.0 * 1.0 * 1.0. The value used to be 6.0, which put
+    // the core at 6x white; anything that overexposed reads as a hard-edged disc,
+    // because the saturated core swallows the falloff and bloom spreads what is left.
+    float emissiveIntensity = 0.4f;
+    // Diagnostic switch for Backend=1: when off, the material references no texture
+    // at all, so anything still drawn comes from the constants alone. Comparing a run
+    // with this on and off separates "the texture is not being sampled" from "the
+    // texture is sampled but something else dominates", which cannot be told apart
+    // from the picture alone.
+    bool useTexture = true;
+    // Optional emissive texture. Empty or missing -> procedural emissive
+    // constant, so the feature works without shipping a new DDS asset.
+    wchar_t texturePath[MAX_PATH] = { 0 };
+};
+
+static BoardConfig g_cfg;
+static BoardConfig& Cfg() { return g_cfg; }
+static bool g_cfgLoaded = false;
+
+static void LoadConfig()
+{
+    if (g_cfgLoaded) return;
+    g_cfgLoaded = true;
+
+    char dllPath[MAX_PATH] = { 0 };
+    HMODULE hMod = GetModuleHandleA("RTXLights.asi");
+    if (!hMod) hMod = GetModuleHandleA("RTXLights.dll");
+    if (hMod) GetModuleFileNameA(hMod, dllPath, MAX_PATH);
+    char* slash = strrchr(dllPath, '\\');
+    if (slash) *(slash + 1) = '\0'; else dllPath[0] = '\0';
+
+    char iniPath[MAX_PATH];
+    _snprintf_s(iniPath, sizeof(iniPath), _TRUNCATE,
+        "%sVCRTXRemix\\RTXLights.ini", dllPath);
+
+    auto readCfg = [&](const char* key, float def) -> float {
+        char buf[64], defStr[32];
+        _snprintf_s(defStr, sizeof(defStr), _TRUNCATE, "%g", def);
+        GetPrivateProfileStringA("CoronaBoard", key, defStr, buf, sizeof(buf), iniPath);
+        return (float)atof(buf);
+    };
+
+    g_cfg.enabled   = GetPrivateProfileIntA("CoronaBoard", "Enable", 0, iniPath) != 0;
+    g_cfg.dIn0      = readCfg("NearFadeEnd", g_cfg.dIn0);
+    g_cfg.dIn1      = readCfg("NearFadeStart", g_cfg.dIn1);
+    g_cfg.dOut0     = readCfg("FarFadeStart", g_cfg.dOut0);
+    g_cfg.dOut1     = readCfg("FarFadeEnd", g_cfg.dOut1);
+    g_cfg.dMax      = readCfg("MaxDist", g_cfg.dMax);
+    g_cfg.szScale   = readCfg("SizeScale", g_cfg.szScale);
+    g_cfg.minHalf   = readCfg("MinHalfHeight", g_cfg.minHalf);
+    g_cfg.maxHalf   = readCfg("MaxHalfHeight", g_cfg.maxHalf);
+    g_cfg.brightness = readCfg("Brightness", g_cfg.brightness);
+    g_cfg.useTexture =
+        GetPrivateProfileIntA("CoronaBoard", "UseTexture", 1, iniPath) != 0;
+    g_cfg.dumpTexture =
+        GetPrivateProfileIntA("CoronaBoard", "DumpTexture", 0, iniPath) != 0;
+    g_cfg.angSize   = readCfg("AngularSize", g_cfg.angSize);
+    g_cfg.growStart = readCfg("GrowStart", g_cfg.growStart);
+    g_cfg.growEnd   = readCfg("GrowEnd", g_cfg.growEnd);
+    g_cfg.growMax   = readCfg("GrowMax", g_cfg.growMax);
+    g_cfg.skipProviderDuplicates =
+        GetPrivateProfileIntA("CoronaBoard", "SkipProviderDuplicates", 0, iniPath) != 0;
+    GetPrivateProfileStringA("CoronaBoard", "Sections",
+        "MTraffic,BillBd",
+        g_cfg.sections, sizeof(g_cfg.sections), iniPath);
+    g_cfg.backend   = GetPrivateProfileIntA("CoronaBoard", "Backend", 0, iniPath);
+
+    {
+        char tex[64] = { 0 };
+        GetPrivateProfileStringA("CoronaBoard", "EmissiveTexture", "",
+            tex, sizeof(tex), iniPath);
+        // Relative paths resolve against the game root (the directory holding
+        // gta-vc.exe), which is what the rest of the plugin already assumes.
+        if (tex[0]) {
+            MultiByteToWideChar(CP_ACP, 0, tex, -1, g_cfg.texturePath, MAX_PATH);
+        }
+        g_cfg.emissiveIntensity = readCfg("EmissiveIntensity", g_cfg.emissiveIntensity);
+        if (g_cfg.emissiveIntensity < 0.f) g_cfg.emissiveIntensity = 0.f;
+        if (g_cfg.backend != 1) g_cfg.backend = 0;
+    }
+
+    // Sanity: dIn0 <= dIn1 <= dOut0 < dOut1. Shared with the offline test so the
+    // tested clamping is the clamping that ships.
+    BandConfig band{ g_cfg.dIn0, g_cfg.dIn1, g_cfg.dOut0, g_cfg.dOut1,
+                     g_cfg.dMax, g_cfg.szScale, g_cfg.minHalf };
+    SanitizeBand(band);
+    g_cfg.dIn0 = band.inEnd;
+    g_cfg.dIn1 = band.inStart;
+    g_cfg.dOut0 = band.outStart;
+    g_cfg.dOut1 = band.outEnd;
+    g_cfg.dMax = band.maxDist;
+    g_cfg.szScale = band.sizeScale;
+    g_cfg.minHalf = band.minHalf;
+    if (!(g_cfg.brightness >= 0.f)) g_cfg.brightness = 1.0f;
+    if (g_cfg.brightness > 8.f) g_cfg.brightness = 8.f;
+    if (!(g_cfg.angSize > 0.f)) g_cfg.angSize = 0.02f;
+    if (g_cfg.angSize > 1.f) g_cfg.angSize = 1.f;
+    if (!(g_cfg.growMax >= 1.f)) g_cfg.growMax = 1.f;
+    if (g_cfg.growMax > 16.f) g_cfg.growMax = 16.f;
+    if (!(g_cfg.growEnd > g_cfg.growStart)) g_cfg.growEnd = g_cfg.growStart + 1.f;
+    if (g_cfg.emissiveIntensity < 0.f) g_cfg.emissiveIntensity = 0.f;
+    if (g_cfg.backend != 1) g_cfg.backend = 0;
+
+    char dbg[256];
+    _snprintf_s(dbg, sizeof(dbg), _TRUNCATE,
+        "[CoronaBoard] cfg enable=%d fadeIn=%.1f..%.1f fadeOut=%.1f..%.1f dMax=%.1f sizeScale=%.3f angSize=%.4f backend=%d",
+        (int)g_cfg.enabled, g_cfg.dIn0, g_cfg.dIn1,
+        g_cfg.dOut0, g_cfg.dOut1, g_cfg.dMax, g_cfg.szScale,
+        g_cfg.angSize, g_cfg.backend);
+    OutputDebugStringA(dbg);
+    FILE* cbLog = fopen(GameLogPath("CoronaBoard.log"), "a");
+    if (cbLog) { fprintf(cbLog, "%s\n", dbg); fclose(cbLog); }
+}
+
+bool Enabled() { LoadConfig(); return g_cfg.enabled; }
+
+// ============================================================
+// Vanilla texture export (diagnostic, off by default)
+// ============================================================
+// Purpose: the mesh backend cannot sample the game's texture dictionary, because
+// remixapi_MaterialInfo references texture *files*. This writes the raster the im3d
+// backend already binds, so both backends can show the same artwork.
+//
+// The dimensions come from RwRasterGetWidth/Height/Depth, never from struct fields:
+// on this build the SDK header's RwRaster layout does not match the runtime object
+// (raster->width read 1841271152 and raster->cFormat read 0 on a texture that binds
+// and draws correctly). An earlier version of this code read those fields and could
+// therefore never have produced a usable file; that version was deleted, and this
+// one is built on the accessors instead.
+//
+// The channel layout cannot be read from any accessor, so it is decided by test:
+// whatever 16-bit layout makes the alpha channel look like a radial glow is the
+// right one. A wrong layout gives noise, which does not pass.
+static void WriteDdsBgra(const wchar_t* path, int w, int h, const unsigned char* bgra)
+{
+    HANDLE f = CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return;
+
+    const unsigned int pitch = (unsigned int)w * 4u;
+    unsigned char hdr[128];
+    memset(hdr, 0, sizeof(hdr));
+    memcpy(hdr, "DDS ", 4);
+    auto put = [&](int off, unsigned int v) {
+        hdr[off] = (unsigned char)(v & 0xFF);
+        hdr[off + 1] = (unsigned char)((v >> 8) & 0xFF);
+        hdr[off + 2] = (unsigned char)((v >> 16) & 0xFF);
+        hdr[off + 3] = (unsigned char)((v >> 24) & 0xFF);
+    };
+    put(4, 124);
+    // DDSD_CAPS | DDSD_HEIGHT | DDSD_WIDTH | DDSD_PIXELFORMAT | DDSD_PITCH.
+    //
+    // This used to set DDSD_LINEARSIZE (0x80000) instead of DDSD_PITCH (0x8).
+    // LINEARSIZE means "dwPitchOrLinearSize is the total size of the top level" and
+    // belongs to block-compressed formats; for an uncompressed BGRA8 surface the
+    // loader is told to treat the data as compressed, so the surface comes back
+    // wrong. The textures this project already ships and that render correctly
+    // (vc_muzzle.dds, vc_sparks.dds) both set PITCH and neither sets LINEARSIZE,
+    // which is how the difference was found.
+    put(8, 0x1 | 0x2 | 0x4 | 0x1000 | 0x8);
+    put(12, (unsigned)h); put(16, (unsigned)w); put(20, pitch);
+    put(76, 32); put(80, 0x40 | 0x1); put(88, 32);
+    put(92, 0x00FF0000); put(96, 0x0000FF00);
+    put(100, 0x000000FF); put(104, 0xFF000000);
+    put(108, 0x1000);
+
+    DWORD wrote = 0;
+    WriteFile(f, hdr, sizeof(hdr), &wrote, nullptr);
+    // RenderWare rasters are bottom-up; DDS is top-down.
+    for (int y = h - 1; y >= 0; y--) {
+        WriteFile(f, bgra + (size_t)y * pitch, pitch, &wrote, nullptr);
+    }
+    CloseHandle(f);
+}
+
+// Decodes one 16-bit pixel under a candidate layout into BGRA.
+// kind: 0 = 4444, 1 = 1555, 2 = 565.
+static void Decode16(unsigned int v, int kind, unsigned char* dst)
+{
+    if (kind == 2) {   // 565: no alpha
+        const unsigned int r = (v >> 11) & 0x1F, g = (v >> 5) & 0x3F, b = v & 0x1F;
+        dst[0] = (unsigned char)((b << 3) | (b >> 2));
+        dst[1] = (unsigned char)((g << 2) | (g >> 4));
+        dst[2] = (unsigned char)((r << 3) | (r >> 2));
+        dst[3] = 255;
+    } else if (kind == 1) {  // 1555
+        dst[0] = (unsigned char)((v & 0x1F) * 255 / 31);
+        dst[1] = (unsigned char)(((v >> 5) & 0x1F) * 255 / 31);
+        dst[2] = (unsigned char)(((v >> 10) & 0x1F) * 255 / 31);
+        dst[3] = (v & 0x8000) ? 255 : 0;
+    } else {                 // 4444
+        dst[0] = (unsigned char)((v & 0x0F) * 17);
+        dst[1] = (unsigned char)(((v >> 4) & 0x0F) * 17);
+        dst[2] = (unsigned char)(((v >> 8) & 0x0F) * 17);
+        dst[3] = (unsigned char)(((v >> 12) & 0x0F) * 17);
+    }
+}
+
+// Scores how much a decode looks like a glow: alpha high in the middle, low at the
+// edges, averaged over four radial spokes so a single stray pixel cannot decide it.
+static int GlowScore(const unsigned char* bgra, int w, int h, int kind,
+    const unsigned char* raw, int stride)
+{
+    if (kind == 3) {   // 8888: alpha is already a byte
+        (void)bgra;
+        long sum = 0; int n = 0;
+        const int steps = 16;
+        for (int dir = 0; dir < 4; dir++) {
+            for (int k = 0; k < steps; k++) {
+                const int t = k * (w / 2 - 1) / (steps - 1 ? steps - 1 : 1);
+                const int x = dir & 1 ? w / 2 + t : w / 2 - t;
+                const int y = dir & 2 ? h / 2 + t : h / 2 - t;
+                if (x < 0 || y < 0 || x >= w || y >= h) continue;
+                sum += raw[(size_t)y * stride + (size_t)x * 4 + 3];
+                n++;
+            }
+        }
+        return n ? (int)(sum / n) : 0;
+    }
+    // For the 16-bit kinds the score is the spread between the centre alpha and the
+    // mean of the outermost ring, which a wrong layout makes near zero.
+    auto alphaAt = [&](int x, int y) -> int {
+        if (x < 0 || y < 0 || x >= w || y >= h) return 0;
+        const unsigned int v = (unsigned int)raw[(size_t)y * stride + (size_t)x * 2]
+            | ((unsigned int)raw[(size_t)y * stride + (size_t)x * 2 + 1] << 8);
+        unsigned char px[4];
+        Decode16(v, kind, px);
+        return px[3];
+    };
+    int centre = 0, corner = 0, cn = 0;
+    for (int dy = -1; dy <= 1; dy++)
+        for (int dx = -1; dx <= 1; dx++)
+            centre += alphaAt(w / 2 + dx, h / 2 + dy);
+    centre /= 9;
+    corner += alphaAt(0, 0); corner += alphaAt(w - 1, 0);
+    corner += alphaAt(0, h - 1); corner += alphaAt(w - 1, h - 1);
+    corner /= 4; cn = 1; (void)cn;
+    return centre - corner;
+}
+
+// Decodes a DXT1 (BC1) image into BGRA.
+//
+// This is the actual layout of the corona raster. Evidence, in order of how it was
+// found:
+//   - raster->cFormat reads 0. That is rwRASTERFORMATDEFAULT, which is what a
+//     raster with no fixed format reports -- i.e. a hardware-compressed one, not
+//     "no format information".
+//   - The locked bytes arrive in 4-byte groups separated by runs of 00, which is
+//     the shape of DXT colour blocks, not of 16-bit pixels.
+//   - The size matches exactly: (128/4)^2 * 8 = 8192 bytes, and the stride is
+//     256 = 32 blocks * 8 bytes.
+// Decoding the same memory as 4444 or 1555 -- both of which score well on a glow
+// test, because a 2-bit index field can look like an alpha ramp -- is what produced
+// the "alpha is right, RGB is noise" split.
+static bool DecodeDxt1(const unsigned char* src, int stride, int w, int h,
+    std::vector<unsigned char>& out)
+{
+    // A DXT1 row is (w/4) blocks of 8 bytes. If the stride cannot hold that, this
+    // is not DXT1 and the caller should not use this path.
+    const int blocksPerRow = (w + 3) / 4;
+    if (stride < blocksPerRow * 8) return false;
+
+    for (int by = 0; by < (h + 3) / 4; by++) {
+        for (int bx = 0; bx < blocksPerRow; bx++) {
+            const unsigned char* blk = src + (size_t)by * stride + (size_t)bx * 8;
+            const unsigned int c0 = (unsigned int)blk[0] | ((unsigned int)blk[1] << 8);
+            const unsigned int c1 = (unsigned int)blk[2] | ((unsigned int)blk[3] << 8);
+            const unsigned int bits = (unsigned int)blk[4]
+                | ((unsigned int)blk[5] << 8)
+                | ((unsigned int)blk[6] << 16)
+                | ((unsigned int)blk[7] << 24);
+
+            // RGB565 -> 8 bits, expanding the low bits so 0x1F maps to 255.
+            unsigned char pal[4][3];
+            auto expand = [](unsigned int v, int shift, int mask, int maxv) {
+                const unsigned int t = (v >> shift) & (unsigned int)mask;
+                return (unsigned char)(t * 255u / (unsigned int)maxv);
+            };
+            pal[0][0] = expand(c0, 11, 0x1F, 31); pal[0][1] = expand(c0, 5, 0x3F, 63); pal[0][2] = expand(c0, 0, 0x1F, 31);
+            pal[1][0] = expand(c1, 11, 0x1F, 31); pal[1][1] = expand(c1, 5, 0x3F, 63); pal[1][2] = expand(c1, 0, 0x1F, 31);
+            if (c0 > c1) {
+                // Four-colour block: two interpolated entries at 1/3 and 2/3.
+                for (int k = 0; k < 3; k++) {
+                    pal[2][k] = (unsigned char)((2 * pal[0][k] + pal[1][k]) / 3);
+                    pal[3][k] = (unsigned char)((pal[0][k] + 2 * pal[1][k]) / 3);
+                }
+            } else {
+                // Three-colour block: entry 2 is the midpoint, entry 3 is opaque black.
+                for (int k = 0; k < 3; k++) pal[2][k] = (unsigned char)((pal[0][k] + pal[1][k]) / 2);
+                pal[3][0] = pal[3][1] = pal[3][2] = 0;
+            }
+
+            for (int py = 0; py < 4; py++) {
+                const int y = by * 4 + py;
+                if (y >= h) break;
+                for (int px = 0; px < 4; px++) {
+                    const int x = bx * 4 + px;
+                    if (x >= w) continue;
+                    const unsigned int idx = (bits >> (2 * (py * 4 + px))) & 0x3u;
+                    unsigned char* d = &out[((size_t)y * w + (size_t)x) * 4];
+                    d[0] = pal[idx][2];   // B
+                    d[1] = pal[idx][1];   // G
+                    d[2] = pal[idx][0];   // R
+                    // The corona stores its shape in the colour, not in an alpha
+                    // channel: DXT1 has one bit of alpha and this block is the
+                    // four-colour form, so every texel would be opaque and the glow
+                    // would arrive as an opaque white square. Luminance is what the
+                    // source uses to mean "how much glow here", so it becomes alpha.
+                    d[3] = (unsigned char)((299u * d[2] + 587u * d[1] + 114u * d[0]) / 1000u);
+                }
+            }
+        }
+    }
+    return true;
+}
+
+// One-shot export of the bound corona raster. Enabled by [CoronaBoard] DumpTexture.
+static void DumpCoronaRasterOnce()
+{
+    static bool s_done = false;
+    if (s_done) return;
+    s_done = true;
+
+    RwTexture* tex = FallbackCoronaTexture();
+    if (!tex) { OutputDebugStringA("[CoronaBoard] dump: no texture"); return; }
+    RwRaster* raster = RwTextureGetRaster(tex);
+    if (!raster) { OutputDebugStringA("[CoronaBoard] dump: no raster"); return; }
+
+    const int w = RwRasterGetWidth(raster);
+    const int h = RwRasterGetHeight(raster);
+    const int depth = RwRasterGetDepth(raster);
+    if (w <= 0 || h <= 0 || w > 2048 || h > 2048) {
+        OutputDebugStringA("[CoronaBoard] dump: implausible size"); return;
+    }
+    if (depth != 16 && depth != 32) {
+        char m[96];
+        _snprintf_s(m, sizeof(m), _TRUNCATE,
+            "[CoronaBoard] dump: depth %d not handled", depth);
+        OutputDebugStringA(m);
+        return;
+    }
+
+    RwUInt8* raw = RwRasterLock(raster, 0, rwRASTERLOCKREAD);
+    if (!raw) { OutputDebugStringA("[CoronaBoard] dump: lock failed"); return; }
+    const int stride = RwRasterGetStride(raster);
+    if (stride < w * (depth / 8)) {
+        RwRasterUnlock(raster);
+        OutputDebugStringA("[CoronaBoard] dump: stride too small");
+        return;
+    }
+
+    // Choose the layout: for 32-bit there is only one; for 16-bit pick the layout
+    // whose alpha has the largest centre-to-edge spread.
+    int bestKind = 3, bestScore = -1;
+    if (depth == 16) {
+        for (int kind = 0; kind < 3; kind++) {
+            const int sc = GlowScore(nullptr, w, h, kind, raw, stride);
+            if (sc > bestScore) { bestScore = sc; bestKind = kind; }
+        }
+    }
+
+    std::vector<unsigned char> out((size_t)w * h * 4, 0);
+    // Try DXT1 first: it is the layout this raster actually uses, and the test is
+    // exact rather than statistical (the stride has to be able to hold (w/4) blocks
+    // of 8 bytes), so it cannot be picked by coincidence.
+    const bool isDxt1 = DecodeDxt1(raw, stride, w, h, out);
+    if (!isDxt1) {
+        for (int y = 0; y < h; y++) {
+            const unsigned char* s = raw + (size_t)y * stride;
+            unsigned char* d = &out[(size_t)y * w * 4];
+            for (int x = 0; x < w; x++) {
+                if (depth == 32) {
+                    d[0] = s[x * 4 + 0]; d[1] = s[x * 4 + 1];
+                    d[2] = s[x * 4 + 2]; d[3] = s[x * 4 + 3];
+                } else {
+                    const unsigned int v = (unsigned int)s[x * 2]
+                        | ((unsigned int)s[x * 2 + 1] << 8);
+                    Decode16(v, bestKind, &d[x * 4]);
+                }
+            }
+        }
+    }
+
+    RwRasterUnlock(raster);
+
+    WriteDdsBgra(L"VCRTXRemix\\Textures\\corona_vanilla.dds", w, h, out.data());
+
+    char dbg[192];
+    _snprintf_s(dbg, sizeof(dbg), _TRUNCATE,
+        "[CoronaBoard] dump: wrote corona_vanilla.dds %dx%d d=%d stride=%d dxt1=%d kind=%d score=%d",
+        w, h, depth, stride, (int)isDxt1, bestKind, bestScore);
+    OutputDebugStringA(dbg);
+    FILE* cbLog = fopen(GameLogPath("CoronaBoard.log"), "a");
+    if (cbLog) { fprintf(cbLog, "%s\n", dbg); fclose(cbLog); }
+}
+
+// Counted by the producer; reported in the diagnostic line below.
+static unsigned int g_pointSkipped = 0;
+void NotePointlightSkipped() { ++g_pointSkipped; }
+
+float BoardMaxDist()
+{
+    LoadConfig();
+    return g_cfg.dMax;
+}
+
+// Whether a lamp group may draw a board. `list` is an EXCLUDE list: a group draws
+// unless it matches an entry, so the default is "everything is a light".
+//
+// This started as an include list holding the four street-lamp families, which was
+// wrong by a wide margin. The corpus has 113 groups totalling 4630 rows and only
+// 1283 of them are street lamps, so the include list silently blocked 3346 rows
+// (106 groups): sub_floodlite with 134, hogans_alley with 442, and every custom
+// group on the airport, the docks and the bridges. Measured `sec=150716` rejections
+// in one reporting window. The lights were emitted by the RTX path the whole time;
+// only their glow was missing, and the group filter was why.
+//
+// An exclude list is the right polarity because the data is overwhelmingly lights:
+// the only groups confirmed unwanted are the 1626 traffic-signal rows and the
+// billboards. A group with no name (the stock traffic path) is always allowed.
+static bool SectionExcluded(const char* section)
+{
+    if (!g_cfg.sections[0]) return false;     // no exclusions configured
+    if (!section || !section[0]) return false;
+
+    const char* p = g_cfg.sections;
+    while (*p) {
+        while (*p == ' ' || *p == ',' || *p == '\t') ++p;
+        if (!*p) break;
+        const char* start = p;
+        while (*p && *p != ',') ++p;
+        size_t len = (size_t)(p - start);
+        while (len && (start[len - 1] == ' ' || start[len - 1] == '\t')) --len;
+        // Substring test in both directions, so "MTraffic" covers MTraffic1/2 and
+        // "traffic" would too.
+        if (len) {
+            for (const char* q = section; *q; ++q) {
+                if (_strnicmp(q, start, len) == 0) return true;
+            }
+        }
+    }
+    return false;
+}
+
+// Distance gate + de-duplication, then PushLamp. Producers call this instead of
+// the raw push; see the header for why the gate has to happen on this side.
+void PushLampAt(float x, float y, float z,
+    unsigned char r, unsigned char g, unsigned char b, bool lit,
+    BoardSource source, const char* section, bool providerDuplicate)
+{
+    LoadConfig();
+    const BoardConfig& cfg = Cfg();
+
+    // Group filter: an exclude list, so every light group draws unless it is named.
+    if (SectionExcluded(section)) { ++g_diagSection; return; }
+
+    // The DAT marks rows that the Project2DFX provider also supplies. Drawing a
+    // board for those doubles up with the provider's own rendering.
+    if (providerDuplicate && cfg.skipProviderDuplicates) { ++g_diagDuplicate; return; }
+
+    // Distance gate. GetCameraPos() is the game's own camera position; it is the
+    // same value the producers use, and it is already valid when they run.
+    const RwV3d& cam = GetCameraPos();
+    const float dx = x - cam.x, dy = y - cam.y, dz = z - cam.z;
+    const float distSq = dx * dx + dy * dy + dz * dz;
+    if (distSq > cfg.dMax * cfg.dMax) { ++g_diagGated; return; }
+
+    // NOTE: there used to be a position-based de-duplication ring here, to stop the
+    // same physical lamp arriving through two producers. It was removed: the lamp
+    // group filter (Sections) now covers the only real overlap, and the ring was
+    // keyed on a per-frame stamp, so any frame where the clear did not line up
+    // exactly with the pushes silently dropped lamps and made the glow flicker.
+    // A dropped lamp is worse than a doubled one.
+
+    LampRecord rec;
+    rec.x = x; rec.y = y; rec.z = z;
+    rec.r = r; rec.g = g; rec.b = b;
+    rec.lit = lit ? 1 : 0;
+    rec.source = (source > kSrcUnknown && source < kSrcCount) ? (unsigned char)source : 0;
+    if (rec.source) ++g_srcPushed[rec.source];
+    PushLamp(rec);
+}
+
+// ============================================================
+// Vertex buffers
+// ============================================================
+static RwIm3DVertex    g_verts[kMaxBoards * 4];
+static RwImVertexIndex g_idx[kMaxBoards * 6];
+
+// Distance attenuation lives in CoronaBoardMath.h so tools/test_coronaboard_alpha.cpp
+// exercises the exact same code the plugin runs. The using-declaration keeps the
+// call sites below readable.
+using coronaboard::DistanceAlpha;
+using coronaboard::SanitizeBand;
+
+// ============================================================
+// Collector interface -- superseded by the lamp sink above. Kept so the legacy
+// sprite-capture path still compiles and still works for other 2DFX providers.
+// ============================================================
+// ============================================================
+// Remix API mesh backend
+//
+// Backend 1 submits each board as a RemixAPI mesh instance instead of an
+// immediate-mode quad, so the glow becomes real geometry: it is ray traced,
+// appears in reflections and is covered by DLSS denoising.
+//
+// A single unit quad is created once and scaled per instance by the board's
+// world half size. Per-board colour cannot ride on the instance (InstanceInfo
+// has no colour field), so materials and meshes are cached per distinct RGB.
+// RemixAPI materials can only sample texture files on disk, so the albedo and
+// emissive texture are optional: without them the board is a solid emissive
+// card, which still reads as a glow.
+// ============================================================
+struct MeshColorEntry {
+    unsigned char r, g, b;   // base corona colour
+    unsigned char fade;      // quantised distance fade, 0 = invisible, 255 = full
+    remixapi_MaterialHandle material;
+    remixapi_MeshHandle mesh;
+};
+// InstanceInfo carries no colour, so a board's tint has to live in a mesh. The
+// obvious key is "the colour the board actually draws", but the distance fade is a
+// continuous value, so that key never settles: measured colmiss was 3763 at 64
+// slots, and 42535 after raising both the slot count and the quantisation
+// precision, because finer quantisation makes *more* distinct keys, not fewer.
+//
+// The fix is to split the two: the material carries the lamp's **base** colour and
+// the distance fade rides on the quad's **vertex colour**, which is per mesh. The
+// key is then (base colour, coarse fade step).
+//
+// The slot count has to scale with how much of the corpus draws. 256 held while
+// `Sections` was an include list covering four street-lamp families, and overflowed
+// to colmiss=20342 the moment that became an exclude list and 106 light groups
+// started drawing: many more distinct base colours. Each entry is a material plus a
+// 4-vertex mesh, so 2048 is 8x the old ceiling for about 600 KB of static arrays.
+static const int kMaxMeshColors = 2048;
+static MeshColorEntry g_meshColors[kMaxMeshColors];
+static int g_meshColorCount = 0;
+static unsigned int g_meshColorMiss = 0;   // boards dropped because the cache was full
+
+// 16 fade steps. The glow is additive and small, so step boundaries are not
+// visible; they exist so the cache key is bounded rather than continuous.
+static const int kFadeSteps = 16;
+
+// Cached meshes are keyed on the base colour, which comes from the lamp database
+// and holds ~94 distinct values, so no quantisation is needed there.
+static inline unsigned char FadeStep(unsigned char fade)
+{
+    const unsigned int step = ((unsigned int)fade * kFadeSteps + 128u) / 255u;
+    return (unsigned char)(step >= (unsigned int)kFadeSteps ? 255u
+        : step * 255u / (unsigned int)kFadeSteps);
+}
+
+static bool RemixReady()
+{
+    return g_remixInitialized
+        && g_remixInterface.CreateMaterial && g_remixInterface.CreateMesh
+        && g_remixInterface.DrawInstance;
+}
+
+// ============================================================
+// Vanilla texture export
+// ============================================================
+// The mesh backend cannot sample the game's texture dictionary: remixapi_MaterialInfo
+// references texture *files*. The im3d backend has no such limit and reads the real
+// corona raster, so this writes that same raster out as a DDS once, letting the mesh
+// backend draw the vanilla artwork instead of the generated stand-in.
+//
+// Doing the conversion here, from RenderWare's own locked raster, is deliberate:
+// RenderWare already decoded the texture dictionary, so there is no need to
+// reimplement the TXD container. A hand-written TXD parser was tried first and
+// mis-parsed particle.txd (its fields do not sit where the documented layout puts
+// them); this route cannot drift from what the game actually loaded.
+static void WriteBgraDds(const wchar_t* path, int w, int h, const unsigned char* bgra)
+{
+    HANDLE f = CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return;
+
+    const unsigned int pitch = (unsigned int)w * 4u;
+    unsigned char hdr[128];
+    memset(hdr, 0, sizeof(hdr));
+    memcpy(hdr, "DDS ", 4);
+    const unsigned int caps = 0x1 | 0x2 | 0x4 | 0x1000 | 0x80000;
+    auto put = [&](int off, unsigned int v) {
+        hdr[off] = (unsigned char)(v & 0xFF);
+        hdr[off + 1] = (unsigned char)((v >> 8) & 0xFF);
+        hdr[off + 2] = (unsigned char)((v >> 16) & 0xFF);
+        hdr[off + 3] = (unsigned char)((v >> 24) & 0xFF);
+    };
+    put(4, 124); put(8, caps); put(12, (unsigned)h);
+    put(16, (unsigned)w); put(20, pitch);
+    put(76, 32); put(80, 0x40 | 0x1); put(88, 32);
+    put(92, 0x00FF0000); put(96, 0x0000FF00);
+    put(100, 0x000000FF); put(104, 0xFF000000);
+    put(108, 0x1000);
+
+    DWORD wrote = 0;
+    WriteFile(f, hdr, sizeof(hdr), &wrote, nullptr);
+    // RenderWare rasters are bottom-up; DDS is top-down, so rows are reversed.
+    for (int y = h - 1; y >= 0; y--) {
+        WriteFile(f, bgra + (size_t)y * pitch, pitch, &wrote, nullptr);
+    }
+    CloseHandle(f);
+}
+
+// ============================================================
+// The vanilla texture export was removed. Do not re-add it blindly.
+// ============================================================
+// The goal was to get the game's own corona artwork into a DDS so Backend=1 could
+// use it. Five attempts failed, and the reason is worth recording so the next
+// person does not repeat the search:
+//
+//   - raster->cFormat reads 2, which is not a RenderWare format at all
+//     (rwRASTERFORMAT4444 is 0x2000).
+//   - RwRasterGetStride returns 256 for a 128-wide raster, i.e. 2 bytes per pixel,
+//     and RwRasterLock succeeds and returns a non-null pointer of the right size
+//     (32768 bytes for 128x128 at 2 bpp).
+//   - But decoding that memory as 4444, 1555 or 8888 does not produce an image.
+//     Rendering it as ASCII art shows horizontal banding and repeating blocks,
+//     never a radial glow in any candidate format.
+//
+// So the RwRaster this plugin sees through the SDK header does not have the field
+// layout the header describes, and the locked pointer is not the decoded artwork.
+// Guessing the layout from the data was tried and does not converge: the
+// radial-correlation test scored 0.085, i.e. no radial structure to find.
+//
+// What would actually work, in order of reliability:
+//   1. Read the texture with RenderWare's own API (RwTextureRead on a TXD the game
+//      can parse, as Main.cpp's CP_LoadTex does) and let RW decode it.
+//   2. Convert particle.txd offline with an existing TXD tool. A hand-written
+//      parser was tried in tools/txd_extract.py and mis-parsed the file (the
+//      corona entry is DXT-compressed; its fields are not where the documented
+//      RenderWare layout puts them), so it was deleted rather than kept broken.
+//   3. Capture the bound texture from the GPU with an external tool.
+//
+// Backend=0 does not need any of this: it hands the game's own RwTexture to
+// RwRenderStateSetTexture and draws the vanilla image directly. Only Backend=1
+// needs a file, and it uses the generated VCRTXRemix\Textures\corona_glow.dds.
+
+// Returns the mesh to draw for this base colour at this fade step, or nullptr if
+// unavailable. One mesh+material pair per (base colour, fade step).
+static remixapi_MeshHandle MeshForColor(unsigned char r, unsigned char g, unsigned char b,
+    unsigned char fade)
+{
+    for (int i = 0; i < g_meshColorCount; i++) {
+        const MeshColorEntry& e = g_meshColors[i];
+        if (e.r == r && e.g == g && e.b == b && e.fade == fade) return e.mesh;
+    }
+    if (g_meshColorCount >= kMaxMeshColors) return nullptr;
+    if (!RemixReady()) return nullptr;
+
+    static remixapi_HardcodedVertex verts[4];
+    static const uint32_t indices[6] = { 0, 1, 2, 2, 1, 3 };
+    // Vertex colour is RGBA packed little-endian (R in the low byte), matching
+    // REMIXAPI_FORMAT_R8G8B8A8_UNORM. The previous packing was
+    // (fade<<24)|(fade<<16)|(fade<<8)|0xFF, which put 0xFF in R, so red was pinned at
+    // full and the fade landed in alpha where nothing read it: the boards came out as
+    // flat white with no falloff. It also carried no hue at all, only a grey level.
+    //
+    // Per-board colour belongs here rather than in a texture: InstanceInfo has no
+    // colour field, but every board owns its mesh, so its vertex colour is free to
+    // differ. That is what makes one shared corona texture enough -- no per-colour
+    // texture needs to exist.
+    const uint32_t vcol = ((uint32_t)fade << 24)      // A
+        | ((uint32_t)b << 16)                          // B
+        | ((uint32_t)g << 8)                           // G
+        | (uint32_t)r;                                 // R
+    for (int i = 0; i < 4; i++) {
+        verts[i] = remixapi_HardcodedVertex{};
+        verts[i].position[0] = (i & 1) ? 1.0f : -1.0f;
+        verts[i].position[1] = (i & 2) ? 1.0f : -1.0f;
+        verts[i].position[2] = 0.0f;
+        verts[i].normal[2] = 1.0f;
+        verts[i].texcoord[0] = (i & 1) ? 1.0f : 0.0f;
+        verts[i].texcoord[1] = (i & 2) ? 0.0f : 1.0f;
+        verts[i].color = vcol;
+    }
+
+    // Own hash namespace; VehLights uses 0x5643.. and traffic 0x54524146...
+    uint64_t hash = 0x434F524F4E410000ULL;
+    hash = hash * 131ULL + r;
+    hash = hash * 131ULL + g;
+    hash = hash * 131ULL + b;
+    hash = hash * 131ULL + fade;
+
+    remixapi_MaterialInfoOpaqueEXT opaque{};
+    opaque.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_INFO_OPAQUE_EXT;
+    // Albedo must be the lamp's colour, not white.
+    //
+    // This was {1,1,1} from the first version and is the reason lowering
+    // emissiveIntensity by a factor of 15 changed nothing on screen: if the visible
+    // white were the emissive term, that would have dimmed it. The constant that was
+    // never varied is this one, so the white is the albedo, and a white albedo under
+    // any light is white regardless of what the texture holds.
+    //
+    // The fade rides on the mesh vertex colour, which multiplies this, so a board
+    // still fades with distance.
+    opaque.albedoConstant = {
+        (float)r / 255.0f, (float)g / 255.0f, (float)b / 255.0f };
+    opaque.opacityConstant = 1.0f;
+    opaque.roughnessConstant = 1.0f;
+    opaque.metallicConstant = 0.0f;
+    opaque.useDrawCallAlphaState = 0;   // static material, not per draw call
+    opaque.blendType_hasvalue = 1;
+    opaque.blendType_value = 0;         // alpha blending
+    opaque.alphaTestType = 7;           // always pass, no cutout
+
+    remixapi_MaterialInfo mat{};
+    mat.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_INFO;
+    mat.pNext = &opaque;
+    mat.hash = hash;
+    mat.emissiveIntensity = g_cfg.emissiveIntensity * g_cfg.brightness;
+    // Neutral, because the tint now rides on the mesh vertex colour (see above).
+    // Keeping the lamp colour here as well would multiply it in twice.
+    mat.emissiveColorConstant = { 1.0f, 1.0f, 1.0f };
+
+    // Is the glow texture actually reachable?
+    //
+    // This matters more than it looks: if the path does not resolve, the material
+    // falls back to albedoConstant alone, which draws exactly what a screenshot
+    // showed -- hard-edged white discs with no colour and no falloff. So the result
+    // is reported rather than silently swallowed, and the path is resolved to
+    // absolute explicitly instead of relying on the working directory, which a
+    // plugin cannot assume. remixapi_Path is UTF-16, so this stays wide throughout.
+    wchar_t texFull[MAX_PATH] = { 0 };
+    bool hasTex = false;
+    if (g_cfg.texturePath[0]) {
+        const DWORD n = GetFullPathNameW(g_cfg.texturePath, MAX_PATH, texFull, nullptr);
+        if (n > 0 && n < MAX_PATH) {
+            hasTex = GetFileAttributesW(texFull) != INVALID_FILE_ATTRIBUTES;
+        }
+        if (!hasTex) {
+            // Retry relative to the executable's own directory.
+            wchar_t exeDir[MAX_PATH] = { 0 };
+            if (GetModuleFileNameW(nullptr, exeDir, MAX_PATH)) {
+                wchar_t* slash = wcsrchr(exeDir, L'\\');
+                if (slash) {
+                    *(slash + 1) = 0;
+                    wchar_t joined[MAX_PATH] = { 0 };
+                    _snwprintf_s(joined, MAX_PATH, _TRUNCATE, L"%s%s", exeDir, g_cfg.texturePath);
+                    if (GetFileAttributesW(joined) != INVALID_FILE_ATTRIBUTES) {
+                        hasTex = true;
+                        wcsncpy_s(texFull, MAX_PATH, joined, _TRUNCATE);
+                    }
+                }
+            }
+        }
+    }
+
+    static int s_texLogged = 0;
+    if (s_texLogged < 2) {
+        ++s_texLogged;
+        char cfgA[MAX_PATH] = { 0 }, fullA[MAX_PATH] = { 0 };
+        WideCharToMultiByte(CP_ACP, 0, g_cfg.texturePath, -1, cfgA, MAX_PATH, nullptr, nullptr);
+        WideCharToMultiByte(CP_ACP, 0, texFull, -1, fullA, MAX_PATH, nullptr, nullptr);
+        char m[720];
+        _snprintf_s(m, sizeof(m), _TRUNCATE,
+            "[CoronaBoard] mesh tex: cfg='%s' resolved='%s' found=%d emissive=%.2f rgb=%u,%u,%u",
+            cfgA, fullA, (int)hasTex,
+            (double)mat.emissiveIntensity, (unsigned)r, (unsigned)g, (unsigned)b);
+        OutputDebugStringA(m);
+    }
+
+    if (hasTex && g_cfg.useTexture) {
+        // RemixAPI materials can only sample texture files on disk. With one the
+        // card gets the glow shape; without one it is a solid emissive card.
+        mat.albedoTexture = texFull;
+        mat.emissiveTexture = texFull;
+    }
+
+    remixapi_MaterialHandle material = nullptr;
+    if (g_remixInterface.CreateMaterial(&mat, &material) != REMIXAPI_ERROR_CODE_SUCCESS
+        || !material) {
+        return nullptr;
+    }
+
+    remixapi_MeshInfoSurfaceTriangles surface{};
+    surface.vertices_values = verts;
+    surface.vertices_count = 4;
+    surface.indices_values = indices;
+    surface.indices_count = 6;
+    surface.material = material;
+
+    remixapi_MeshInfo mesh{};
+    mesh.sType = REMIXAPI_STRUCT_TYPE_MESH_INFO;
+    mesh.surfaces_values = &surface;
+    mesh.surfaces_count = 1;
+    mesh.hash = 0x434F524F4E420000ULL + (uint64_t)g_meshColorCount;
+
+    remixapi_MeshHandle handle = nullptr;
+    if (g_remixInterface.CreateMesh(&mesh, &handle) != REMIXAPI_ERROR_CODE_SUCCESS
+        || !handle) {
+        g_remixInterface.DestroyMaterial(material);
+        return nullptr;
+    }
+
+    MeshColorEntry& e = g_meshColors[g_meshColorCount++];
+    e.r = r; e.g = g; e.b = b; e.fade = fade;
+    e.material = material; e.mesh = handle;
+    return handle;
+}
+
+// ============================================================
+// Render
+// ============================================================
+void Render()
+{
+    ++g_diagEnter;
+
+    LoadConfig();
+    if (!g_cfg.enabled) { ++g_diagExit[kExitDisabled]; return; }
+
+    if (g_lampCount <= 0) { ++g_diagExit[kExitNoLamps]; return; }
+    if (!Scene.m_pCamera) { ++g_diagExit[kExitNoCamera]; return; }
+
+    RwFrame* frame = RwCameraGetFrame(Scene.m_pCamera);
+    if (!frame) { ++g_diagExit[kExitNoFrame]; return; }
+    RwMatrix* camMat = RwFrameGetMatrix(frame);
+    RwMatrix* camLtm = RwFrameGetLTM(frame);
+    if (!camMat || !camLtm) { ++g_diagExit[kExitNoMatrix]; return; }
+
+    const float rx = camMat->right.x, ry = camMat->right.y, rz = camMat->right.z;
+    const float ux = camMat->up.x,    uy = camMat->up.y,    uz = camMat->up.z;
+    const float fx = camMat->at.x,    fy = camMat->at.y,    fz = camMat->at.z;
+    const float cx = camLtm->pos.x,   cy = camLtm->pos.y,   cz = camLtm->pos.z;
+
+    auto len2 = [](float a, float b, float c) { return a * a + b * b + c * c; };
+    const float lr = len2(rx, ry, rz), lu = len2(ux, uy, uz), lf = len2(fx, fy, fz);
+    if (!std::isfinite(lr) || !std::isfinite(lu) || !std::isfinite(lf)) { ++g_diagExit[kExitBadBasis]; return; }
+    if (lr < 0.25f || lr > 4.0f || lu < 0.25f || lu > 4.0f || lf < 0.25f || lf > 4.0f) { ++g_diagExit[kExitBadBasis]; return; }
+
+    // ---- world size ----
+    // The lamp database stores the light source radius in metres, and the city
+    // lamps use a small one (customSize * RadiusScale). That reads far too small
+    // as a visible glow, so the board is sized by its angular size instead: a
+    // constant fraction of the half-FOV. This keeps the glow the same on-screen
+    // size at any distance, which is what a corona is supposed to look like.
+    float fovDeg = CDraw::ms_fFOV;
+    if (!(fovDeg > 1.0f) || fovDeg > 170.0f) fovDeg = 70.0f;
+    const float tanHalf = tanf(fovDeg * 3.14159265f / 360.0f);
+    if (!(tanHalf > 0.01f) || !std::isfinite(tanHalf)) { ++g_diagExit[kExitBadFov]; return; }
+
+    float aspect = CDraw::ms_fAspectRatio;
+    if (!(aspect > 0.1f) || !std::isfinite(aspect)) aspect = 4.0f / 3.0f;
+
+    // Half height of the view at unit distance, in world units.
+    const float viewHalf = tanHalf / aspect;
+    // Board half height at distance d = d * viewHalf * AngSizeScale, where
+    // AngSizeScale is a fraction of the half-view. 0.02 puts a board at about 2%
+    // of the half-height, which matches a street lamp glow at distance.
+    const float angular = viewHalf * g_cfg.angSize;
+
+    // ---- render state ----
+    void* oTex = nullptr; void* oAddr = nullptr;
+    void* oZW = nullptr;  void* oZT = nullptr;
+    void* oVA = nullptr;  void* oSrc = nullptr; void* oDst = nullptr; void* oCull = nullptr;
+    RwRenderStateGet(rwRENDERSTATETEXTURERASTER, &oTex);
+    RwRenderStateGet(rwRENDERSTATETEXTUREADDRESS, &oAddr);
+    RwRenderStateGet(rwRENDERSTATEZWRITEENABLE, &oZW);
+    RwRenderStateGet(rwRENDERSTATEZTESTENABLE, &oZT);
+    RwRenderStateGet(rwRENDERSTATEVERTEXALPHAENABLE, &oVA);
+    RwRenderStateGet(rwRENDERSTATESRCBLEND, &oSrc);
+    RwRenderStateGet(rwRENDERSTATEDESTBLEND, &oDst);
+    RwRenderStateGet(rwRENDERSTATECULLMODE, &oCull);
+
+    const bool useMesh = (g_cfg.backend == 1) && RemixReady();
+
+    RwRenderStateSet(rwRENDERSTATETEXTUREADDRESS, (void*)rwTEXTUREADDRESSCLAMP);
+    RwRenderStateSet(rwRENDERSTATEZWRITEENABLE, (void*)FALSE);
+    RwRenderStateSet(rwRENDERSTATEZTESTENABLE, (void*)TRUE);
+    RwRenderStateSet(rwRENDERSTATEVERTEXALPHAENABLE, (void*)TRUE);
+    RwRenderStateSet(rwRENDERSTATESRCBLEND, (void*)rwBLENDONE);   // stock corona additive blend
+    RwRenderStateSet(rwRENDERSTATEDESTBLEND, (void*)rwBLENDONE);
+    RwRenderStateSet(rwRENDERSTATECULLMODE, (void*)rwCULLMODECULLNONE);
+
+    int boards = 0;
+    int culledBehind = 0, culledDist = 0, culledFade = 0, culledDim = 0;
+    int culledDark = 0, culledBad = 0, culledInside = 0, culledFrustum = 0;
+
+    static const float su[4] = { -1.0f,  1.0f, -1.0f,  1.0f };
+    static const float sv[4] = { -1.0f, -1.0f,  1.0f,  1.0f };
+    static const float tu[4] = {  0.0f,  1.0f,  0.0f,  1.0f };
+    static const float tv[4] = {  1.0f,  1.0f,  0.0f,  0.0f };
+
+    for (int i = 0; i < g_lampCount && boards < kMaxBoards; i++) {
+        const LampRecord& L = g_lamps[i];
+        if (!L.lit) { culledDark++; continue; }
+        if (!std::isfinite(L.x) || !std::isfinite(L.y) || !std::isfinite(L.z)) continue;
+
+        // Guard against a bogus world position. The board half size grows with
+        // distance, so a garbage position behind the camera or at the origin would
+        // become a huge quad; the game's map is far smaller than this box.
+        if (fabsf(L.x) > 6000.0f || fabsf(L.y) > 6000.0f
+            || L.z < -500.0f || L.z > 2000.0f) { culledBad++; continue; }
+
+        const float vx = L.x - cx, vy = L.y - cy, vz = L.z - cz;
+        const float fwd = vx * fx + vy * fy + vz * fz;
+        if (fwd <= 0.5f) { culledBehind++; continue; }   // Im3D does no clipping, so cull here
+
+        // The producer already computed the camera distance; recompute defensively
+        // so a bad record cannot skew the band.
+        const float dist = sqrtf(vx * vx + vy * vy + vz * vz);
+        if (dist > g_cfg.dMax) { culledDist++; continue; }
+
+        const float a = DistanceAlpha(dist, g_cfg.dIn0, g_cfg.dIn1, g_cfg.dOut0, g_cfg.dOut1);
+        if (a <= 0.002f) { culledFade++; continue; }
+
+        // Overall brightness, independent of the distance band. The fade decides
+        // where a board appears; this decides how bright it is where it does.
+        float f = a * g_cfg.brightness;
+        if (f <= 0.002f) { culledDim++; continue; }
+        if (f > 1.0f) f = 1.0f;
+
+        float hs = fwd * angular * g_cfg.szScale;
+        // Project2DFX grows distant coronas so they stay readable against a busy
+        // skyline; a plain angular size is constant on screen and reads as too
+        // small out at the draw distance.
+        hs *= DistanceGrowFactor(dist, g_cfg.growStart, g_cfg.growEnd, g_cfg.growMax);
+        // Hard ceiling on the world size. The growth is linear in distance, so
+        // without this a lamp at the far edge of the band gets a quad tens of metres
+        // across, and those are the ones that read as stretched sheets rather than
+        // glows.
+        if (hs > g_cfg.maxHalf) hs = g_cfg.maxHalf;
+        if (hs < g_cfg.minHalf) hs = g_cfg.minHalf;
+
+        // Im3D does not clip manually submitted vertices. Test the whole board
+        // as a sphere before it enters the batch, so side/top/far plane misses do
+        // not reach the immediate-mode transform at all.
+        RwSphere boardSphere;
+        boardSphere.center.x = L.x;
+        boardSphere.center.y = L.y;
+        boardSphere.center.z = L.z;
+        boardSphere.radius = hs * 1.4143f;
+        if (RwCameraFrustumTestSphere(Scene.m_pCamera, &boardSphere) == rwSPHEREOUTSIDE) {
+            culledFrustum++;
+            continue;
+        }
+
+        // Never let any part of the quad reach the camera plane.
+        //
+        // A quad's nearest vertex can be up to `hs` closer to the eye than its
+        // centre, so the centre test alone is not enough: the vertices span a sphere
+        // of radius `hs * sqrt(2)` around the lamp. librw's Im3D does not provide
+        // near-plane clipping, so a quad that crosses the plane projects to garbage:
+        // it stretches across the screen and flickers as the camera moves, which is
+        // exactly the reported symptom. Culling on the centre's forward distance
+        // minus the full diagonal keeps every vertex in front.
+        const float reach = hs * 1.4143f;
+        if (fwd <= reach) { culledInside++; continue; }
+
+        const unsigned char r = (unsigned char)(L.r * f + 0.5f);
+        const unsigned char g = (unsigned char)(L.g * f + 0.5f);
+        const unsigned char b = (unsigned char)(L.b * f + 0.5f);
+
+        const int bi = boards++;
+        ++g_srcDrawn[L.source < kSrcCount ? L.source : 0];
+
+        if (useMesh) {
+            // The material carries the lamp's own colour; the distance fade rides on
+            // the mesh's vertex colour, which is why the cache key is
+            // (base colour, fade step) and not the faded colour.
+            const unsigned char fade = (unsigned char)(f * 255.0f + 0.5f);
+            remixapi_MeshHandle mesh = MeshForColor(L.r, L.g, L.b, FadeStep(fade));
+            if (!mesh) { boards--; g_meshColorMiss++; continue; }
+            // Local axes are the camera's right/up, so the quad faces the camera.
+            // Rows are the transformed basis vectors, translation in the last column.
+            remixapi_InstanceInfo inst{};
+            inst.sType = REMIXAPI_STRUCT_TYPE_INSTANCE_INFO;
+            inst.mesh = mesh;
+            inst.doubleSided = 1;
+            inst.categoryFlags = REMIXAPI_INSTANCE_CATEGORY_BIT_IGNORE_MOTION_BLUR;
+            inst.transform.matrix[0][0] = rx * hs; inst.transform.matrix[0][1] = ry * hs;
+            inst.transform.matrix[0][2] = rz * hs; inst.transform.matrix[0][3] = L.x;
+            inst.transform.matrix[1][0] = ux * hs; inst.transform.matrix[1][1] = uy * hs;
+            inst.transform.matrix[1][2] = uz * hs; inst.transform.matrix[1][3] = L.y;
+            inst.transform.matrix[2][0] = 0.0f;    inst.transform.matrix[2][1] = 0.0f;
+            inst.transform.matrix[2][2] = 0.0f;    inst.transform.matrix[2][3] = L.z;
+            g_remixInterface.DrawInstance(&inst);
+            continue;
+        }
+
+        RwIm3DVertex* v = &g_verts[bi * 4];
+        const int vb = bi * 4;
+        for (int q = 0; q < 4; q++) {
+            const float ox = su[q] * hs;
+            const float oy = sv[q] * hs;
+            RwIm3DVertexSetPos(&v[q],
+                L.x + rx * ox + ux * oy,
+                L.y + ry * ox + uy * oy,
+                L.z + rz * ox + uz * oy);
+            RwIm3DVertexSetRGBA(&v[q], r, g, b, g_cfg.alphaBase);
+            RwIm3DVertexSetU(&v[q], tu[q]);
+            RwIm3DVertexSetV(&v[q], tv[q]);
+        }
+
+        RwImVertexIndex* ix = &g_idx[bi * 6];
+        ix[0] = (RwImVertexIndex)(vb + 0); ix[1] = (RwImVertexIndex)(vb + 1); ix[2] = (RwImVertexIndex)(vb + 2);
+        ix[3] = (RwImVertexIndex)(vb + 2); ix[4] = (RwImVertexIndex)(vb + 1); ix[5] = (RwImVertexIndex)(vb + 3);
+    }
+
+    // ---- submit (im3d backend only; the mesh backend already drew above) ----
+    if (!useMesh && boards > 0) {
+        // Lamp-database boards carry no texture, so they all share the fallback
+        // corona; the legacy sprite path supplies its own per-record texture.
+        // All boards share one image: VCLodLights.dat carries no per-lamp texture,
+        // so the whole batch draws with gpCoronaTexture[1]. Setting the raster once
+        // also means no per-board render state churn.
+        void* raster = nullptr;
+        __try {
+            RwTexture* tex = FallbackCoronaTexture();
+            raster = tex ? (void*)RwTextureGetRaster(tex) : nullptr;
+            // Report only what can be read reliably: whether the texture and its
+            // raster exist, and their size via the RenderWare accessors.
+            //
+            // The RwTexture/RwRaster field offsets in this plugin's SDK headers do
+            // NOT match the runtime structures on this build: reading raster->width
+            // returned 1841270032, raster->cFormat returned 0 and texture->name
+            // returned null, all on a texture that binds and draws correctly. Those
+            // false readings are why the diagnostic now uses accessor functions, and
+            // why the abandoned texture-export code could never have worked.
+            g_texOk = (tex != nullptr) && (raster != nullptr);
+            if (raster) {
+                g_texW = RwRasterGetWidth((RwRaster*)raster);
+                g_texH = RwRasterGetHeight((RwRaster*)raster);
+                g_texDepth = RwRasterGetDepth((RwRaster*)raster);
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            raster = nullptr;
+            g_texOk = false;
+        }
+        RwRenderStateSet(rwRENDERSTATETEXTURERASTER, raster);
+
+        if (g_cfg.dumpTexture) DumpCoronaRasterOnce();
+
+        // Submit the whole batch in ONE call.
+        //
+        // This is not an optimisation, it is required. `RwIm3DTransform` copies the
+        // vertices into a shared immediate-mode buffer and records the vertex count
+        // in global state (`num3DVertices` in librw's d3dimmed.cpp), so every call
+        // replaces both. Calling it once per board means each call discards the
+        // previous one's vertices, and anything else drawing through Im3D in the same
+        // frame interleaves with it. The symptom is every quad deforming together
+        // and the corruption persisting even when the camera is still.
+        //
+        // Im3D is designed for this: RwIm3DTransform once, then as many
+        // RwIm3DRender* calls as needed against those vertices. The indices below
+        // are therefore global (0 .. boards*4-1), not per board.
+        if (RwIm3DTransform(g_verts, (RwUInt32)(boards * 4), nullptr,
+            rwIM3D_VERTEXRGBA | rwIM3D_VERTEXXYZ | rwIM3D_VERTEXUV)) {
+            RwIm3DRenderIndexedPrimitive(rwPRIMTYPETRILIST, g_idx, boards * 6);
+            RwIm3DEnd();
+        }
+    }
+
+    // ---- restore ----
+    RwRenderStateSet(rwRENDERSTATECULLMODE, oCull);
+    RwRenderStateSet(rwRENDERSTATETEXTURERASTER, oTex);
+    RwRenderStateSet(rwRENDERSTATETEXTUREADDRESS, oAddr);
+    RwRenderStateSet(rwRENDERSTATEZWRITEENABLE, oZW);
+    RwRenderStateSet(rwRENDERSTATEZTESTENABLE, oZT);
+    RwRenderStateSet(rwRENDERSTATEVERTEXALPHAENABLE, oVA);
+    RwRenderStateSet(rwRENDERSTATESRCBLEND, oSrc);
+    RwRenderStateSet(rwRENDERSTATEDESTBLEND, oDst);
+
+    // Low-frequency diagnostics.
+    ++g_diagExit[kExitReached];
+    static unsigned int s_lastLog = 0;
+    const unsigned int now = GetTickCount();
+    if (now - s_lastLog > 4000) {
+        s_lastLog = now;
+
+        // Sprite-capture health, as deltas over the reporting window. A large
+        // pending count with a near-zero draw count means the 2DFX module inlines
+        // its projection and the capture path cannot see its coronas.
+        // Legacy sprite-capture health. The capture only works if the 2DFX module
+        // calls CalcScreenCoors before each sprite draw, which Project2DFX does not
+        // (it inlines the projection), so pending/from2dfx near zero is expected and
+        // is the standing evidence for the data-source note in the header.
+        const unsigned int dPending = g_diagSpritePending - g_diagSpritePrev[1];
+        const unsigned int dFrom = g_diagSpriteFrom2DFX - g_diagSpritePrev[2];
+        g_diagSpritePrev[0] = g_diagSpriteCalls;
+        g_diagSpritePrev[1] = g_diagSpritePending;
+        g_diagSpritePrev[2] = g_diagSpriteFrom2DFX;
+
+        char dbg[320];
+        _snprintf_s(dbg, sizeof(dbg), _TRUNCATE,
+            "[CoronaBoard] boards=%d/%d src(lamp=%u ent=%u brTr=%u stTr=%u) backend=%s colmiss=%u "
+            "behind=%d frustum=%d dist=%d fade=%d dim=%d dark=%d bad=%d inside=%d plskip=%u | %s | sprite pending=%u from2dfx=%u",
+            boards, g_lampCount,
+            g_srcDrawn[kSrcDatLamp], g_srcDrawn[kSrcDatEntity],
+            g_srcDrawn[kSrcBridgeTraffic], g_srcDrawn[kSrcStockTraffic],
+            useMesh ? "mesh" : "im3d", g_meshColorMiss,
+            culledBehind, culledFrustum, culledDist, culledFade, culledDim, culledDark, culledBad, culledInside, g_pointSkipped,
+            // The im3d parts of this string describe the raster the im3d path binds.
+            // That path never runs under Backend=1, so reporting it there produced a
+            // permanent "tex MISSING 0x0 d=0" that had nothing to do with the mesh
+            // backend's own texture, and was twice mistaken for a real fault.
+            useMesh ? "tex n/a (mesh backend uses a file)"
+                    : (g_texOk ? "tex ok" : "tex MISSING"),
+            dPending, dFrom);
+        OutputDebugStringA(dbg);
+    FILE* cbLog = fopen(GameLogPath("CoronaBoard.log"), "a");
+    if (cbLog) { fprintf(cbLog, "%s\n", dbg); fclose(cbLog); }
+        for (int s = 0; s < kSrcCount; s++) g_srcDrawn[s] = 0;
+    }
+}
+
+} // namespace coronaboard
