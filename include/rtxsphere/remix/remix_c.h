@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2023-2025, NVIDIA CORPORATION. All rights reserved.
+ * Copyright (c) 2023-2026, NVIDIA CORPORATION. All rights reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the "Software"),
@@ -62,9 +62,14 @@
 // reject binaries built against stock Remix 0.6.x or older Remix Plus 0.6.x —
 // the struct layout and category-bit ABI differ. Bump MINOR again on any
 // further breaking ABI change.
+//
+// PATCH 1 tracks upstream 0.6.5: remixapi_MaterialInfoOpaqueEXT grew by the four
+// DLSS control-mask fields. The runtime (and the bridge client) only read those
+// fields from callers reporting >= 0.1000.1, so binaries built against 0.1000.0
+// keep working and receive upstream's defaults.
 #define REMIXAPI_VERSION_MAJOR 0
 #define REMIXAPI_VERSION_MINOR 1000
-#define REMIXAPI_VERSION_PATCH 0
+#define REMIXAPI_VERSION_PATCH 1
 
 
 // External
@@ -139,6 +144,7 @@ extern "C" {
     REMIXAPI_STRUCT_TYPE_INSTANCE_INFO_PARTICLE_SYSTEM_EXT    = 26,
     REMIXAPI_STRUCT_TYPE_INSTANCE_INFO_GPU_INSTANCING_EXT     = 27,
     REMIXAPI_STRUCT_TYPE_CAMERA_MEDIUM_INFO                   = 28,
+    REMIXAPI_STRUCT_TYPE_MATERIAL_INFO_OPAQUE_SKY_LIT_PARTICLE_EXT = 29,
     // NOTE: if adding a new struct, register it in 'rtx_remix_specialization.inl'
     //       and only extend this enum by appending, never adjust the order of these 
     //       as that will break backwards compatibility.
@@ -260,6 +266,10 @@ extern "C" {
     int                 alphaTestType;
     uint8_t             alphaReferenceValue;
     float               displaceOut;
+    remixapi_Bool       enableDlssControlMask;
+    float               dlssControlMaskIntensity;
+    float               dlssControlMaskToneStrength;
+    float               dlssControlMaskStructuralStrength;
   } remixapi_MaterialInfoOpaqueEXT;
 
   // Valid only if remixapi_MaterialInfo contains remixapi_MaterialInfoOpaqueEXT in pNext chain
@@ -279,6 +289,34 @@ extern "C" {
     float               subsurfaceMaxSampleRadius;
     remixapi_Path       subsurfaceRadiusTexture;
   } remixapi_MaterialInfoOpaqueSubsurfaceEXT;
+
+  // Optional. Valid only if remixapi_MaterialInfo contains
+  // remixapi_MaterialInfoOpaqueEXT in its pNext chain.
+  //
+  // Fork (2026-10-06): opts an API-created opaque material into the sky-ambient
+  // term that the resolver adds to opacity-lighting-approximated particles (see
+  // evaluateOpaqueApproximations in resolve.slangh). Particle lighting in Remix is
+  // approximated as albedo * froxel radiance cache, and that cache is filled only
+  // by NEE over the analytic light pool - it carries no sky term. Under
+  // rtx.skyMode = 1 (Numos) the cache also loses its consumer gain
+  // (rtx.volumetrics.volumetricConsumerGain drops from a hardcoded 1.0 to the
+  // weather preset value, 0.008 by default), so particles in open air render as
+  // black silhouettes against a bright sky.
+  //
+  // Upstream sets the equivalent material flag for weather precipitation only, on
+  // the grounds that sky visibility is unknowable for arbitrary captured game
+  // particles (indoor smoke must not glow sky-blue). A caller that spawns its own
+  // particles and knows they are outdoors can set this legitimately - the same
+  // guarantee the precipitation spawn-time shelter probe provides.
+  //
+  // Ignored outside Numos, and additionally gated at runtime by
+  // cb.particleSkyAmbientScale (driven by precipitationSkyLight), which weather
+  // presets may zero out.
+  typedef struct remixapi_MaterialInfoOpaqueSkyLitParticleEXT {
+    remixapi_StructType sType;
+    void*               pNext;
+    remixapi_Bool       skyLitParticle;
+  } remixapi_MaterialInfoOpaqueSkyLitParticleEXT;
 
   typedef struct remixapi_MaterialInfoTranslucentEXT {
     remixapi_StructType sType;
@@ -504,6 +542,7 @@ extern "C" {
     REMIXAPI_INSTANCE_CATEGORY_BIT_THIRD_PERSON_PLAYER_BODY  = 1 << 19,
     REMIXAPI_INSTANCE_CATEGORY_BIT_IGNORE_BAKED_LIGHTING     = 1 << 20,
     REMIXAPI_INSTANCE_CATEGORY_BIT_IGNORE_ALPHA_CHANNEL      = 1 << 21,
+    // Deprecated. Reserved for API compatibility and ignored by the runtime.
     REMIXAPI_INSTANCE_CATEGORY_BIT_IGNORE_TRANSPARENCY_LAYER = 1 << 22,
     REMIXAPI_INSTANCE_CATEGORY_BIT_PARTICLE_EMITTER          = 1 << 23,
     REMIXAPI_INSTANCE_CATEGORY_BIT_SMOOTH_NORMALS            = 1 << 24,

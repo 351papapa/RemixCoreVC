@@ -14,6 +14,7 @@
 #include "game_vc/CWorld.h"
 #include "game_vc/CTimer.h"
 #include "game_vc/CCamera.h"
+#include "game_vc/CDraw.h"
 #include "game_vc/CCoronas.h"
 #include "game_vc/CPools.h"
 #include "game_vc/CScene.h"
@@ -1320,7 +1321,7 @@ static RpAtomic* Flame_FirstAtomicCB(RpAtomic* atomic, void* data) {
     *(RpAtomic**)data = atomic;
     return nullptr;   // 取第一个即停止
 }
-static bool Flame_GetMuzzle(CVector& out, CVector& outR, CVector& outU) {
+static bool Flame_GetMuzzle(CVector& out, CVector& outR, CVector& outU, CVector& outA) {
     CPed* player = FindPlayerPed();
     if (!player) return false;
     RwObject* obj = player->m_pRwObject;
@@ -1336,10 +1337,82 @@ static bool Flame_GetMuzzle(CVector& out, CVector& outR, CVector& outU) {
     // 垂直于枪口的平面 = 手骨矩阵的 right × up
     outR = CVector(mats[idx].right.x, mats[idx].right.y, mats[idx].right.z);
     outU = CVector(mats[idx].up.x,    mats[idx].up.y,    mats[idx].up.z);
+    outA = CVector(mats[idx].at.x,    mats[idx].at.y,    mats[idx].at.z);
     RwV3d off = { 1.30f, 0.0f, 0.56f }, p;
     RwV3dTransformPoints(&p, &off, 1, &mats[idx]);
     out = CVector(p.x, p.y, p.z);
     return true;
+}
+
+// Classic Axis owns the third-person camera while the player holds the aim
+// button.  Rebuild the crosshair ray from that camera directly instead of
+// calling the game's helper: Classic Axis patches that helper and also
+// temporarily changes the camera mode during FireAreaEffect, so its result
+// is not stable at the point where this emitter is rendered.
+static bool Flame_GetAimDirection(CVector& out) {
+    const CCam& cam = TheCamera.m_asCams[TheCamera.m_nActiveCam];
+    const float frontLen = sqrtf(cam.m_vecFront.x * cam.m_vecFront.x
+                                + cam.m_vecFront.y * cam.m_vecFront.y
+                                + cam.m_vecFront.z * cam.m_vecFront.z);
+    if (frontLen < 1.0e-4f)
+        return false;
+
+    const float fov = CDraw::ms_fFOV;
+    const float aspect = CDraw::ms_fAspectRatio;
+    if (!(fov > 1.0f && fov < 179.0f))
+        return false;
+
+    // This is the same projection used by ClassicAxis' replacement for
+    // Find3rdPersonCamTargetVector (Main.cpp, VC path).  The camera front
+    // contains the actual mouse pitch; the hair multipliers only describe the
+    // fixed crosshair offset from the screen centre.
+    const float halfFov = tanf(DEGTORAD(fov * 0.5f));
+    const float dx = halfFov * 2.0f * (CCamera::m_f3rdPersonCHairMultX - 0.5f);
+    const float dy = halfFov * 2.0f * (0.5f - CCamera::m_f3rdPersonCHairMultY)
+                   / ((aspect > 0.1f) ? aspect : 1.0f);
+    const CVector front(cam.m_vecFront.x / frontLen,
+                        cam.m_vecFront.y / frontLen,
+                        cam.m_vecFront.z / frontLen);
+    const CVector up(cam.m_vecUp.x, cam.m_vecUp.y, cam.m_vecUp.z);
+    const CVector right(front.y * up.z - front.z * up.y,
+                        front.z * up.x - front.x * up.z,
+                        front.x * up.y - front.y * up.x);
+    CVector dir(front.x + up.x * dy + right.x * dx,
+                front.y + up.y * dy + right.y * dx,
+                front.z + up.z * dy + right.z * dx);
+    const float len = sqrtf(dir.x * dir.x + dir.y * dir.y + dir.z * dir.z);
+    if (len < 1.0e-4f)
+        return false;
+    out = CVector(dir.x / len, dir.y / len, dir.z / len);
+    return true;
+}
+// 由"喷射方向"重建 emitter 基。粒子沿实例法线（mesh +Z）喷出，所以法线必须直接来自
+// 瞄准方向，而不是手骨叉乘（抬头时右手骨叉乘会退化成水平方向）。up 取手骨 up 轴在
+// 法平面上的投影（保持平视时的贴图滚转），right = up x at。平视时该基与旧的
+// (right=手骨 up, up=手骨 right) 完全等价，所以平视外观/行为不变。
+static void Flame_BuildJetBasis(const CVector& aim, int emitSign, const CVector& upRef,
+                                CVector& outRight, CVector& outUp) {
+    const float s = (emitSign < 0) ? -1.0f : 1.0f;
+    const CVector at(aim.x * s, aim.y * s, aim.z * s);
+    CVector up = upRef;
+    float d = up.x * at.x + up.y * at.y + up.z * at.z;
+    up.x -= at.x * d; up.y -= at.y * d; up.z -= at.z * d;
+    float ul = sqrtf(up.x * up.x + up.y * up.y + up.z * up.z);
+    if (ul < 1.0e-3f) {
+        // 手骨轴与喷射方向平行（垂直朝天时常见）：退到世界 Z，再退到世界 Y。
+        const CVector fallback[2] = { CVector(0.0f, 0.0f, 1.0f), CVector(0.0f, 1.0f, 0.0f) };
+        for (int i = 0; i < 2 && ul < 1.0e-3f; ++i) {
+            up = fallback[i];
+            d = up.x * at.x + up.y * at.y + up.z * at.z;
+            up.x -= at.x * d; up.y -= at.y * d; up.z -= at.z * d;
+            ul = sqrtf(up.x * up.x + up.y * up.y + up.z * up.z);
+        }
+    }
+    if (ul > 1.0e-6f) { up.x /= ul; up.y /= ul; up.z /= ul; }
+    outUp = up;
+    outRight = CVector(up.y * at.z - up.z * at.y,
+                       up.z * at.x - up.x * at.z,
+                       up.x * at.y - up.y * at.x);
 }
 
 // ============================================================
@@ -1438,6 +1511,9 @@ static void Flame_UpdatePlateMatrix(const CVector& pos, const CVector& w, const 
     if (!g_flamePlateFrame) return;
     float scl = vehremix::s_flameMuzzleQuadSize / 0.3f;
     RwMatrix* cm = RwFrameGetMatrix(g_flamePlateFrame);
+    // 法线 = right x up。抬手瞄准时手骨滚转会把叉乘翻成朝下，粒子继承板法线就会往
+    // 地面喷；这里按瞄准方向纠正符号（镜像宽度轴，法线随之翻转）。
+
     cm->right.x = w.x * scl;  cm->right.y = w.y * scl;  cm->right.z = w.z * scl;
     cm->up.x = h.x * scl;     cm->up.y = h.y * scl;     cm->up.z = h.z * scl;
     cm->at.x = cm->right.y * cm->up.z - cm->right.z * cm->up.y;
@@ -1447,6 +1523,7 @@ static void Flame_UpdatePlateMatrix(const CVector& pos, const CVector& w, const 
     RwMatrixUpdate(cm);
     RwFrameUpdateObjects(g_flamePlateFrame);
 }
+
 
 // 渲染板（在 drawingEvent 里调用，与手动 quad 同一时机）。
 // 需要世界光照渲染：板材质表面属性=1，与车辆 clump 里板子光照一致。
@@ -2249,35 +2326,78 @@ public:
                     //   独立渲染，不挂玩家 clump（避免 RpClumpAddAtomic 插到列表头
                     //   导致游戏武器定位代码拿到 NULL skin hierarchy 崩溃）。
                     //   摆放逻辑与手动 quad 完全一致（同 Flame_GetMuzzle + 同轴序）
-                    CVector muzzle, mzR, mzU;
-                    if (!Flame_GetMuzzle(muzzle, mzR, mzU) && player) {
+                    CVector muzzle, mzR, mzU, mzA;
+                    if (!Flame_GetMuzzle(muzzle, mzR, mzU, mzA) && player) {
                         // 骨骼失败回退：玩家位置上方 1.2 米，平面用玩家实体矩阵的 right/up
                         CVector pos = player->GetPosition();
                         muzzle = CVector(pos.x, pos.y, pos.z + 1.2f);
                         mzR = CVector(1.0f, 0.0f, 0.0f);
                         mzU = CVector(0.0f, 1.0f, 0.0f);
+                        mzA = CVector(0.0f, 0.0f, 1.0f);
                         if (player->m_pRwObject && player->m_pRwObject->type == rpCLUMP) {
                             RwFrame* pf = RpClumpGetFrame((RpClump*)player->m_pRwObject);
                             if (pf) {
                                 RwMatrix* pm = RwFrameGetMatrix(pf);
                                 mzR = CVector(pm->right.x, pm->right.y, pm->right.z);
                                 mzU = CVector(pm->up.x, pm->up.y, pm->up.z);
+                                mzA = CVector(pm->at.x, pm->at.y, pm->at.z);
                             }
                         }
                     }
 
-                    if (migrationfx::JetOwns()) {
+                    // 喷射方向：Classic Axis 活动相机的准星射线；相机不可用时才回退
+                    // 到 RenderWare 相机或手骨。不要使用 AddParticle 的 FIREBALL dir：
+                    // 原版/Classic Axis 会在发射链路中临时切换相机模式，且附近火球会污染它。
+                    CVector camAtDir;
+                    bool camAtOk = false;
+                    if (Scene.m_pCamera) {
+                        RwFrame* cf = RwCameraGetFrame(Scene.m_pCamera);
+                        if (cf) {
+                            const RwMatrix* cm = RwFrameGetLTM(cf);
+                            const float cl = sqrtf(cm->at.x * cm->at.x + cm->at.y * cm->at.y + cm->at.z * cm->at.z);
+                            if (cl > 1.0e-4f) {
+                                camAtDir = CVector(cm->at.x / cl, cm->at.y / cl, cm->at.z / cl);
+                                camAtOk = true;
+                            }
+                        }
+                    }
+
+                    // 方向优先级：Classic Axis 准星射线 -> RenderWare 相机 at -> 手骨 at。
+                    CVector aim;
+                    bool haveAim = false;
+                    if (Flame_GetAimDirection(aim)) {
+                        haveAim = true;
+                    } else if (camAtOk) {
+                        aim = camAtDir; haveAim = true;
+                    } else {
+                        const float alen = sqrtf(mzA.x * mzA.x + mzA.y * mzA.y + mzA.z * mzA.z);
+                        if (alen > 1.0e-4f) {
+                            aim = CVector(mzA.x / alen, mzA.y / alen, mzA.z / alen);
+                            haveAim = true;
+                        }
+                    }
+
+                    // The authored profile currently uses -2500 cm/s, so the
+                    // emitter normal must be -aim.  Derive the sign after the
+                    // INI profile is loaded, while avoiding the old one-frame
+                    // horizontal calibration and its stale state.
+                    CVector jetR = mzU, jetU = mzR;
+                    const bool jetOwns = migrationfx::JetOwns();
+                    const int emitSign = migrationfx::authoredJet.desc.initialVelocityFromNormal < 0.0f ? -1 : 1;
+                    if (haveAim) Flame_BuildJetBasis(aim, emitSign, mzR, jetR, jetU);
+                    if (jetOwns) {
                         RwMatrix world; RwMatrixSetIdentity(&world);
                         const float scale=vehremix::s_flameMuzzleQuadSize/.3f;
-                        world.right={mzU.x*scale,mzU.y*scale,mzU.z*scale}; world.up={mzR.x*scale,mzR.y*scale,mzR.z*scale};
+                        world.right={jetR.x*scale,jetR.y*scale,jetR.z*scale}; world.up={jetU.x*scale,jetU.y*scale,jetU.z*scale};
                         world.at={world.right.y*world.up.z-world.right.z*world.up.y,world.right.z*world.up.x-world.right.x*world.up.z,world.right.x*world.up.y-world.right.y*world.up.x};
+
                         world.pos={muzzle.x,muzzle.y,muzzle.z};
                         migrationfx::ObserveJet(true,&world);
                         Flame_SetPlateVisible(false);
                     }
                     else if (Flame_EnsurePlate()) {
                         // 与手动 quad 相同：宽度轴=手骨 up、高度轴=right（修正 90° 朝向）
-                        Flame_UpdatePlateMatrix(muzzle, mzU, mzR);
+                        Flame_UpdatePlateMatrix(muzzle, jetR, jetU);
                         Flame_SetPlateVisible(true);
                     }
                     else {

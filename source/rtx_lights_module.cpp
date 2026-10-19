@@ -18,9 +18,9 @@
 #include "RemixLights.h"
 #include "CityLights.h"
 #include "CoronaBoard.h"
-#include "EmissiveControl.h"
 #include "RoughnessControl.h"
 #include "WeatherBridge.h"
+#include "WindowLightBridge.h"
 #include "PreloadLOD.h"
 #include "WetTagProbe.h"
 #include "LightCulling.h"
@@ -1886,6 +1886,18 @@ static void PatchPointLightStubs() {
 // ============================================================
 // Corona collector helper
 // ============================================================
+// 远处 LOD 模型上的"假反光"贴图 corona（particle.txd 里的 coronareflect）：
+// 它只是给远处车/建筑模拟高光的 sprite，不是真实光源。保持原生 sprite 渲染，
+// 但不进入 corona -> RTX 光源收集（否则远处会凭空多出一堆小球灯）。
+static bool IsFakeReflectionCorona(void* texture) {
+    static int enabled = -1;
+    if (enabled < 0)
+        enabled = GetPrivateProfileIntA("Lights", "SkipFakeReflectionCorona", 1,
+                                        ".\\VCRTXRemix\\RTXLights.ini") != 0 ? 1 : 0;
+    if (!enabled || !texture) return false;
+    const char* name = RwTextureGetName((RwTexture*)texture);
+    return name && _stricmp(name, "coronareflect") == 0;
+}
 static void CollectCorona(unsigned int id, unsigned char r, unsigned char g,
     unsigned char b, unsigned char a, const CVector* p, float rad)
 {
@@ -2038,7 +2050,7 @@ static void __cdecl HookedRegCoronaTex(unsigned int id, unsigned char r, unsigne
 {
     if (!VehLights_FilterCoronaTex(id, r, g, b, a, p, rd, fc, tx, fl, rf, a11, a12, na, a14, a15))
         return;
-    CollectCorona(id, r, g, b, a, p, rd);
+    if (!IsFakeReflectionCorona(tx)) CollectCorona(id, r, g, b, a, p, rd);
 
     // checkpoint (贴图版): 反查 tx 是不是 gpCoronaTexture[5/6/7]
     int ti = CP_TexTypeIndex(tx);
@@ -2069,7 +2081,8 @@ static void __cdecl HookedRegCoronaType(unsigned int id, unsigned char r, unsign
 {
     if (!VehLights_FilterCoronaType(id, r, g, b, a, p, rd, fc, ct, fl, rf, a11, a12, na, a14, a15))
         return;
-    CollectCorona(id, r, g, b, a, p, rd);
+    // 类型版：ct 是 gpCoronaTexture 的下标，反查贴图名后再判断。
+    if (!IsFakeReflectionCorona(ct < 9 ? ((RwTexture**)0x695538)[ct] : nullptr)) CollectCorona(id, r, g, b, a, p, rd);
 
     // checkpoint (类型版): 直接用类型号 ct
     if (CP_IsCheckpointType(ct)) {
@@ -2119,7 +2132,6 @@ public:
             // The merged host owns the occlusion/ray culling implementation;
             // load the same RTXLights.ini that supplies the other light keys.
             LightCulling_LoadConfig(".\\VCRTXRemix\\RTXLights.ini");
-            EmissiveControl_LoadConfig();
             RoughnessControl_LoadConfig();
             WeatherBridge_LoadConfig();
             LoadMinHook();
@@ -2162,6 +2174,7 @@ public:
 
         Events::restartGameEvent += []() {
             WeatherBridge_ResetForLoad();
+            WindowLightBridge_ResetForLoad();
         };
 
         Events::drawingEvent.before += []() {
@@ -2182,10 +2195,10 @@ public:
             HeliSearchlight_Submit();
             SubmitAll();
             LightCulling_EndFrame();
-            EmissiveControl_Update();
             RoughnessControl_Update();
             WetTagProbe_Update();    // WetTagProbe (Milestone 0 - REMOVE AFTER VERIFICATION)
             WeatherBridge_Update();
+            WindowLightBridge_Update();
             coronaboard::Render();     // City corona -> world-space Im3D board
             coronaboard::DiagRenderPath();
             CP_Render();               // ★ 新增: 绘制 checkpoint corona 纸片

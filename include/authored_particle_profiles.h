@@ -96,7 +96,10 @@ inline void LoadAuthoredProfiles(){
     d.attractorForce=0.0f;
     d.restrictVelocityX=false;
     d.restrictVelocityY=false;
-    d.restrictVelocityZ=1;
+    // The jet may be aimed above or below the horizon.  Restricting world-Z
+    // would erase its vertical velocity on every evolve step and flatten the
+    // particle stream after the first frame.
+    d.restrictVelocityZ=false;
     d.billboardType=2;
     d.spriteSheetMode=0;
     d.collisionMode=0;

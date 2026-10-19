@@ -13,7 +13,7 @@
     <ClCompile Include="source\rtx_lights_module.cpp" />
     <ClCompile Include="source\StadiumLed.cpp" />
     <ClCompile Include="source\CityLights.cpp" />
-    <ClCompile Include="source\CoronaBoard.cpp" /><ClCompile Include="source\EmissiveControl.cpp" /><ClCompile Include="source\IniConfig.cpp" /><ClCompile Include="source\LightCulling.cpp" /><ClCompile Include="source\LightRayOcclusion.cpp" /><ClCompile Include="source\PreloadLOD.cpp" /><ClCompile Include="source\RemixLights.cpp" /><ClCompile Include="source\RoughnessControl.cpp" /><ClCompile Include="source\Utils.cpp" /><ClCompile Include="source\WeatherBridge.cpp" /><ClCompile Include="source\WetTagProbe.cpp" />
+    <ClCompile Include="source\CoronaBoard.cpp" /><ClCompile Include="source\IniConfig.cpp" /><ClCompile Include="source\LightCulling.cpp" /><ClCompile Include="source\LightRayOcclusion.cpp" /><ClCompile Include="source\PreloadLOD.cpp" /><ClCompile Include="source\RemixLights.cpp" /><ClCompile Include="source\RoughnessControl.cpp" /><ClCompile Include="source\Utils.cpp" /><ClCompile Include="source\WeatherBridge.cpp" /><ClCompile Include="source\WetTagProbe.cpp" /><ClCompile Include="source\WindowLightBridge.cpp" />
     <ClCompile Include="source\veh_lights_module.cpp" />
     <ClCompile Include="source\colorfix.cpp" /><ClCompile Include="source\skybox.cpp" /><ClCompile Include="source\SkyBrightness.cpp" /><ClCompile Include="source\SunMoon.cpp" />
     <ClCompile Include="source\water_lab_module.cpp" /><ClCompile Include="vendor\xxhash\xxhash.c" />
@@ -21,7 +21,7 @@
   <ItemGroup>
     <ClInclude Include="include\StadiumLed.h" />
     <ClInclude Include="include\LightSourceLog.h" />
-    <ClInclude Include="include\LightSourceLog.inc" />
+    <ClInclude Include="include\LightSourceLog.inc" /><ClInclude Include="include\WindowLightBridge.h" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
 </Project>

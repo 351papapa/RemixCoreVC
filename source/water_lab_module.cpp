@@ -464,6 +464,12 @@ private:
   }
   bool createBall() {
     remixapi_MaterialInfoOpaqueEXT opaque{};opaque.sType=REMIXAPI_STRUCT_TYPE_MATERIAL_INFO_OPAQUE_EXT;
+    // API sync 2026-10-19: the runtime now reads these (caller reports 0.1000.1).
+    // Old callers fell back to 1/1/1 in the runtime, so keep that behaviour explicit.
+    opaque.enableDlssControlMask = 1;
+    opaque.dlssControlMaskIntensity = 1.0f;
+    opaque.dlssControlMaskToneStrength = 1.0f;
+    opaque.dlssControlMaskStructuralStrength = 1.0f;
     opaque.albedoConstant={0.9f,0.2f,0.025f};opaque.opacityConstant=1;opaque.roughnessConstant=0.24f;
     opaque.alphaTestType=7; // Always pass, matching the Remix API wrapper default.
     remixapi_MaterialInfo info{};info.sType=REMIXAPI_STRUCT_TYPE_MATERIAL_INFO;info.pNext=&opaque;info.hash=0x574154455242414Cull;
@@ -1072,6 +1078,11 @@ private:
     if(intensity<=0.005f)return true;                 // nothing to draw at night
     remixapi_MaterialInfoOpaqueEXT sheet{};
     sheet.sType=REMIXAPI_STRUCT_TYPE_MATERIAL_INFO_OPAQUE_EXT;
+    // API sync 2026-10-19: explicit old-runtime defaults (see CoronaBoard).
+    sheet.enableDlssControlMask = 1;
+    sheet.dlssControlMaskIntensity = 1.0f;
+    sheet.dlssControlMaskToneStrength = 1.0f;
+    sheet.dlssControlMaskStructuralStrength = 1.0f;
     sheet.albedoConstant={0,0,0};
     sheet.opacityConstant=1;sheet.roughnessConstant=1;
     sheet.alphaTestType=7;

@@ -939,6 +939,12 @@ static remixapi_MeshHandle MeshForColor(unsigned char r, unsigned char g, unsign
 
     remixapi_MaterialInfoOpaqueEXT opaque{};
     opaque.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_INFO_OPAQUE_EXT;
+    // API sync 2026-10-19: the runtime now reads these (caller reports 0.1000.1).
+    // Old callers fell back to 1/1/1 in the runtime, so keep that behaviour explicit.
+    opaque.enableDlssControlMask = 1;
+    opaque.dlssControlMaskIntensity = 1.0f;
+    opaque.dlssControlMaskToneStrength = 1.0f;
+    opaque.dlssControlMaskStructuralStrength = 1.0f;
     // Albedo must be the lamp's colour, not white.
     //
     // This was {1,1,1} from the first version and is the reason lowering
