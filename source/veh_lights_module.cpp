@@ -1,4 +1,4 @@
-#include <string>
+﻿#include <string>
 #include "GameLogPath.h"
 /**
  * @file Main.cpp
@@ -1596,10 +1596,38 @@ static void PublishWetnessNoRainZones() {
     }
 }
 
-// Runtime owns all rain particles; keep only the game-area bridge.
+// Physics integrates move speed with a timestep scaled by 50, not seconds.
+static void PublishLensRainMotion() {
+    static unsigned int lastFrame = 0;
+    static bool hasPublished = false;
+    const unsigned int frame = CTimer::m_FrameCounter;
+    if (hasPublished && frame == lastFrame) return;
+    CVector velocity(0.0f, 0.0f, 0.0f);
+    auto* player = FindPlayerPed();
+    if (player && !CTimer::m_UserPause && !CTimer::m_CodePause) {
+        const CPhysical* physical = player;
+        if (player->m_bInVehicle && player->m_pVehicle) {
+            physical = player->m_pVehicle;
+        }
+        velocity = physical->m_vecMoveSpeed * 50.0f;
+        const float speedSquared = velocity.x * velocity.x + velocity.y * velocity.y + velocity.z * velocity.z;
+        if (!std::isfinite(speedSquared) || speedSquared > 120.0f * 120.0f) {
+            velocity = CVector(0.0f, 0.0f, 0.0f);
+        }
+    }
+    char packet[160];
+    sprintf_s(packet, "1 %u %.6f %.6f %.6f", frame, velocity.x, velocity.y, velocity.z);
+    if (vehremix::SetGameValue("__lensRain.motion_v1", packet)) {
+        lastFrame = frame;
+        hasPublished = true;
+    }
+}
+
+// Runtime owns rain particles; publish game conditions and physical motion.
 static void RuntimePrecipitation_Update() {
     PublishWetnessNoRainZones();
     if (!vehremix::IsReady()) return;
+    PublishLensRainMotion();
     // VC 1.0: OldWeatherType 0xA10AAA, NewWeatherType 0xA10A2E.
     const int oldWeather = CWeather::OldWeatherType;
     const int newWeather = CWeather::NewWeatherType;
@@ -2668,6 +2696,12 @@ public:
 
             const bool alarmActive = vehflags::IsVehicleAlarmActive(*v); // ���������� m_nAlarmState @ 0x1A4
             const bool alarmBlinkOn = alarmActive && vehflags::AlarmBlinkGateOn();
+            // Unlike an additive OR, the alarm dark phase must override normal
+            // head/tail lights exactly as headTexOn/tailTexOn do below.
+            vehremix::SetFlareSourceState(v, lightSpace.forward,
+                !isBlownUp && (alarmActive ? alarmBlinkOn : baseFrontOn),
+                !isBlownUp && (alarmActive ? alarmBlinkOn : baseTailOn),
+                !isBlownUp && brakeOn, !isBlownUp && revOn);
 
             if (!isBlownUp && (baseFrontOn || alarmBlinkOn) && d.dHeadlights2) {
                 DrawHeadlights2Mirrored(v, d.dHeadlights2, cameraLOD);
@@ -3248,7 +3282,10 @@ public:
             // ★ 贴图切换载具(TXD 含 lights/lightson): 夜晚尾灯由 lightson 贴图自发光表现,
             //   不再设置 RTX 尾灯球灯, 避免双亮(刹车灯/倒车灯不受影响)
             const bool skipTailRTX = isNight && d.texSwitchEnabled;
-            if (!isBlownUp && (baseTailOn || alarmBlinkOn) && !skipTailRTX) {
+            vehremix::SetTailFlareOnly(v, skipTailRTX);
+            // Even when the housing material owns illumination, retain these
+            // same positions/damage checks for flare. The bridge skips its sphere.
+            if (!isBlownUp && (baseTailOn || alarmBlinkOn)) {
                 // custom taillights dummy — use cached local position for reliable world coords
                 if (d.hasTaillightsCache) {
                     if(d.taillightCacheFrame) DrawSphereMirrored(d.taillightCacheFrame,5110u,
@@ -3416,7 +3453,7 @@ public:
                 }
             };
             emitMeshes({&d.headlightsL,&d.headlightsR},MeshHead,baseFrontOn||alarmBlinkOn,100000u,255,255,210,vehremix::s_hlRadianceScale,0,vehremix::s_vol_Headlight);
-            emitMeshes({&d.taillightsL,&d.taillightsR,&d.taillights2L,&d.taillights2M,&d.taillights2R},MeshTail,(baseTailOn||alarmBlinkOn)&&!skipTailRTX,110000u,255,40,40,vehremix::s_tlRadianceScale,vehremix::s_tlSphereRadius,vehremix::s_vol_Taillight);
+            emitMeshes({&d.taillightsL,&d.taillightsR,&d.taillights2L,&d.taillights2M,&d.taillights2R},MeshTail,(baseTailOn||alarmBlinkOn),110000u,255,40,40,vehremix::s_tlRadianceScale,vehremix::s_tlSphereRadius,vehremix::s_vol_Taillight);
             emitMeshes({&d.brakesL,&d.brakesM,&d.brakesR},MeshBrake,brakeOn,120000u,255,40,40,vehremix::s_blRadianceScale,vehremix::s_blSphereRadius,vehremix::s_vol_Brakelight);
             emitMeshes({&d.reversingL,&d.reversingR},MeshReverse,revOn&&!isBike,130000u,255,255,255,vehremix::s_rvRadianceScale,vehremix::s_rvSphereRadius,vehremix::s_vol_Reversing);
             emitMeshes({&d.indicatorsLF},MeshIndicatorF,indicL,140000u,255,200,0,vehremix::s_indRadianceScale,vehremix::s_indSphereRadius,vehremix::s_vol_Indicator);

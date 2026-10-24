@@ -411,8 +411,11 @@ inline bool DrawFireWave(float x,float y,float z,uint32_t ageMs) {
 }
 inline void Observe(int type, const CVector* pos, const CVector* dir) {
     if (!enabled || !installed || !ready || !pos || CTimer::m_UserPause || CTimer::m_CodePause) return;
-    if (type == 39) {
-        if (!wheelContext) return;
+    // Automobile contacts supply the exact tyre position and outward direction.
+    // Bikes also emit WATERSPRAY without this hook; retain their native event
+    // position/direction so hiding the shared native list has a GPU replacement.
+    // The runtime projects this emitter onto water/puddles and owns wetness.
+    if (type == 39 && wheelContext) {
         pos = &wheelPosition; dir = &wheelDirection;
     }
     if (!acceptsSource(type, heliDownwash) || !acceptsImpact(type,bulletImpact,chainsawContact)) return;

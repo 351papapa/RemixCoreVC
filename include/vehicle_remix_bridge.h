@@ -1,4 +1,6 @@
 ﻿#include "GameLogPath.h"
+#include "CoronaBoard.h"
+#include "CoronaBoardMath.h"
 #pragma once
 
 #include "config.h"
@@ -29,6 +31,35 @@
 #include "game_vc/rw/rwcore.h"
 
 namespace vehremix {
+    // Flare eligibility uses the same resolved switches as the bulb textures.
+    // No persistent vehicle pointers: this context is consumed during one render callback.
+    struct FlareSourceState {
+        CVehicle* vehicle = nullptr;
+        unsigned frame = ~0u;
+        CVector forward;
+        bool head = false, tail = false, brake = false, reverse = false;
+        bool tailFlareOnly = false;
+    };
+    static FlareSourceState s_flareSource;
+    inline void SetFlareSourceState(CVehicle* vehicle, const CVector& forward,
+        bool head, bool tail, bool brake, bool reverse) {
+        s_flareSource = {vehicle, CTimer::m_FrameCounter, forward, head, tail, brake, reverse};
+    }
+    inline bool FlareSourceOn(CVehicle* vehicle, unsigned id) {
+        if (s_flareSource.vehicle != vehicle || s_flareSource.frame != CTimer::m_FrameCounter) return false;
+        return coronaboard::VehicleFlareSourceOn(id, s_flareSource.head, s_flareSource.tail,
+            s_flareSource.brake, s_flareSource.reverse);
+    }
+
+    inline void SetTailFlareOnly(CVehicle* vehicle, bool enabled) {
+        if (s_flareSource.vehicle == vehicle && s_flareSource.frame == CTimer::m_FrameCounter)
+            s_flareSource.tailFlareOnly = enabled;
+    }
+    inline bool TailFlareOnly(CVehicle* vehicle, unsigned id) {
+        return s_flareSource.vehicle == vehicle && s_flareSource.frame == CTimer::m_FrameCounter
+            && s_flareSource.tailFlareOnly
+            && coronaboard::VehicleFlareSourceOn(id, false, true, false, false);
+    }
     static constexpr float kPositionChangeThresholdSq = 0.0025f; // 0.05^2
     static constexpr float kColorChangeThreshold = 0.05f;
     static constexpr float kRadiusChangeThreshold = 0.01f;
@@ -1151,6 +1182,17 @@ mat.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_INFO;
             }
         }
         uint64_t hash = MakeHash(v, id);
+        // These IDs identify active rear bulbs, excluding sirens, plates and exhaust.
+        const bool rearBulb = id == 5110 || id == 5111 || (id >= 5120 && id <= 5127)
+            || id == 5130 || id == 5131 || (id >= 110000 && id < 140000);
+        if (v && rearBulb && radianceScale > 0.f && FlareSourceOn(v, id)) {
+            const CVector rear = s_flareSource.forward * -1.f;
+            coronaboard::PushVehicleFlare(hash, px, py, pz, rear.x, rear.y, rear.z,
+                85.f, r, g, b, a, true);
+        }
+        // At night a texture-switched tail housing already emits its own light.
+        // Reuse the exact bulb selection for flare without adding a sphere light.
+        if (TailFlareOnly(v, id)) return;
         float radR = (r / 255.0f) * (a / 255.0f) * radianceScale;
         float radG = (g / 255.0f) * (a / 255.0f) * radianceScale;
         float radB = (b / 255.0f) * (a / 255.0f) * radianceScale;
@@ -1227,6 +1269,13 @@ mat.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_INFO;
             }
         }
         uint64_t hash = MakeHash(v, id);
+        if (v && radianceScale > 0.f && FlareSourceOn(v, id)) {
+            // A model's dummy/mesh +Y can point into its housing. Bulb visibility
+            // follows vehicle +Y (or the bike chassis), as VC's coronas do.
+            const CVector& outward = s_flareSource.forward;
+            coronaboard::PushVehicleFlare(hash, px, py, pz, outward.x, outward.y, outward.z,
+                85.f, r, g, b, a, false);
+        }
         float radR = (r / 255.0f) * (a / 255.0f) * radianceScale;
         float radG = (g / 255.0f) * (a / 255.0f) * radianceScale;
         float radB = (b / 255.0f) * (a / 255.0f) * radianceScale;

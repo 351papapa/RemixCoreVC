@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <vector>
 #include "CPed.h"
+#include "CCamera.h"
 #include "CBoat.h"
 #include "CClumpModelInfo.h"
 #include "CSimpleModelInfo.h"
@@ -18,7 +19,7 @@
 #include "enums/eModelID.h"
 #include "enums/eVehicleType.h"
 #include <remixapi/bridge_remix_api.h>
-#include "GameLogPath.h"
+#include "waterlab/GameLogPath.h"
 #include "WaveField.h"
 #include "OceanWaves.h"
 #include "WaterContact.h"
@@ -27,6 +28,7 @@
 #include "CColPoint.h"
 #include "SurfaceFoam.h"
 #include "ShoreGeometry.h"
+#include "GpuWaterBridge.h"
 #include <remixapi/water_controls.h>
 
 namespace waterlab {
@@ -71,6 +73,7 @@ public:
     const DWORD wall = GetTickCount();
     if (wall - lastConfig > 500) { readConfig(); lastConfig = wall; }
     readControls();
+    if (!replacesNativeWater()) { updateCameraMedium(false); }
     const bool active=enabled&&controls.enabled;
     if(active!=wasActive){
       placed=false;oceanReady=false;lastTime=0;ballActive=false;
@@ -87,9 +90,10 @@ public:
   void tick() {
     const DWORD wall=GetTickCount();
     auto ped = player();
-    if (!enabled || !controls.enabled || !ped || failed) return;
+    if (!enabled || !controls.enabled || !ped || failed) { gpuBridge.deactivate(); updateCameraMedium(false); return; }
     LARGE_INTEGER tickStart{};QueryPerformanceCounter(&tickStart);
-    if (!apiReady && !initializeApi()) return;
+    if (!apiReady && !initializeApi()) { gpuBridge.deactivate(); updateCameraMedium(false); return; }
+    gpuBridge.poll();
     if(testBoatRequested){testBoatRequested=false;spawnTestBoat(ped);}
     if(testObjectRequested){testObjectRequested=false;spawnTestObject(ped);}
     const unsigned now = at<unsigned>(0x974B2C);
@@ -104,10 +108,14 @@ public:
     if (!placed) place(ped);
     if (!placed) return;
     if (resetRequested) { place(ped); resetRequested=false; }
-    if (mode != 0 && at<int>(0x978810) != 0) return;
+    if (mode != 0 && at<int>(0x978810) != 0) { gpuBridge.deactivate(); updateCameraMedium(false); return; }
     if(mode!=0)follow(ped);
     if(mode==2&&!oceanReady&&!buildOcean())return;
+    const bool gpuAllowed=snapshotMs<0&&!testSkipWaterDraw;
+    field.setGpuRecording(gpuAllowed&&gpuBridge.surfaceReady&&gpuBridge.simulationReady);
+    surfaceFoam.field.setGpuRecording(gpuAllowed&&foamEnabled&&gpuBridge.flowReady());
     if (snapshotMs >= 0) {
+      gpuBridge.deactivate();gpuSurfaceFrame=false;
       if (snapshotDirty) {
         field.reset();
         if (snapshotMs > 0) {
@@ -155,7 +163,9 @@ public:
       surfaceFoam.advance(dt);
     }
     if(testFreezeWater){waveTime=0;field.reset();const float life=footWake.lifetime;footWake={};footWake.lifetime=life;}
+    gpuSurfaceFrame=publishGpuSurface(dt);
     draw();
+    updateCameraMedium(replacesNativeWater());
     drawCaustics(dt);
     LARGE_INTEGER tickEnd{};QueryPerformanceCounter(&tickEnd);
     const double cpuMs=1000.0*double(tickEnd.QuadPart-tickStart.QuadPart)/double(performanceFrequency.QuadPart);
@@ -169,6 +179,7 @@ public:
       float surfaceLo=0,surfaceHi=0;for(const auto& p:surfacePositions){surfaceLo=std::min(surfaceLo,p.z);surfaceHi=std::max(surfaceHi,p.z);}
       log("Water controls live=%d amplitude=%.2f wavelength=%.2f interaction=%.2f radius=%.2f surface=%.3f..%.3f solverHz=%d",sharedControls&&GetTickCount()-controls.tick<2000,controls.amplitude,controls.wavelength,controls.interactionStrength,controls.interactionRadius,surfaceLo,surfaceHi,controls.reduceOffscreen&&!inExpandedView()?30:120);
       log("WaterLab CPU including API submission: average=%.3f ms max=%.3f ms samples=%u",cpuTotalMs/std::max(cpuSamples,1u),cpuMaxMs,cpuSamples);
+      log("GPU bridge: surface=%d solver=%d flow=%d frame=%u queueResets=%u; CPU records events only while solver active",gpuSurfaceFrame,field.gpuRecording,surfaceFoam.field.gpuRecording,gpuBridge.frame.sequence,gpuBridge.queueResets);
       log("Simulation domain: radius=%.1f spacing=%.3f circular=%d footPatchSpacing=%.3f",field.center,field.spacing,field.circular,fineSpacing());
       log("Caustics: factor=%.3f level=%d sheet=%d weather=%d hour=%u:%02u",causticFactor(),causticLevel,causticMesh?1:0,int(gameWeather()),unsigned(gameHour()),unsigned(gameMinute()));
       cpuTotalMs=0;cpuMaxMs=0;cpuSamples=0;
@@ -177,6 +188,8 @@ public:
   }
 private:
   WaveField field;
+  GpuWaterBridge gpuBridge;
+  bool gpuSurfaceFrame=false;
   FootWake footWake;
   PedWaterImpact pedWaterImpact;
   float pedWakeTime=0,pedBottomOffset=-1,pedImpactStrength=1;
@@ -192,22 +205,22 @@ private:
   void* diagVehPtr=nullptr;float diagVehDist=-1;int diagVehType=-1;
   int diagFoot[2]={-1,-1};      // -1 not reached, 0 frame unreadable, 1 non-finite,
   float diagDepth[2]={0,0};     // 2 no native water, 3 depth out of range, 4 shallow
-  // Fine foot-wake patch. The wake lives for FootWakeLifetime seconds, which at
-  // walking speed is far longer than a small patch can show, so only its newest
-  // part used to be drawn and the rest looked like it vanished all at once.
-  // The patch is now a 6x6 tile block: +/-9.6 units at the original 0.213
-  // spacing. Widening it costs lattice points, so draw() rasterises the wake
-  // once per frame instead of scanning every section per point.
+  // Keep the existing 91x91 GPU patch while extending resolved ocean crests around the player.
   static constexpr int coarseTilesPerSide=4, fineTilesPerSide=6;
   static constexpr int coarseTileCount=coarseTilesPerSide*coarseTilesPerSide;
   static constexpr int fineTileCount=fineTilesPerSide*fineTilesPerSide;
   static constexpr int tileCount=coarseTileCount+fineTileCount;
   static constexpr int fineCellsPerSide=15*fineTilesPerSide;
   static constexpr int finePointsPerSide=fineCellsPerSide+1;
-  static constexpr float fineHalfExtent=9.6f;
+  static constexpr float fineHalfExtent=16.0f;
   // Coarse cells spanned by half the patch; rounded up so the patch always ends
-  // on a coarse cell boundary, which is what the coarse cut-out below expects.
-  int fineHalfCells() const { return int(std::ceil(fineHalfExtent/field.spacing)); }
+  // on a coarse cell boundary; keep an outer coarse ring even at the smallest radius.
+  int fineHalfCells() const {
+    int half=std::clamp(int(std::floor(fineHalfExtent/field.spacing)),1,15);
+    // Every coarse edge vertex must also exist on the fine boundary to avoid T-junction cracks.
+    while(fineCellsPerSide%(2*half)!=0)--half;
+    return half;
+  }
   float fineStart() const { return (30-fineHalfCells())*field.spacing; }
   float fineSpacing() const { return 2.0f*fineHalfCells()*field.spacing/fineCellsPerSide; }
   std::array<bool,WaveField::size*WaveField::size> nativeMask{};
@@ -248,6 +261,9 @@ private:
   }
   remixapi_Interface api{};
   remixapi_MaterialHandle material{};
+  remixapi_MaterialHandle cameraMediumMaterial{};
+  bool cameraInWater = false;
+  bool cameraMediumInitialized = false;
   remixapi_MaterialHandle ballMaterial{};
   remixapi_MeshHandle ballMesh{};
   SurfaceFoam surfaceFoam;
@@ -329,7 +345,7 @@ private:
 
 
   void log(const char* format,...) {
-    FILE* f=nullptr; PluginLogFopenS(&f,logPath,"ab"); if(!f)return;
+    FILE* f=nullptr; WaterLabLogFopenS(&f,logPath,"ab"); if(!f)return;
     std::fprintf(f,"[%lu] ",GetTickCount());
     va_list args; va_start(args,format); std::vfprintf(f,format,args); va_end(args);
     std::fputc('\n',f); std::fclose(f);
@@ -340,7 +356,7 @@ private:
     char* slash=std::strrchr(iniPath,'\\'); if(slash)slash[1]=0;
     strcpy_s(logPath,GameLogPath("WaterLab.log"));
     strcat_s(iniPath,"WaterLab.ini"); initialized=true;
-    readConfig(); log("WaterLab v10; Runtime master switch, original water fallback, five-second pedestrian wake; native buoyancy unchanged.");
+    readConfig(); log("WaterLab GPU bridge surface-v1/simulation-v3; Runtime master switch, original water fallback, five-second pedestrian wake; native buoyancy unchanged.");
   }
   void readConfig() {
     const bool wasEnabled=enabled;
@@ -411,9 +427,82 @@ private:
     info.spriteSheetRow=1;info.spriteSheetCol=1;
     lastStatus=api.CreateMaterial(&info,&material);
     if(lastStatus!=REMIXAPI_ERROR_CODE_SUCCESS){failed=true;log("Material failed: %d",lastStatus);return false;}
+    if (api.SetCameraMediumMaterial) {
+      // The existing underwater pass owns absorption and scattering.
+      water.transmittanceColor = {1.0f, 1.0f, 1.0f};
+      info.hash = 0x574154455243414Dull;
+      lastStatus = api.CreateMaterial(&info, &cameraMediumMaterial);
+      if (lastStatus != REMIXAPI_ERROR_CODE_SUCCESS) { return false; }
+      log("Camera medium bridge available; separate non-absorbing water medium created");
+    } else {
+      log("Camera medium bridge unavailable; install the matching client and server");
+    }
     if(!createWaterMeshes())return false;
     if (!createBall()||!createFoam()) { failed=true;return false; }
     apiReady=true;log("API initialized. Water and test sphere meshes created successfully.");return true;
+  }
+  bool readCameraPosition(CVector& position) const {
+    if (controls.cameraValid && GetTickCount() - controls.tick < 500) {
+      // The perspective center satisfies clip x = y = w = 0, including Remix free camera.
+      const int rows[3] = {0, 1, 3};
+      double equations[3][4];
+      for (int r = 0; r < 3; ++r) {
+        for (int c = 0; c < 3; ++c) { equations[r][c] = controls.worldToClip[c * 4 + rows[r]]; }
+        equations[r][3] = -controls.worldToClip[12 + rows[r]];
+      }
+      bool valid = true;
+      for (int c = 0; c < 3; ++c) {
+        int pivot = c;
+        for (int r = c + 1; r < 3; ++r) {
+          if (std::abs(equations[r][c]) > std::abs(equations[pivot][c])) { pivot = r; }
+        }
+        if (std::abs(equations[pivot][c]) < 1e-12) { valid = false; break; }
+        for (int k = c; k < 4; ++k) { std::swap(equations[c][k], equations[pivot][k]); }
+        const double divisor = equations[c][c];
+        for (int k = c; k < 4; ++k) { equations[c][k] /= divisor; }
+        for (int r = 0; r < 3; ++r) {
+          if (r == c) { continue; }
+          const double factor = equations[r][c];
+          for (int k = c; k < 4; ++k) { equations[r][k] -= factor * equations[c][k]; }
+        }
+      }
+      if (valid) {
+        position = CVector(float(equations[0][3]), float(equations[1][3]), float(equations[2][3]));
+        if (std::isfinite(position.x) && std::isfinite(position.y) && std::isfinite(position.z)) { return true; }
+      }
+    }
+    const auto* camera = TheCamera.m_pRwCamera;
+    const auto* frame = camera ? RwCameraGetFrame(camera) : nullptr;
+    if (!readable(frame, sizeof(RwFrame))) { return false; }
+    position = CVector(frame->ltm.pos.x, frame->ltm.pos.y, frame->ltm.pos.z);
+    return true;
+  }
+  void updateCameraMedium(bool active) {
+    if (!apiReady || !api.SetCameraMediumMaterial || !cameraMediumMaterial) { return; }
+    bool submerged = false;
+    float depth = 0.0f;
+    if (active) {
+      CVector position;
+      if (readCameraPosition(position)) {
+        float level;
+        if (std::isfinite(position.z) && nativeWater(position.x, position.y, level)) {
+          depth = level - position.z;
+          submerged = depth > (cameraInWater ? -0.03f : 0.03f);
+        }
+      }
+    }
+    if (cameraMediumInitialized && submerged == cameraInWater) { return; }
+    remixapi_CameraMediumInfo info {};
+    info.sType = REMIXAPI_STRUCT_TYPE_CAMERA_MEDIUM_INFO;
+    info.medium = submerged ? cameraMediumMaterial : nullptr;
+    const auto result = api.SetCameraMediumMaterial(&info);
+    if (result == REMIXAPI_ERROR_CODE_SUCCESS) {
+      cameraInWater = submerged;
+      cameraMediumInitialized = true;
+      log("Camera medium: %s depth=%.3f", submerged ? "water" : "air", depth);
+    } else {
+      log("Camera medium update failed: %d", result);
+    }
   }
   bool createWaterMeshes() {
     std::array<remixapi_HardcodedVertex,256> vertices{};
@@ -499,10 +588,12 @@ private:
     if(!CreateDirectoryW(root.c_str(),nullptr)&&GetLastError()!=ERROR_ALREADY_EXISTS)return false;
     const std::wstring textures=root+L"\\Textures";
     if(!CreateDirectoryW(textures.c_str(),nullptr)&&GetLastError()!=ERROR_ALREADY_EXISTS)return false;
-    foamTexturePath=textures+L"\\waterlab_foam_generated_v1.dds";
-    const std::wstring source=textures+L"\\waterfoam_mask.dds";
-    if(!writeFoamTexture(foamTexturePath.c_str(),source.c_str())){log("Foam texture write failed");return false;}
-    return surfaceFoam.create(api,foamTexturePath.c_str());
+    foamTexturePath=textures+L"\\wake_foam_color_v2.dds";
+    const std::wstring normalTexturePath=textures+L"\\wake_foam_normal_v2.dds";
+    if(GetFileAttributesW(foamTexturePath.c_str())==INVALID_FILE_ATTRIBUTES || GetFileAttributesW(normalTexturePath.c_str())==INVALID_FILE_ATTRIBUTES){
+      log("Missing v2 wake foam color/normal DDS assets");return false;
+    }
+    return surfaceFoam.create(api,foamTexturePath.c_str(),normalTexturePath.c_str());
   }
   void emitFoam(float x,float y,float,float,float strength) {
     surfaceFoam.impact(originX+x,originY+y,std::clamp(strength*.2f,.3f,1.8f),strength);
@@ -860,6 +951,11 @@ private:
       else {state.contactTime=0;state.contactFade=0;}
       const bool canWake=state.valid&&vehicle&&wet&&speed>.2f&&std::isfinite(dx+dy)&&field.contains(wx-originX,wy-originY);
       if(canWake){
+        const float ux=dx/std::max(speed*dt,.001f),uy=dy/std::max(speed*dt,.001f);
+        const float halfLength=std::abs(ux*entity->right.x+uy*entity->right.y)*h.x
+          +std::abs(ux*entity->up.x+uy*entity->up.y)*h.y;
+        gpuBridge.addForce(wx-ux*halfLength,wy-uy*halfLength,dx/dt,dy/dt,
+          std::clamp(h.x,.35f,3.f),std::max(halfLength,.6f));
         state.wakeTime+=dt;
         if(state.wakeTime>=.1f){
           state.wakeTime=0;
@@ -1203,9 +1299,39 @@ private:
     lastStatus=api.DrawInstance(&instance);
     if(lastStatus!=REMIXAPI_ERROR_CODE_SUCCESS){failed=true;log("Sea draw failed %d",lastStatus);}
   }
+  bool publishGpuSurface(float dt) {
+    if(testSkipWaterDraw){gpuBridge.deactivate();return false;}
+    auto& frame=gpuBridge.frame;
+    float* f=frame.data;
+    f[0]=originX;f[1]=originY;f[2]=baseZ;f[3]=field.spacing;
+    f[4]=waveTime;f[5]=controls.amplitude;f[6]=controls.wavelength;f[7]=controls.steepness;
+    f[8]=fineStart();f[9]=fineSpacing();f[10]=float(fineHalfCells());
+    f[11]=field.circular?1.f:0.f;f[12]=field.extent;f[13]=0;f[14]=footWake.lifetime;f[15]=0;
+    watergpu::prepareWaveConstants(f);
+    for(uint32_t i=0;i<watergpu::kCoarseCount;++i){
+      f[watergpu::kHeight+i]=field.height[i];
+      f[watergpu::kWet+i]=field.wet[i]?1.f:0.f;
+      f[watergpu::kFade+i]=field.fade[i];
+    }
+    for(int y=0;y<60;++y)for(int x=0;x<60;++x){
+      float level;
+      f[watergpu::kCoarseMask+y*60+x]=mode==0||nativeWater(originX+(x+.5f)*field.spacing,originY+(y+.5f)*field.spacing,level)?1.f:0.f;
+    }
+    for(uint32_t i=0;i<90u*90u;++i)f[watergpu::kFineMask+i]=fineMask[i]?1.f:0.f;
+    for(int y=0;y<91;++y)for(int x=0;x<91;++x){
+      float level;
+      f[watergpu::kFineWet+y*91+x]=mode==0||nativeWater(originX+fineStart()+x*fineSpacing(),originY+fineStart()+y*fineSpacing(),level)?1.f:0.f;
+    }
+    static_assert(sizeof(FootWake::Section)==8*sizeof(float)&&sizeof(FootWake::Splash)==4*sizeof(float));
+    std::memcpy(f+watergpu::kSections,footWake.sections.data(),sizeof(footWake.sections));
+    std::memcpy(f+watergpu::kSplashes,footWake.splashes.data(),sizeof(footWake.splashes));
+    gpuBridge.uploadWaterMap(nativeWater);
+    return gpuBridge.publish(field,surfaceFoam.field,dt,surfaceFoam.lifetime,foamEnabled);
+  }
   void draw() {
     if(testSkipWaterDraw)return;
     if(mode==2&&oceanReady){drawSea(distantSea);drawSea(nearSea);}
+    if(!gpuSurfaceFrame){
     for(int y=0;y<WaveField::size;++y)for(int x=0;x<WaveField::size;++x){
       const float px=x*field.spacing,py=y*field.spacing;
       auto wave=snapshotMs<0&&field.wet[y*WaveField::size+x]?oceanWave(originX+px,originY+py,waveTime,controls.amplitude,controls.wavelength,controls.steepness):WaveOffset{};
@@ -1292,7 +1418,8 @@ private:
       if(lastStatus!=REMIXAPI_ERROR_CODE_SUCCESS){failed=true;log("Draw failed %d",lastStatus);return;}
       ++drawCount;
     }
-    if(snapshotMs<0&&foamEnabled)drawFoam();
+    } // Runtime supplies the local GPU mesh after a current IPC acknowledgement.
+    if(snapshotMs<0&&foamEnabled&&!surfaceFoam.field.gpuRecording)drawFoam();
     if(ballActive&&snapshotMs<0){
       remixapi_InstanceInfo ball{};ball.sType=REMIXAPI_STRUCT_TYPE_INSTANCE_INFO;ball.mesh=ballMesh;
       ball.categoryFlags=REMIXAPI_INSTANCE_CATEGORY_BIT_IGNORE_ANTI_CULLING;

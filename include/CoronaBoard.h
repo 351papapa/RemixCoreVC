@@ -37,6 +37,8 @@ enum BoardSource {
     kSrcDatEntity,    // lamp entities found in the building/object pools
     kSrcBridgeTraffic,// traffic lamps via the Project2DFX bridge provider
     kSrcStockTraffic, // traffic lamps read from the provider's memory, read-only
+    kSrcVehicleHead,
+    kSrcVehicleTail,
     kSrcCount
 };
 
@@ -77,6 +79,11 @@ void PushLampAt(float x, float y, float z,
 // observable rather than silent -- a row that loses its glow otherwise just does
 // not appear, with nothing to say why.
 void NotePointlightSkipped();
+// Active vehicle sources queue independently of the city-lamp reset; current frame only.
+void PushVehicleFlare(unsigned long long identity, float x, float y, float z,
+    float dx, float dy, float dz, float coneDegrees,
+    float r, float g, float b, float alpha, bool rear);
+
 // Call at the start of each frame, before the producer runs.
 void BeginLamps();
 

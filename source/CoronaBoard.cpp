@@ -1,16 +1,19 @@
 #include "CoronaBoard.h"
 #include "CoronaBoardMath.h"
+#include "LensFlareProfile.h"
 
 #include <windows.h>
 
 #include "Config.h"
 #include "CDraw.h"
+#include "CTimer.h"
 #include "CScene.h"
 #include "RemixLights.h"
 #include "GameLogPath.h"
 
 #include "rw/rwcore.h"
 #include "remix/remix_c.h"
+#include "xxhash.h"
 
 #include <cstdio>
 #include <cmath>
@@ -24,6 +27,16 @@
 // breaks wincodec.h and friends).
 
 namespace coronaboard {
+
+
+// The VC SDK declares this getter but its library has no implementation.
+// Read RW's pending cache rather than IDirect3DDevice8's stale, unflushed state.
+// Verified in the shipped 1.0 executable: RwD3D8SetTextureStageState at 0x658310
+// writes value at 0x7876F8 + ((stage * 32 + type) * 8), then marks it dirty.
+static void FlareGetTextureStageState(RwUInt32 stage, RwUInt32 type, RwUInt32* value)
+{
+    *value = *reinterpret_cast<const RwUInt32*>(0x7876F8 + ((stage * 32 + type) * 8));
+}
 
 // Upper bound on boards submitted in one frame. The list is filled first-come-
 // first-served, so an undersized cap does not drop a few: it drops whatever
@@ -83,6 +96,53 @@ static unsigned int g_srcDrawn[kSrcCount] = { 0 };
 static bool g_texOk = false;
 
 static int g_texW = 0, g_texH = 0, g_texDepth = 0;
+
+static const int kMaxVehicleFlares = 512;
+static LampRecord g_vehicleFlares[kMaxVehicleFlares];
+static unsigned long long g_vehicleFlareIds[kMaxVehicleFlares];
+static unsigned g_vehicleFlareFrame = ~0u;
+static int g_vehicleFlareCount = 0;
+
+void PushVehicleFlare(unsigned long long identity, float x, float y, float z,
+    float dx, float dy, float dz, float coneDegrees,
+    float r, float g, float b, float alpha, bool rear)
+{
+    const unsigned frame = CTimer::m_FrameCounter;
+    if (g_vehicleFlareFrame != frame) {
+        g_vehicleFlareFrame = frame;
+        g_vehicleFlareCount = 0;
+    }
+    if (!Scene.m_pCamera) return;
+    RwFrame* cameraFrame = RwCameraGetFrame(Scene.m_pCamera);
+    RwMatrix* cameraMatrix = cameraFrame ? RwFrameGetLTM(cameraFrame) : nullptr;
+    if (!cameraMatrix) return;
+    const RwV3d& camera = cameraMatrix->pos;
+    const float vx = camera.x-x, vy = camera.y-y, vz = camera.z-z;
+    const float distance = sqrtf(vx*vx + vy*vy + vz*vz);
+    const float directionLength = sqrtf(dx*dx + dy*dy + dz*dz);
+    if (!(distance > 0.01f && distance < 200.f && directionLength > 0.001f && alpha > 0.f)) return;
+    // Headlight glare drops away toward the side of the vehicle; rear lamps
+    // retain their broader visible hemisphere. Correct outward direction is unchanged.
+    const float angleLimit = rear ? 85.f : 65.f;
+    const float angle = (std::max)(5.f, (std::min)(angleLimit, coneDegrees)) * 0.01745329252f;
+    const float cosine = (vx*dx + vy*dy + vz*dz) / (distance*directionLength);
+    const float facing = SmoothBand(cosine, cosf(angle), cosf(angle*0.65f));
+    const float gain = facing * (std::min)(1.f, alpha/255.f);
+    if (!(gain > 0.002f) || !(r > 0.f || g > 0.f || b > 0.f)) return;
+    LampRecord rec{};
+    rec.x=x; rec.y=y; rec.z=z;
+    rec.r=(unsigned char)((std::max)(0.f,(std::min)(255.f,r))*gain);
+    rec.g=(unsigned char)((std::max)(0.f,(std::min)(255.f,g))*gain);
+    rec.b=(unsigned char)((std::max)(0.f,(std::min)(255.f,b))*gain);
+    rec.lit=1; rec.source=rear?kSrcVehicleTail:kSrcVehicleHead;
+    for (int i=0; i<g_vehicleFlareCount; ++i) {
+        if (g_vehicleFlareIds[i]==identity) { g_vehicleFlares[i]=rec; return; }
+    }
+    if (g_vehicleFlareCount < kMaxVehicleFlares) {
+        g_vehicleFlareIds[g_vehicleFlareCount]=identity;
+        g_vehicleFlares[g_vehicleFlareCount++]=rec;
+    }
+}
 
 void BeginLamps()
 {
@@ -241,6 +301,13 @@ struct BoardConfig {
     // EmissiveIntensity), so without this it has no intensity control at all:
     // its brightness comes from the vertex colour, which was only ever the fade.
     float brightness = 1.0f;
+    bool lensFlare = true;
+    float originalHalf = 0.0f; // 0: size at NearFadeStart; database has no native sprite size
+    float flareBrightness = 0.55f;
+    float flareAngular = 0.66f; // half width / view half height
+    float flareAspect = 1.0f; // square profile: never stretch its circular core
+    float flareCloseEnd = 1.0f;
+    float flareCloseStart = 4.0f;
 
     // Backend: 0 = im3d raster only (stock-like look, proven path),
     //          1 = Remix API mesh + emissive material (ray-traced, reflections).
@@ -277,7 +344,8 @@ static void LoadConfig()
     g_cfgLoaded = true;
 
     char dllPath[MAX_PATH] = { 0 };
-    HMODULE hMod = GetModuleHandleA("RTXLights.asi");
+    HMODULE hMod = GetModuleHandleA("RemixCoreVC.asi");
+    if (!hMod) hMod = GetModuleHandleA("RTXLights.asi");
     if (!hMod) hMod = GetModuleHandleA("RTXLights.dll");
     if (hMod) GetModuleFileNameA(hMod, dllPath, MAX_PATH);
     char* slash = strrchr(dllPath, '\\');
@@ -304,6 +372,19 @@ static void LoadConfig()
     g_cfg.minHalf   = readCfg("MinHalfHeight", g_cfg.minHalf);
     g_cfg.maxHalf   = readCfg("MaxHalfHeight", g_cfg.maxHalf);
     g_cfg.brightness = readCfg("Brightness", g_cfg.brightness);
+    g_cfg.lensFlare = GetPrivateProfileIntA("CoronaBoard", "LensFlareEnable", 1, iniPath) != 0;
+    g_cfg.originalHalf = readCfg("OriginalHalfHeight", 0.0f);
+    g_cfg.flareBrightness = readCfg("LensFlareBrightness", 0.55f);
+    g_cfg.flareAngular = readCfg("LensFlareAngularSize", 0.66f);
+    g_cfg.flareAspect = readCfg("LensFlareAspect", 1.0f);
+    g_cfg.flareCloseEnd = readCfg("LensFlareCloseEnd", 1.0f);
+    g_cfg.flareCloseStart = readCfg("LensFlareCloseStart", 4.0f);
+    if (!std::isfinite(g_cfg.originalHalf) || g_cfg.originalHalf < 0.f || g_cfg.originalHalf > 12.f) g_cfg.originalHalf = 0.f;
+    if (!(g_cfg.flareBrightness >= 0.f && g_cfg.flareBrightness <= 1.f)) g_cfg.flareBrightness = 0.55f;
+    if (!(g_cfg.flareAngular > 0.f && g_cfg.flareAngular <= 1.0f)) g_cfg.flareAngular = 0.66f;
+    if (!(g_cfg.flareAspect >= 0.8f && g_cfg.flareAspect <= 1.25f)) g_cfg.flareAspect = 1.f;
+    if (!(g_cfg.flareCloseEnd >= 0.f && g_cfg.flareCloseEnd <= 10.f)) g_cfg.flareCloseEnd = 1.f;
+    if (!(g_cfg.flareCloseStart > g_cfg.flareCloseEnd && g_cfg.flareCloseStart <= 20.f)) g_cfg.flareCloseStart = g_cfg.flareCloseEnd + 3.f;
     g_cfg.useTexture =
         GetPrivateProfileIntA("CoronaBoard", "UseTexture", 1, iniPath) != 0;
     g_cfg.dumpTexture =
@@ -646,6 +727,186 @@ static void DumpCoronaRasterOnce()
     OutputDebugStringA(dbg);
     FILE* cbLog = fopen(GameLogPath("CoronaBoard.log"), "a");
     if (cbLog) { fprintf(cbLog, "%s\n", dbg); fclose(cbLog); }
+}
+
+// ============================================================
+// Corona texture hash -> emissive material
+// ============================================================
+// The im3d backend draws the game's own corona raster, which carries no emissive
+// material of any kind: Remix renders it as a card, so it lights nothing and cannot be
+// pushed past its 8-bit vertex colour. Remix can be told to rewrite such a material -
+// see rtx.fork.emissiveTextures - but it keys that on the texture hash it computed for
+// the texture, and that hash cannot be compiled in:
+//
+//   - it depends on the texture data, and the corona lives in the game's own archive
+//     (particle.txd / particles.txd), which users replace;
+//   - the archive is decoded at load time, so the bytes Remix hashes are whatever the
+//     game uploaded, not anything on our disk.
+//
+// So compute it here, from the raster we are about to bind, and register the result at
+// run time. Nothing in this file hard-codes a hash.
+//
+// Several candidate byte layouts are registered because the exact buffer Remix hashes is
+// not visible from here: the raster is DXT1 on this build, so the staging data Remix sees
+// may be the compressed blocks rather than the decoded RGBA we would write to a DDS, and
+// RenderWare's row order is bottom-up while D3D's is top-down. Registering every plausible
+// candidate costs a few extra entries in a hash set; registering only the wrong one costs
+// a feature that silently does nothing. The match is confirmed by Remix logging the
+// override, so the log says which candidate was right.
+// ============================================================
+// im3d corona texture from our own DDS
+// ============================================================
+// The im3d backend only needs *a* raster bound to rwRENDERSTATETEXTURERASTER - it does not
+// care where the image came from. So build one from the configured DDS and hand it to the
+// batch directly. That is the whole feature: the quad draws our artwork, and because the
+// material Remix sees is built from that texture, it is our texture's albedo that reaches the
+// ray tracer, on every install, regardless of what the player's particle archive contains.
+//
+// This is deliberately not the texture-hash route. Matching the game's own corona by hash
+// means the material is only correct when the hash lines up, which cannot hold across
+// installations because the archive is user-replaceable; owning the texture removes the
+// question instead of answering it.
+//
+// Same construction the flame/smoke modules already use for their runtime-made textures
+// (rtx_lights_module.cpp, veh_lights_module.cpp): RwRasterCreate + lock + fill + RwTextureCreate.
+static RwTexture* BuildCoronaTextureFromDds(const char* path)
+{
+    if (!path || !path[0]) return nullptr;
+
+    FILE* f = fopen(path, "rb");
+    if (!f) return nullptr;
+
+    unsigned char hdr[128];
+    if (fread(hdr, 1, sizeof(hdr), f) != sizeof(hdr) || memcmp(hdr, "DDS ", 4) != 0) {
+        fclose(f);
+        return nullptr;
+    }
+
+    const int h = (int)(hdr[12] | (hdr[13] << 8) | (hdr[14] << 16) | (hdr[15] << 24));
+    const int w = (int)(hdr[16] | (hdr[17] << 8) | (hdr[18] << 16) | (hdr[19] << 24));
+    const unsigned int pfFlags = (unsigned int)(hdr[80] | (hdr[81] << 8) | (hdr[82] << 16) | (hdr[83] << 24));
+    const unsigned int fourCC = (unsigned int)(hdr[84] | (hdr[85] << 8) | (hdr[86] << 16) | (hdr[87] << 24));
+    const unsigned int bits = (unsigned int)(hdr[88] | (hdr[89] << 8));
+
+    // Uncompressed 32-bit only: the dumped corona is 128x128 A8R8G8B8, and a compressed file
+    // would need a decoder this module has no reason to grow.
+    // DDPF_FOURCC is 0x4 - 0x40 is DDPF_RGB, which a valid uncompressed file always sets.
+    constexpr unsigned int kDdpfFourCC = 0x4u;
+    if (w <= 0 || h <= 0 || w > 2048 || h > 2048
+        || (pfFlags & kDdpfFourCC) || fourCC != 0 || bits != 32) {
+        fclose(f);
+        return nullptr;
+    }
+
+    const size_t rowBytes = (size_t)w * 4;
+    std::vector<unsigned char> pixels(rowBytes * (size_t)h);
+    if (fread(pixels.data(), 1, pixels.size(), f) != pixels.size()) {
+        fclose(f);
+        return nullptr;
+    }
+    fclose(f);
+
+    RwRaster* raster = RwRasterCreate(w, h, 32, rwRASTERTYPETEXTURE | rwRASTERFORMAT8888);
+    if (!raster) return nullptr;
+
+    void* mem = RwRasterLock(raster, 0, rwRASTERLOCKWRITE);
+    if (!mem) {
+        RwRasterDestroy(raster);
+        return nullptr;
+    }
+
+    // Two conversions in one pass:
+    //  - channel order: DDS stores BGRA in memory for this format, RenderWare 8888 wants RGBA
+    //  - row order: DDS is top-down, RenderWare rasters are bottom-up. The DDS export path
+    //    reverses rows on the way out, so reverse them again on the way in.
+    unsigned char* dst = (unsigned char*)mem;
+    for (int y = 0; y < h; y++) {
+        const unsigned char* src = &pixels[(size_t)(h - 1 - y) * rowBytes];
+        unsigned char* drow = dst + (size_t)y * rowBytes;
+        for (int x = 0; x < w; x++) {
+            drow[x * 4 + 0] = src[x * 4 + 2];
+            drow[x * 4 + 1] = src[x * 4 + 1];
+            drow[x * 4 + 2] = src[x * 4 + 0];
+            drow[x * 4 + 3] = src[x * 4 + 3];
+        }
+    }
+    RwRasterUnlock(raster);
+
+    RwTexture* texture = RwTextureCreate(raster);
+    if (!texture) {
+        RwRasterDestroy(raster);
+        return nullptr;
+    }
+    RwTextureSetFilterMode(texture, rwFILTERLINEAR);
+    RwTextureSetAddressing(texture, rwTEXTUREADDRESSCLAMP);
+    return texture;
+}
+
+// The runtime hashes this same independent DDS for the flare material profile.
+// RwRasterGetStride is an SDK struct macro, not a runtime accessor on this build.
+static RwTexture* LensFlareTexture()
+{
+    static RwTexture* texture = nullptr;
+    static bool tried = false;
+    if (tried) return texture;
+    tried = true;
+    char path[MAX_PATH] = { 0 };
+    GetModuleFileNameA(nullptr, path, MAX_PATH);
+    char* slash = strrchr(path, '\\');
+    if (slash) *(slash + 1) = '\0'; else path[0] = '\0';
+    strcat_s(path, "VCRTXRemix\\Textures\\lens_flare_identity.dds");
+    texture = BuildCoronaTextureFromDds(path);
+    FILE* log = fopen(GameLogPath("CoronaBoard.log"), "a");
+    if (log) {
+        fprintf(log, "[LensFlare] identity=%s texture=%s format=BGRA8 alpha=255 blend=ONE/ONE\n",
+            path, texture ? "ready" : "FAILED");
+        fclose(log);
+    }
+    return texture;
+}
+
+// Resolves the configured texture across the same bases the mesh backend tries, then builds
+// the runtime texture once. A missing or unreadable file returns null so the caller keeps the
+// game's own artwork instead of drawing untextured quads.
+static RwTexture* CoronaTextureFromDds()
+{
+    static RwTexture* s_texture = nullptr;
+    static bool s_tried = false;
+    if (s_tried) return s_texture;
+    s_tried = true;
+
+    LoadConfig();
+    if (!g_cfg.texturePath[0]) return nullptr;
+
+    char narrow[MAX_PATH * 2] = { 0 };
+    if (WideCharToMultiByte(CP_ACP, 0, g_cfg.texturePath, -1, narrow, sizeof(narrow), nullptr, nullptr) <= 0) {
+        return nullptr;
+    }
+
+    s_texture = BuildCoronaTextureFromDds(narrow);
+
+    if (!s_texture) {
+        // Retry relative to the executable's own directory: the working directory a plugin
+        // runs with is not guaranteed to be the game root.
+        char exeDir[MAX_PATH] = { 0 };
+        if (GetModuleFileNameA(nullptr, exeDir, MAX_PATH)) {
+            char* slash = strrchr(exeDir, '\\');
+            if (slash) {
+                *(slash + 1) = '\0';
+                char joined[MAX_PATH * 2];
+                _snprintf_s(joined, sizeof(joined), _TRUNCATE, "%s%s", exeDir, narrow);
+                s_texture = BuildCoronaTextureFromDds(joined);
+            }
+        }
+    }
+
+    FILE* log = fopen(GameLogPath("CoronaBoard.log"), "a");
+    if (log) {
+        fprintf(log, "[CoronaBoard] im3d texture from DDS \"%s\": %s\n",
+            narrow, s_texture ? "ok" : "FAILED, keeping the game's own corona");
+        fclose(log);
+    }
+    return s_texture;
 }
 
 // Counted by the producer; reported in the diagnostic line below.
@@ -1070,6 +1331,12 @@ void Render()
     LoadConfig();
     if (!g_cfg.enabled) { ++g_diagExit[kExitDisabled]; return; }
 
+    // VehicleRender submits before the 2D drawing callback. City BeginLamps must
+    // not erase those records; stale frames are deliberately never reused.
+    if (g_vehicleFlareFrame == CTimer::m_FrameCounter && g_vehicleFlareCount > 0) {
+        g_lampCount = (std::min)(g_lampCount, kMaxBoards-g_vehicleFlareCount);
+        for (int i=0; i<g_vehicleFlareCount; ++i) g_lamps[g_lampCount++]=g_vehicleFlares[i];
+    }
     if (g_lampCount <= 0) { ++g_diagExit[kExitNoLamps]; return; }
     if (!Scene.m_pCamera) { ++g_diagExit[kExitNoCamera]; return; }
 
@@ -1079,9 +1346,9 @@ void Render()
     RwMatrix* camLtm = RwFrameGetLTM(frame);
     if (!camMat || !camLtm) { ++g_diagExit[kExitNoMatrix]; return; }
 
-    const float rx = camMat->right.x, ry = camMat->right.y, rz = camMat->right.z;
-    const float ux = camMat->up.x,    uy = camMat->up.y,    uz = camMat->up.z;
-    const float fx = camMat->at.x,    fy = camMat->at.y,    fz = camMat->at.z;
+    const float rx = camLtm->right.x, ry = camLtm->right.y, rz = camLtm->right.z;
+    const float ux = camLtm->up.x,    uy = camLtm->up.y,    uz = camLtm->up.z;
+    const float fx = camLtm->at.x,    fy = camLtm->at.y,    fz = camLtm->at.z;
     const float cx = camLtm->pos.x,   cy = camLtm->pos.y,   cz = camLtm->pos.z;
 
     auto len2 = [](float a, float b, float c) { return a * a + b * b + c * c; };
@@ -1144,6 +1411,7 @@ void Render()
 
     for (int i = 0; i < g_lampCount && boards < kMaxBoards; i++) {
         const LampRecord& L = g_lamps[i];
+        if (L.source == kSrcVehicleHead || L.source == kSrcVehicleTail) continue;
         if (!L.lit) { culledDark++; continue; }
         if (!std::isfinite(L.x) || !std::isfinite(L.y) || !std::isfinite(L.z)) continue;
 
@@ -1162,7 +1430,8 @@ void Render()
         const float dist = sqrtf(vx * vx + vy * vy + vz * vz);
         if (dist > g_cfg.dMax) { culledDist++; continue; }
 
-        const float a = DistanceAlpha(dist, g_cfg.dIn0, g_cfg.dIn1, g_cfg.dOut0, g_cfg.dOut1);
+        const float a = SmoothBand(dist, g_cfg.dIn0, g_cfg.dIn1)
+            * (1.f - SmoothBand(dist, g_cfg.dOut0, g_cfg.dOut1));
         if (a <= 0.002f) { culledFade++; continue; }
 
         // Overall brightness, independent of the distance band. The fade decides
@@ -1171,11 +1440,17 @@ void Render()
         if (f <= 0.002f) { culledDim++; continue; }
         if (f > 1.0f) f = 1.0f;
 
-        float hs = fwd * angular * g_cfg.szScale;
+        float hs = dist * angular * g_cfg.szScale;
+        // Stop geometric shrinking at the restored size BEFORE opacity takes over.
+        // An explicit size is optional because the DAT has no native corona radius.
+        const float restoredHalf = g_cfg.originalHalf > 0.f ? g_cfg.originalHalf
+            : g_cfg.dIn1 * angular * g_cfg.szScale;
+        hs = restoredHalf + (std::max)(0.f, dist - g_cfg.dIn1) * angular * g_cfg.szScale;
         // Project2DFX grows distant coronas so they stay readable against a busy
         // skyline; a plain angular size is constant on screen and reads as too
         // small out at the draw distance.
-        hs *= DistanceGrowFactor(dist, g_cfg.growStart, g_cfg.growEnd, g_cfg.growMax);
+        hs *= DistanceGrowFactor(dist, (std::max)(g_cfg.dIn1, g_cfg.growStart),
+            (std::max)(g_cfg.dIn1 + 1.f, g_cfg.growEnd), g_cfg.growMax);
         // Hard ceiling on the world size. The growth is linear in distance, so
         // without this a lamp at the far edge of the band gets a quad tens of metres
         // across, and those are the ones that read as stretched sheets rather than
@@ -1267,7 +1542,10 @@ void Render()
         // also means no per-board render state churn.
         void* raster = nullptr;
         __try {
-            RwTexture* tex = FallbackCoronaTexture();
+            // Prefer our own artwork: it is the point of the feature, and it makes the drawn
+            // quad independent of whatever the player's particle archive happens to hold.
+            RwTexture* tex = CoronaTextureFromDds();
+            if (!tex) tex = FallbackCoronaTexture();
             raster = tex ? (void*)RwTextureGetRaster(tex) : nullptr;
             // Report only what can be read reliably: whether the texture and its
             // raster exist, and their size via the RenderWare accessors.
@@ -1312,6 +1590,87 @@ void Render()
         }
     }
 
+    // The reference has a compact core plus a horizontal ray and shorter star
+    // rays. One composite mask keeps them circular/coherent in a single surface;
+    // coplanar additive layers are not reliably accumulated by ray traversal.
+    // Keep the quad at lamp depth and preserve the normal capture/depth path.
+    int flares = 0, flareEligible = 0, flareSubmitted = 0, flareTransform = 0;
+    unsigned flareTinted = 0;
+    RwUInt32 flareColorOp = 0, flareColorArg1 = 0, flareColorArg2 = 0, flareLighting = 0;
+    unsigned flareBySource[kSrcCount] = {};
+    RwTexture* flareTex = g_cfg.lensFlare ? LensFlareTexture() : nullptr;
+    if (flareTex) {
+        for (int i = 0; i < g_lampCount && flares < kMaxBoards; ++i) {
+            const LampRecord& L = g_lamps[i];
+            if (!L.lit || !std::isfinite(L.x) || !std::isfinite(L.y) || !std::isfinite(L.z)) continue;
+            if (fabsf(L.x) > 6000.f || fabsf(L.y) > 6000.f || L.z < -500.f || L.z > 2000.f) continue;
+            const float vx = L.x-cx, vy = L.y-cy, vz = L.z-cz;
+            const float fwd = vx*fx + vy*fy + vz*fz;
+            if (fwd <= 0.5f) continue;
+            const float dist = sqrtf(vx*vx + vy*vy + vz*vz);
+            if (dist > g_cfg.dMax || dist >= g_cfg.dIn1) continue;
+            ++flareEligible;
+            const float nx = (vx*rx + vy*ry + vz*rz) / (fwd*tanHalf);
+            const float ny = (vx*ux + vy*uy + vz*uz) / (fwd*viewHalf);
+            const float edge = (std::max)(fabsf(nx), fabsf(ny));
+            // Smoothly disappear at the viewport edge and as the camera enters the lamp.
+            const float edgeAlpha = 1.f - SmoothBand(edge, 0.80f, 1.f);
+            const float intensity = LensFlareDistanceGain(dist, g_cfg.flareCloseEnd, g_cfg.flareCloseStart,
+                g_cfg.dIn0, g_cfg.dIn1)
+                * edgeAlpha * g_cfg.flareBrightness * g_cfg.brightness;
+            if (intensity <= 0.002f) continue;
+            // Source-depth geometry scales with camera depth, keeping its screen size fixed.
+            // Distance, source brightness and facing only fade intensity.
+            const float halfW = fwd * viewHalf * g_cfg.flareAngular;
+            const float halfH = halfW / g_cfg.flareAspect;
+            if (fwd <= sqrtf(halfW*halfW + halfH*halfH) + 0.5f) continue;
+            const float gain = (std::min)(intensity, 1.f);
+            if (L.r != L.g || L.g != L.b) ++flareTinted;
+            const int vb = flares*4;
+            for (int q = 0; q < 4; ++q) {
+                RwIm3DVertex* v = &g_verts[vb+q];
+                const float ox = su[q]*halfW, oy = sv[q]*halfH;
+                RwIm3DVertexSetPos(v, L.x+rx*ox+ux*oy, L.y+ry*ox+uy*oy, L.z+rz*ox+uz*oy);
+                RwIm3DVertexSetRGBA(v, (unsigned char)(L.r*gain), (unsigned char)(L.g*gain), (unsigned char)(L.b*gain), 255);
+                RwIm3DVertexSetU(v, tu[q]); RwIm3DVertexSetV(v, tv[q]);
+            }
+            RwImVertexIndex* ix = &g_idx[flares*6];
+            ix[0]=vb; ix[1]=vb+1; ix[2]=vb+2; ix[3]=vb+2; ix[4]=vb+1; ix[5]=vb+3;
+            ++flareBySource[L.source < kSrcCount ? L.source : 0];
+            ++flares;
+        }
+        if (flares > 0) {
+            RwRenderStateSet(rwRENDERSTATETEXTURERASTER, RwTextureGetRaster(flareTex));
+            // D3D8 constants: LIGHTING=137, COLORVERTEX=141,
+            // DIFFUSEMATERIALSOURCE=145; COLOROP/ARG1/ARG2=1/2/3.
+            // Do not inherit the preceding vehicle material's diffuse source.
+            const RwUInt32 renderKeys[] = {137, 141, 145};
+            const RwUInt32 renderValues[] = {FALSE, TRUE, 1}; // COLOR1
+            RwUInt32 savedRender[3], savedStage[3];
+            for (int s=0; s<3; ++s) {
+                RwD3D8GetRenderState(renderKeys[s], &savedRender[s]);
+                FlareGetTextureStageState(0, s+1, &savedStage[s]);
+            }
+            if (RwIm3DTransform(g_verts, flares*4, nullptr, rwIM3D_VERTEXRGBA | rwIM3D_VERTEXXYZ | rwIM3D_VERTEXUV)) {
+                flareTransform = 1;
+                for (int s=0; s<3; ++s) RwD3D8SetRenderState(renderKeys[s], renderValues[s]);
+                RwD3D8SetTextureStageState(0, 1, 4); // MODULATE
+                RwD3D8SetTextureStageState(0, 2, 2); // TEXTURE
+                RwD3D8SetTextureStageState(0, 3, 0); // DIFFUSE (vertex COLOR1)
+                if (RwIm3DRenderIndexedPrimitive(rwPRIMTYPETRILIST, g_idx, flares*6)) flareSubmitted = flares;
+                RwD3D8GetRenderState(137, &flareLighting);
+                FlareGetTextureStageState(0, 1, &flareColorOp);
+                FlareGetTextureStageState(0, 2, &flareColorArg1);
+                FlareGetTextureStageState(0, 3, &flareColorArg2);
+                RwIm3DEnd();
+            }
+            for (int s=0; s<3; ++s) {
+                RwD3D8SetRenderState(renderKeys[s], savedRender[s]);
+                RwD3D8SetTextureStageState(0, s+1, savedStage[s]);
+            }
+        }
+    }
+
     // ---- restore ----
     RwRenderStateSet(rwRENDERSTATECULLMODE, oCull);
     RwRenderStateSet(rwRENDERSTATETEXTURERASTER, oTex);
@@ -1328,6 +1687,16 @@ void Render()
     const unsigned int now = GetTickCount();
     if (now - s_lastLog > 4000) {
         s_lastLog = now;
+        FILE* flareLog = fopen(GameLogPath("CoronaBoard.log"), "a");
+        if (flareLog) {
+            fprintf(flareLog, "[LensFlare] enabled=%d texture=%d eligible=%d queued=%d transform=%d submitted=%d lamps=%d src(map=%u entity=%u distantBridgeVehicle=%u distantStockVehicle=%u realHead=%u realTail=%u) vehicleFrame=%u renderFrame=%u vehicleQueued=%d\n",
+                (int)g_cfg.lensFlare, flareTex != nullptr, flareEligible, flares, flareTransform, flareSubmitted, g_lampCount,
+                flareBySource[kSrcDatLamp], flareBySource[kSrcDatEntity], flareBySource[kSrcBridgeTraffic], flareBySource[kSrcStockTraffic],
+                flareBySource[kSrcVehicleHead], flareBySource[kSrcVehicleTail], g_vehicleFlareFrame, CTimer::m_FrameCounter, g_vehicleFlareCount);
+            fprintf(flareLog, "[LensFlareState] tinted=%u angular=%.3f aspect=%.2f lighting=%u colorOp=%u arg1=%u arg2=%u camera=rwLTM switches=resolvedBulbState direction=vehicleForward profile=star8-square\n",
+                flareTinted, g_cfg.flareAngular, g_cfg.flareAspect, flareLighting, flareColorOp, flareColorArg1, flareColorArg2);
+            fclose(flareLog);
+        }
 
         // Sprite-capture health, as deltas over the reporting window. A large
         // pending count with a near-zero draw count means the 2DFX module inlines

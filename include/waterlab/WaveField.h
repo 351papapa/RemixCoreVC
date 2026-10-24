@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <remixapi/water_gpu_simulation.h>
 
 namespace waterlab {
 class WaveField {
@@ -20,6 +21,19 @@ public:
   std::array<bool, size * size> wet = [] { std::array<bool,size*size> a; a.fill(true); return a; }();
   std::array<float, size * size> fade{};
 
+  // GPU mode records input events only. Height/velocity remain a reset seed.
+  // No per-cell numerical integration or GPU readback occurs in the plugin.
+  bool gpuRecording = false;
+  uint32_t gpuResetSerial = 0, gpuImpulseCount = 0, gpuSteps = 0;
+  float gpuStepSeconds = step;
+  std::array<remixapi::water::simulation::Impulse, 512> gpuImpulses{};
+  void setGpuRecording(bool enabled) {
+    if (gpuRecording == enabled) return;
+    gpuRecording = enabled;
+    if (!enabled) { reset(); } // No readback: deterministically reset transient ripples.
+    else { ++gpuResetSerial; gpuImpulseCount = gpuSteps = 0; }
+  }
+  void clearGpuEvents() { gpuImpulseCount = gpuSteps = 0; }
   void setRadius(float radius) {
     if (!std::isfinite(radius)) return;
     center = std::clamp(radius, 16.0f, 96.0f);
@@ -41,11 +55,20 @@ public:
     return dx*dx+dy*dy<center*center;
   }
 
-  void reset() { height.fill(0); velocity.fill(0); accumulator = 0; }
+  void reset() { height.fill(0); velocity.fill(0); accumulator = 0; ++gpuResetSerial; clearGpuEvents(); }
   float at(int x, int y) const {
     return height[std::clamp(y, 0, size - 1) * size + std::clamp(x, 0, size - 1)];
   }
   void shift(int dx, int dy) {
+    // Keep queued events world anchored when a non-blocking IPC publication is deferred.
+    for (uint32_t i=0;i<gpuImpulseCount;++i) {
+      auto& e=gpuImpulses[i]; e.x-=dx*spacing; e.y-=dy*spacing;
+      e.minX=uint32_t(std::clamp(int(e.minX)-dx,1,size-2));
+      e.maxX=uint32_t(std::clamp(int(e.maxX)-dx,1,size-2));
+      e.minY=uint32_t(std::clamp(int(e.minY)-dy,1,size-2));
+      e.maxY=uint32_t(std::clamp(int(e.maxY)-dy,1,size-2));
+    }
+    if (gpuRecording) return;
     auto oldHeight=height, oldVelocity=velocity;
     height.fill(0);velocity.fill(0);
     for(int y=1;y<size-1;++y)for(int x=1;x<size-1;++x){
@@ -72,6 +95,12 @@ public:
     const int x1=int(std::clamp(std::ceil((x+4*radius)/spacing),1.0f,float(size-2)));
     const int y0=int(std::clamp(std::floor((y-4*radius)/spacing),1.0f,float(size-2)));
     const int y1=int(std::clamp(std::ceil((y+4*radius)/spacing),1.0f,float(size-2)));
+    if (gpuRecording) {
+      if (gpuImpulseCount < gpuImpulses.size())
+        gpuImpulses[gpuImpulseCount++] = {x,y,radius,strength,
+          uint32_t(x0),uint32_t(y0),uint32_t(x1),uint32_t(y1)};
+      return;
+    }
     for (int j = y0; j <= y1; ++j) {
       for (int i = x0; i <= x1; ++i) {
         if(!wet[j*size+i])continue;
@@ -89,6 +118,12 @@ public:
     accumulator += std::min(seconds, 0.1f);
     int steps = 0;
     while (accumulator + 1e-7f >= solverStep && steps++ < 12) {
+      if (gpuRecording) {
+        gpuStepSeconds = solverStep;
+        gpuSteps = std::min(gpuSteps + 1, 12u);
+        accumulator -= solverStep;
+        continue;
+      }
       for (int y = 1; y < size - 1; ++y) {
         for (int x = 1; x < size - 1; ++x) {
           const int k = y * size + x;

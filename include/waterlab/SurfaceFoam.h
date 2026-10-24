@@ -42,13 +42,13 @@ public:
     }
     alive=0;for(const auto& c:field.cells)if(c.density>.02f)++alive;
   }
-  bool create(remixapi_Interface& api,const wchar_t* texture){
+  bool create(remixapi_Interface& api,const wchar_t* texture,const wchar_t* normalTexture){
     remixapi_MaterialInfoOpaqueEXT opaque{};opaque.sType=REMIXAPI_STRUCT_TYPE_MATERIAL_INFO_OPAQUE_EXT;
-    opaque.albedoConstant={.42f,.47f,.46f};opaque.opacityConstant=1;opaque.roughnessConstant=.95f;
+    opaque.albedoConstant={.42f,.47f,.46f};opaque.opacityConstant=1;opaque.roughnessConstant=.68f;
     opaque.useDrawCallAlphaState=0;opaque.blendType_hasvalue=1;opaque.blendType_value=0;opaque.alphaTestType=7;
     remixapi_MaterialInfo info{};info.sType=REMIXAPI_STRUCT_TYPE_MATERIAL_INFO;info.pNext=&opaque;
     info.filterMode=1;info.wrapModeU=1;info.wrapModeV=1; // MDL linear + repeat, not Vulkan enum values.
-    info.hash=0x574C4649454C4432ull;info.albedoTexture=texture;info.spriteSheetRow=1;info.spriteSheetCol=1;
+    info.hash=0x574C4649454C4432ull;info.albedoTexture=texture;info.normalTexture=normalTexture;info.spriteSheetRow=1;info.spriteSheetCol=1;
     return api.CreateMaterial(&info,&material)==REMIXAPI_ERROR_CODE_SUCCESS;
   }
   template<class Height> bool draw(remixapi_Interface& api,Height height){

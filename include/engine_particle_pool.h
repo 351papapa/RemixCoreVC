@@ -71,7 +71,7 @@ inline bool acceptsImpact(int type,bool bullet,bool chainsaw) {
     return type==0 ? bullet || chainsaw : type==1 ? chainsaw : type==9 ? bullet : true;
 }
 inline bool hidesNative(int type) {
-    return type == 33 || type == 57 || type == 58 || type == 68 || type == 69 || type == 4 || (type>=42 && type<=45);
+    return type == 33 || type == 57 || type == 58 || type == 68 || type == 69 || type == 4 || type == 39 || (type>=42 && type<=45);
 }
 constexpr int presetCount = sizeof(specs)/sizeof(specs[0]);
 struct Emitter {

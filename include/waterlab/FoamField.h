@@ -3,6 +3,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <remixapi/water_gpu_simulation.h>
 
 namespace waterlab {
 inline float foamHash(uint32_t n){n^=n>>16;n*=0x7feb352du;n^=n>>15;n*=0x846ca68bu;n^=n>>16;return float(n&0xffffffu)/16777216.0f;}
@@ -27,13 +28,20 @@ public:
   std::array<Cell,count> cells{},scratch{};
   float ox=0,oy=0,time=0;
   bool ready=false,active=false;
-  void clear(){cells.fill({});scratch.fill({});active=false;}
+  bool gpuRecording=false;
+  uint32_t gpuSourceCount=0;
+  std::array<remixapi::water::simulation::FlowSource,512> gpuSources{};
+  void setGpuRecording(bool enabled) {
+    if(gpuRecording==enabled)return;
+    gpuRecording=enabled;clear();
+  }
+  void clear(){cells.fill({});scratch.fill({});active=false;gpuSourceCount=0;}
   void center(float x,float y){
     const float nx=std::floor(x/spacing)*spacing-(side/2)*spacing,ny=std::floor(y/spacing)*spacing-(side/2)*spacing;
     if(!ready){ox=nx;oy=ny;ready=true;return;}
     const int sx=int(std::round((nx-ox)/spacing)),sy=int(std::round((ny-oy)/spacing));
     if(!sx&&!sy)return;
-    if(!active){ox=nx;oy=ny;return;}
+    if(gpuRecording||!active){ox=nx;oy=ny;return;}
     for(int j=0;j<side;++j)for(int i=0;i<side;++i){const int a=i+sx,b=j+sy;scratch[j*side+i]=(a>=0&&b>=0&&a<side&&b<side)?cells[b*side+a]:Cell{};}
     cells.swap(scratch);ox=nx;oy=ny;
   }
@@ -46,6 +54,10 @@ public:
   }
   void inject(float x,float y,float radius,float amount,float vx,float vy){
     if(!ready||!std::isfinite(x+y+radius+amount+vx+vy)||radius<=0||amount<=0)return;
+    if(gpuRecording){
+      if(gpuSourceCount<gpuSources.size())gpuSources[gpuSourceCount++]={x,y,radius,amount,vx,vy};
+      active=true;return;
+    }
     const float gx=(x-ox)/spacing,gy=(y-oy)/spacing,r=radius/spacing;
     const int x0=std::max(1,int(std::floor(gx-r*2))),x1=std::min(side-2,int(std::ceil(gx+r*2)));
     const int y0=std::max(1,int(std::floor(gy-r*2))),y1=std::min(side-2,int(std::ceil(gy+r*2)));
@@ -57,7 +69,7 @@ public:
   }
   void advance(float dt,float lifetime,bool skipEmptyCells=true){
     if(!ready||!std::isfinite(dt+lifetime)||dt<=0||lifetime<=0)return;
-    time+=dt;if(!active)return;active=false;const float decay=std::exp(-dt*3/lifetime),drag=std::exp(-dt*.35f);
+    time+=dt;if(gpuRecording||!active)return;active=false;const float decay=std::exp(-dt*3/lifetime),drag=std::exp(-dt*.35f);
     for(int y=0;y<side;++y)for(int x=0;x<side;++x){
       const int k=y*side+x;if(x==0||y==0||x==side-1||y==side-1){scratch[k]={};continue;}
       // A zero velocity cell backtraces by at most the bounded ambient curl.

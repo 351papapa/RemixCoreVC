@@ -12,6 +12,16 @@
 
 namespace coronaboard {
 
+inline bool VehicleFlareSourceOn(unsigned id, bool head, bool tail, bool brake, bool reverse)
+{
+    if ((id >= 5100 && id <= 5105) || (id >= 100000 && id < 110000)) return head;
+    if (id == 5110 || id == 5111 || (id >= 5124 && id <= 5127) || (id >= 110000 && id < 120000)) return tail;
+    if ((id >= 5120 && id <= 5123) || (id >= 120000 && id < 130000)) return brake;
+    if (id == 5130 || id == 5131 || (id >= 130000 && id < 140000)) return reverse;
+    return false; // No plate, exhaust, siren or generic disk is a head/tail bulb.
+}
+
+
 // Solves the two-point linear system the way Project2DFX does
 // (LODLights.ixx:769-775): returns the line through (a,b) and (c,d), clamped to
 // d, so it reads as "b at a, d at c, never more than d".
@@ -65,6 +75,16 @@ inline float DistanceAlpha(float dist, float inEnd, float inStart,
     if (k < 0.0f) k = 0.0f;
     if (k > 1.0f) k = 1.0f;
     return k;
+}
+
+// C1-continuous transition shared by the corona and complementary near flare.
+inline float SmoothBand(float value, float start, float end)
+{
+    if (!(end > start)) return value >= end ? 1.f : 0.f;
+    float t = (value - start) / (end - start);
+    if (t <= 0.f) return 0.f;
+    if (t >= 1.f) return 1.f;
+    return t*t*(3.f-2.f*t);
 }
 
 // Configuration as read from the INI, before sanity clamping.

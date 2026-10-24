@@ -6,7 +6,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cerrno>
-inline bool PluginLogEnabled() {
+inline bool WaterLabLogEnabled() {
   static const bool enabled=[] {
     char path[MAX_PATH]{};
     DWORD n=GetModuleFileNameA(nullptr,path,MAX_PATH);
@@ -17,14 +17,14 @@ inline bool PluginLogEnabled() {
   }();
   return enabled;
 }
-inline FILE* PluginLogFopen(const char* path,const char* mode) {
-  return PluginLogEnabled()?fopen(path,mode):nullptr;
+inline FILE* WaterLabLogFopen(const char* path,const char* mode) {
+  return WaterLabLogEnabled()?fopen(path,mode):nullptr;
 }
-inline errno_t PluginLogFopenS(FILE** file,const char* path,const char* mode) {
-  if(!PluginLogEnabled()){if(file)*file=nullptr;return EACCES;}
+inline errno_t WaterLabLogFopenS(FILE** file,const char* path,const char* mode) {
+  if(!WaterLabLogEnabled()){if(file)*file=nullptr;return EACCES;}
   return fopen_s(file,path,mode);
 }
-inline errno_t PluginLogWFopenS(FILE** file,const wchar_t* path,const wchar_t* mode) {
-  if(!PluginLogEnabled()){if(file)*file=nullptr;return EACCES;}
+inline errno_t WaterLabLogWFopenS(FILE** file,const wchar_t* path,const wchar_t* mode) {
+  if(!WaterLabLogEnabled()){if(file)*file=nullptr;return EACCES;}
   return _wfopen_s(file,path,mode);
 }
