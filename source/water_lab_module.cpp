@@ -1439,27 +1439,60 @@ void __cdecl renderScene() {
   lab.tick();
 }
 bool install() {
+  // initGameEvent also runs when starting a new game in the same process.
+  // Recapturing an already patched CALL would make originalScene point at
+  // renderScene (and likewise for both water calls), causing infinite recursion.
+  static bool installed = false;
+  if(installed)return true;
+
   const unsigned char signature[]={0x53,0x56,0x57,0x55,0x81,0xEC,0xF0,0x03,0x00,0x00};
   if(!readable(reinterpret_cast<void*>(0x4B1070),sizeof(signature))||memcmp(reinterpret_cast<void*>(0x4B1070),signature,sizeof(signature)))return false;
-  for(uintptr_t address:{0x4A6594u,0x4A65AEu})if(at<uint8_t>(address)!=0xE8)return false;
-  auto site=reinterpret_cast<uint8_t*>(0x4A604A);
-  if(*site!=0xE8)return false;
-  originalScene=reinterpret_cast<SceneFn>(reinterpret_cast<uintptr_t>(site)+5+*reinterpret_cast<int32_t*>(site+1));
-  if(!readable(reinterpret_cast<void*>(originalScene),1))return false;
-  const int32_t relative=int32_t(reinterpret_cast<uintptr_t>(&renderScene)-reinterpret_cast<uintptr_t>(site)-5);
-  DWORD previous=0;if(!VirtualProtect(site,5,PAGE_EXECUTE_READWRITE,&previous))return false;
-  memcpy(site+1,&relative,4);FlushInstructionCache(GetCurrentProcess(),site,5);
-  DWORD ignored=0;VirtualProtect(site,5,previous,&ignored);
-  auto patchWaterCall=[](uintptr_t address,SceneFn hook,SceneFn& original){
-    auto call=reinterpret_cast<uint8_t*>(address);
-    original=reinterpret_cast<SceneFn>(address+5+*reinterpret_cast<int32_t*>(call+1));
-    DWORD oldProtect=0;
-    if(!VirtualProtect(call,5,PAGE_EXECUTE_READWRITE,&oldProtect))return false;
-    const int32_t rel=int32_t(reinterpret_cast<uintptr_t>(hook)-address-5);
-    memcpy(call+1,&rel,4);FlushInstructionCache(GetCurrentProcess(),call,5);
-    DWORD unused=0;VirtualProtect(call,5,oldProtect,&unused);return true;
+  struct CallPatch {
+    uintptr_t address;
+    SceneFn hook;
+    SceneFn* original;
+    SceneFn target = nullptr;
+    DWORD protection = 0;
   };
-  return patchWaterCall(0x4A6594,farWater,originalFarWater)&&patchWaterCall(0x4A65AE,nearWater,originalNearWater);
+  CallPatch patches[] = {
+    {0x4A604A, renderScene, &originalScene},
+    {0x4A6594, farWater, &originalFarWater},
+    {0x4A65AE, nearWater, &originalNearWater},
+  };
+  // Validate the entire batch before touching code or publishing original targets.
+  for(auto& patch:patches){
+    auto call=reinterpret_cast<uint8_t*>(patch.address);
+    if(!readable(call,5)||*call!=0xE8)return false;
+    int32_t displacement;
+    memcpy(&displacement,call+1,sizeof(displacement));
+    patch.target=reinterpret_cast<SceneFn>(patch.address+5+displacement);
+    if(!readable(reinterpret_cast<void*>(patch.target),1))return false;
+    for(const auto& own:patches)if(patch.target==own.hook)return false;
+  }
+  // Acquire all pages first, so a protection failure cannot leave a partial
+  // install whose next attempt captures our own hooks. Sites share a page;
+  // restore protections in reverse acquisition order.
+  size_t acquired=0;
+  for(;acquired<std::size(patches);++acquired){
+    auto& patch=patches[acquired];
+    if(!VirtualProtect(reinterpret_cast<void*>(patch.address),5,PAGE_EXECUTE_READWRITE,&patch.protection))break;
+  }
+  const bool ready=acquired==std::size(patches);
+  if(ready){
+    for(const auto& patch:patches)*patch.original=patch.target;
+    for(const auto& patch:patches){
+      const int32_t displacement=int32_t(reinterpret_cast<uintptr_t>(patch.hook)-patch.address-5);
+      memcpy(reinterpret_cast<void*>(patch.address+1),&displacement,sizeof(displacement));
+      FlushInstructionCache(GetCurrentProcess(),reinterpret_cast<void*>(patch.address),5);
+    }
+    installed=true;
+  }
+  while(acquired){
+    const auto& patch=patches[--acquired];
+    DWORD ignored=0;
+    VirtualProtect(reinterpret_cast<void*>(patch.address),5,patch.protection,&ignored);
+  }
+  return ready;
 }
 }
 // DllMain removed: the unified host calls install() from initGameEvent.
