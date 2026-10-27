@@ -798,7 +798,15 @@ const RectPreset* FindRectPresetPublic(float x, float y, float z) {
 // Per-Frame Submit
 // ============================================================
 void SubmitAll() {
-    if (!g_remixInitialized) return;
+    if (!g_remixInitialized) {
+        // Collection hooks and CityLights still run without the API. Discard
+        // this frame's samples after CityLights consumes them so its scans
+        // cannot grow with the length of the session.
+        g_collectedLights.clear();
+        g_collectedCoronas.clear();
+        g_collected2DFX.clear();
+        return;
+    }
 
     g_frameCounter++;
     LightCullingDiagnostics();
