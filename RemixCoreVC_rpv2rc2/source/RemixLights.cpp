@@ -1,0 +1,1165 @@
+#include "CoreIni.h"
+#include "CoreBisection.h"
+#include "RemixLights.h"
+#include "Utils.h"
+#include "CityLights.h"
+#include "CScene.h"
+#include "GameLogPath.h"
+#include "LightCulling.h"
+#include "rw/rwcore.h"
+#include <algorithm>
+#include <cstdio>
+#include <cmath>
+#include <unordered_set>
+
+// ============================================================
+// Global State Definitions
+// ============================================================
+remixapi_Interface g_remixInterface = { 0 };
+bool g_remixInitialized = false;
+bool g_remixInitAttempted = false;
+
+// bridge_initRemixApi can expose a function table before the runtime is ready.
+// If an actual light call returns NOT_INITIALIZED, stop issuing per-frame
+// requests until the next game lifecycle instead of treating the table as live.
+static void DisableRemixApiOnFailure(remixapi_ErrorCode status) {
+    if (status != REMIXAPI_ERROR_CODE_NOT_INITIALIZED) return;
+    g_remixInitialized = false;
+    memset(&g_remixInterface, 0, sizeof(g_remixInterface));
+}
+
+std::unordered_map<uint64_t, CachedLight> g_lightCache;
+int g_frameCounter = 0;
+
+#include "LightSourceLog.h"
+#include "LightSourceLog.inc"
+
+// Last frame in which a light was inside the frustum. This is separate from
+// CachedLight::frameLastUsed so a grace-period keep cannot keep stale bridge
+// entries alive forever.
+static std::unordered_map<uint64_t, int> g_cullLastVisibleFrame;
+// A source can still exist while its light is outside the current frustum.
+// Keep that activity separate from frameLastUsed (which only means visible)
+// so frustum rejection cannot make the cache dim/destroy/recreate the same
+// handle every few frames.
+static std::unordered_map<uint64_t, int> g_cullLastObservedFrame;
+// A light that was forced visible by NearKeepRadius stays visible until it
+// leaves NearExitRadius, even when the current camera frustum rejects it.
+// Without this latch the NearExitRadius INI value was silently ignored and a
+// light could pop as soon as it crossed the keep radius.
+static std::unordered_set<uint64_t> g_cullNearLatched;
+static unsigned int g_cullTested = 0;
+static unsigned int g_cullRejected = 0;
+static unsigned int g_cullGraceKept = 0;
+static unsigned int g_cullAccepted = 0;
+
+static bool LightVisible(uint64_t hash, float px, float py, float pz,
+    CityLightKind kind, bool moving)
+{
+    if (!g_lightCullingEnabled || !Scene.m_pCamera) return true;
+    if (!std::isfinite(px) || !std::isfinite(py) || !std::isfinite(pz)) return true;
+
+    ++g_cullTested;
+    g_cullLastObservedFrame[hash] = g_frameCounter;
+    const bool allowed = LightCulling_Allow(hash, px, py, pz, kind, moving);
+    if (allowed) {
+        g_cullLastVisibleFrame[hash] = g_frameCounter;
+        ++g_cullAccepted;
+    } else {
+        ++g_cullRejected;
+    }
+    return allowed;
+}
+
+static void DrawLightInstanceTracked(remixapi_LightHandle handle)
+{
+    if (!handle) return;
+    g_remixInterface.DrawLightInstance(handle);
+    LightCulling_Submitted();
+}
+
+static void LightCullingDiagnostics()
+{
+    if ((g_frameCounter % 300) != 0 || !g_lightCullingEnabled) return;
+    char buf[160];
+    _snprintf_s(buf, sizeof(buf), _TRUNCATE,
+        "[RemixLights] LightCulling tested=%u accepted=%u rejected=%u grace=%u cache=%u AL=%u Cor=%u\n",
+        g_cullTested, g_cullAccepted, g_cullRejected, g_cullGraceKept, (unsigned)g_lightCache.size(),
+        (unsigned)g_collectedLights.size(), (unsigned)g_collectedCoronas.size());
+    OutputDebugStringA(buf);
+    FILE* f = fopen(GameLogPath("RTXLights_LightCulling.log"), "a");
+    if (f) {
+        fprintf(f, "frame=%d tested=%u accepted=%u rejected=%u grace=%u cache=%u AL=%u Cor=%u\n",
+            g_frameCounter, g_cullTested, g_cullAccepted, g_cullRejected, g_cullGraceKept,
+            (unsigned)g_lightCache.size(), (unsigned)g_collectedLights.size(),
+            (unsigned)g_collectedCoronas.size());
+        fclose(f);
+    }
+    g_cullTested = 0;
+    g_cullAccepted = 0;
+    g_cullRejected = 0;
+    g_cullGraceKept = 0;
+}
+
+// ============================================================
+// Remix API Init
+// ============================================================
+bool InitRemixApi() {
+    if (g_remixInitialized) return true;
+    // The bridge DLL can appear after the first drawing callback. Retry at a
+    // low cadence instead of permanently disabling all Remix features after a
+    // single early bridge_initRemixApi failure.
+    static DWORD nextAttemptTick = 0;
+    const DWORD now = GetTickCount();
+    if (g_remixInitAttempted && (LONG)(now - nextAttemptTick) < 0)
+        return false;
+    g_remixInitAttempted = true;
+    nextAttemptTick = now + 5000;
+    remixapi_ErrorCode s = remixapi::bridge_initRemixApi(&g_remixInterface);
+    if (s != REMIXAPI_ERROR_CODE_SUCCESS) {
+        char msg[128];
+        _snprintf_s(msg, sizeof(msg), _TRUNCATE,
+            "[RemixLights] Remix API init pending (status=%d); retrying", (int)s);
+        OutputDebugStringA(msg);
+        return false;
+    }
+    g_remixInitialized = true;
+    OutputDebugStringA("[RemixLights] Remix API OK!");
+    return true;
+}
+
+// ============================================================
+// Light Creation & Cache
+// ============================================================
+static remixapi_LightHandle CreateSphereLight(uint64_t hash, float px, float py, float pz,
+    float cr, float cg, float cb, float sr, float volumetricScale)
+{
+    remixapi_LightInfoSphereEXT se; memset(&se, 0, sizeof(se));
+    se.sType = REMIXAPI_STRUCT_TYPE_LIGHT_INFO_SPHERE_EXT;
+    se.position.x = px; se.position.y = py; se.position.z = pz;
+    se.radius = sr; se.volumetricRadianceScale = volumetricScale;
+
+    remixapi_LightInfo li; memset(&li, 0, sizeof(li));
+    li.sType = REMIXAPI_STRUCT_TYPE_LIGHT_INFO;
+    li.pNext = &se; li.hash = hash;
+    li.radiance.x = cr; li.radiance.y = cg; li.radiance.z = cb;
+    li.isDynamic = true;
+    li.ignoreViewModel = false;
+
+    remixapi_LightHandle h = nullptr;
+    auto sourceResult = g_remixInterface.CreateLight(&li, &h);
+    SourceLogApi(hash, "SPHERE", px, py, pz, cr, cg, cb, sr, int(sourceResult));
+    DisableRemixApiOnFailure(sourceResult);
+    return h;
+}
+
+static remixapi_LightHandle CreateDiskLight(uint64_t hash, float px, float py, float pz,
+    float cr, float cg, float cb, const DiskPreset& preset, float volumetricScale)
+{
+    // Normalize the direction first: the Remix API requires a unit-length
+    // direction (remix_c.h: "Must be normalized and orthogonal to the X and Y
+    // axes"). A raw INI value like 0.5 would make both 'direction' and the
+    // derived yAxis non-unit, and Remix rejects the light.
+    float dirX = preset.dirX, dirY = preset.dirY, dirZ = preset.dirZ;
+    float dirLen = sqrtf(dirX * dirX + dirY * dirY + dirZ * dirZ);
+    if (dirLen < 1e-6f) { dirX = 0.f; dirY = 0.f; dirZ = -1.f; dirLen = 1.f; }
+    else { dirX /= dirLen; dirY /= dirLen; dirZ /= dirLen; }
+
+    // Build an orthonormal basis (xAxis, yAxis) perpendicular to direction.
+    // Choose the world axis most perpendicular to the direction as 'up' so the
+    // basis changes continuously with the direction (no 90-degree flip when
+    // the direction passes through the vertical, which the old |dirZ|>=0.9
+    // threshold caused). For the common (0,0,±1) directions this yields the
+    // same basis as before.
+    float ax = fabsf(dirX), ay = fabsf(dirY), az = fabsf(dirZ);
+    float upX, upY, upZ;
+    if (az > ax && az > ay) { upX = 1.f; upY = 0.f; upZ = 0.f; }
+    else if (ay > ax) { upX = 0.f; upY = 0.f; upZ = 1.f; }
+    else { upX = 0.f; upY = 1.f; upZ = 0.f; }
+
+    // xAxis = normalize(cross(up, dir))
+    float xX = upY * dirZ - upZ * dirY;
+    float xY = upZ * dirX - upX * dirZ;
+    float xZ = upX * dirY - upY * dirX;
+    float xLen = sqrtf(xX * xX + xY * xY + xZ * xZ);
+    if (xLen > 0.f) { xX /= xLen; xY /= xLen; xZ /= xLen; }
+
+    // yAxis = cross(dir, xAxis)
+    float yX = dirY * xZ - dirZ * xY;
+    float yY = dirZ * xX - dirX * xZ;
+    float yZ = dirX * xY - dirY * xX;
+
+    // rollDeg: rotate xAxis/yAxis around the direction axis so the disk's
+    // local X/Y alignment matches the toolkit roll (same convention as the
+    // RectLight roll). x' = x*cos + y*sin ; y' = -x*sin + y*cos.
+    if (preset.rollDeg != 0.f) {
+        float roll = preset.rollDeg * (float)(3.14159265358979323846 / 180.0);
+        float rc = cosf(roll), rs = sinf(roll);
+        float nxX = xX * rc + yX * rs;
+        float nxY = xY * rc + yY * rs;
+        float nxZ = xZ * rc + yZ * rs;
+        float nyX = -xX * rs + yX * rc;
+        float nyY = -xY * rs + yY * rc;
+        float nyZ = -xZ * rs + yZ * rc;
+        xX = nxX; xY = nxY; xZ = nxZ;
+        yX = nyX; yY = nyY; yZ = nyZ;
+    }
+
+    remixapi_LightInfoDiskEXT de; memset(&de, 0, sizeof(de));
+    de.sType = REMIXAPI_STRUCT_TYPE_LIGHT_INFO_DISK_EXT;
+    de.position.x = px; de.position.y = py; de.position.z = pz;
+    de.xAxis.x = xX; de.xAxis.y = xY; de.xAxis.z = xZ;
+    de.xRadius = preset.xRadius;
+    de.yAxis.x = yX; de.yAxis.y = yY; de.yAxis.z = yZ;
+    de.yRadius = preset.yRadius;
+    de.direction.x = dirX; de.direction.y = dirY; de.direction.z = dirZ;
+    de.shaping_hasvalue = 1;
+    de.shaping_value.direction.x = dirX;
+    de.shaping_value.direction.y = dirY;
+    de.shaping_value.direction.z = dirZ;
+    de.shaping_value.coneAngleDegrees = preset.coneDeg;
+    de.shaping_value.coneSoftness = preset.coneSoft;
+    de.shaping_value.focusExponent = preset.focusExp;
+    de.volumetricRadianceScale = volumetricScale;
+
+    remixapi_LightInfo li; memset(&li, 0, sizeof(li));
+    li.sType = REMIXAPI_STRUCT_TYPE_LIGHT_INFO;
+    li.pNext = &de; li.hash = hash;
+    li.radiance.x = cr; li.radiance.y = cg; li.radiance.z = cb;
+    li.isDynamic = true;
+    li.ignoreViewModel = false;
+
+    remixapi_LightHandle h = nullptr;
+    auto sourceResult = g_remixInterface.CreateLight(&li, &h);
+    SourceLogApi(hash, "DISK", px, py, pz, cr, cg, cb, preset.xRadius, int(sourceResult));
+    DisableRemixApiOnFailure(sourceResult);
+    return h;
+}
+
+static remixapi_LightHandle CreateRectLight(uint64_t hash, float px, float py, float pz,
+    float cr, float cg, float cb, const RectPreset& preset, float volumetricScale)
+{
+    // Same orthonormal-basis build as CreateDiskLight (Remix requires unit,
+    // mutually-orthogonal xAxis / yAxis / direction).
+    float dirX = preset.dirX, dirY = preset.dirY, dirZ = preset.dirZ;
+    float dirLen = sqrtf(dirX * dirX + dirY * dirY + dirZ * dirZ);
+    if (dirLen < 1e-6f) { dirX = 0.f; dirY = 0.f; dirZ = -1.f; dirLen = 1.f; }
+    else { dirX /= dirLen; dirY /= dirLen; dirZ /= dirLen; }
+
+    float upX, upY, upZ;
+    if (fabsf(dirZ) < 0.9f) { upX = 0.f; upY = 0.f; upZ = 1.f; }
+    else { upX = 1.f; upY = 0.f; upZ = 0.f; }
+
+    float xX = upY * dirZ - upZ * dirY;
+    float xY = upZ * dirX - upX * dirZ;
+    float xZ = upX * dirY - upY * dirX;
+    float xLen = sqrtf(xX * xX + xY * xY + xZ * xZ);
+    if (xLen > 0.f) { xX /= xLen; xY /= xLen; xZ /= xLen; }
+
+    float yX = dirY * xZ - dirZ * xY;
+    float yY = dirZ * xX - dirX * xZ;
+    float yZ = dirX * xY - dirY * xX;
+
+    // rollDeg: rotate xAxis/yAxis around the direction axis so the rect's
+    // local X/Y alignment matches the toolkit rotation (roll around the
+    // light's own axis). x' = x*cos + y*sin ; y' = -x*sin + y*cos.
+    if (preset.rollDeg != 0.f) {
+        float roll = preset.rollDeg * (float)(3.14159265358979323846 / 180.0);
+        float rc = cosf(roll), rs = sinf(roll);
+        float nxX = xX * rc + yX * rs;
+        float nxY = xY * rc + yY * rs;
+        float nxZ = xZ * rc + yZ * rs;
+        float nyX = -xX * rs + yX * rc;
+        float nyY = -xY * rs + yY * rc;
+        float nyZ = -xZ * rs + yZ * rc;
+        xX = nxX; xY = nxY; xZ = nxZ;
+        yX = nyX; yY = nyY; yZ = nyZ;
+    }
+
+    remixapi_LightInfoRectEXT re; memset(&re, 0, sizeof(re));
+    re.sType = REMIXAPI_STRUCT_TYPE_LIGHT_INFO_RECT_EXT;
+    re.position.x = px; re.position.y = py; re.position.z = pz;
+    re.xAxis.x = xX; re.xAxis.y = xY; re.xAxis.z = xZ;
+    re.xSize = preset.xSize;
+    re.yAxis.x = yX; re.yAxis.y = yY; re.yAxis.z = yZ;
+    re.ySize = preset.ySize;
+    re.direction.x = dirX; re.direction.y = dirY; re.direction.z = dirZ;
+    re.shaping_hasvalue = 1;
+    re.shaping_value.direction.x = dirX;
+    re.shaping_value.direction.y = dirY;
+    re.shaping_value.direction.z = dirZ;
+    re.shaping_value.coneAngleDegrees = preset.coneDeg;
+    re.shaping_value.coneSoftness = preset.coneSoft;
+    re.shaping_value.focusExponent = preset.focusExp;
+    re.volumetricRadianceScale = volumetricScale;
+
+    remixapi_LightInfo li; memset(&li, 0, sizeof(li));
+    li.sType = REMIXAPI_STRUCT_TYPE_LIGHT_INFO;
+    li.pNext = &re; li.hash = hash;
+    li.radiance.x = cr; li.radiance.y = cg; li.radiance.z = cb;
+    // RectLight must be dynamic so the per-frame DrawLightInstance list can
+    // actually cull it.  A static RectLight is kept active by the runtime even
+    // when our frustum test rejects it, which makes the HUD light count ignore
+    // culling entirely.
+    li.isDynamic = true;
+    li.ignoreViewModel = false;
+
+    remixapi_LightHandle h = nullptr;
+    auto sourceResult = g_remixInterface.CreateLight(&li, &h);
+    SourceLogApi(hash, "RECT", px, py, pz, cr, cg, cb, preset.xSize, int(sourceResult));
+    DisableRemixApiOnFailure(sourceResult);
+    return h;
+}
+
+// ParamsChanged: returns true when the cached light needs to be recreated.
+// volumetricScale is compared with tolerance 0.001f so INI hot-reloads are
+// detected within a few frames without constant spurious rebuilds.
+static bool ParamsChanged(const CachedLight& c, float px, float py, float pz,
+    float cr, float cg, float cb, float sr, float volumetricScale)
+{
+    float dx = px - c.px, dy = py - c.py, dz = pz - c.pz;
+    if (dx * dx + dy * dy + dz * dz > 0.0025f) return true;
+    if (fabsf(cr - c.cr) > 0.05f || fabsf(cg - c.cg) > 0.05f || fabsf(cb - c.cb) > 0.05f) return true;
+    if (fabsf(sr - c.sphereRadius) > 0.01f) return true;
+    return fabsf(volumetricScale - c.volumetricScale) > 0.001f;
+}
+
+static void DimLight(CachedLight& c, uint64_t hash) {
+    if (!c.handle) return;
+    if (c.cr == 0.f && c.cg == 0.f && c.cb == 0.f) return;
+
+    LightSourceScope sourceScope(hash);
+    SourceLogLifecycle("CACHE_DIM", hash);
+
+    if (c.shape == LIGHT_SHAPE_RECT) {
+        // 静态矩形灯: 空闲时直接销毁(动态球灯替换无意义, 静态灯不复用球灯路径)
+        SourceLogLifecycle("CACHE_DESTROY", hash);
+        g_remixInterface.DestroyLight(c.handle);
+        c.handle = nullptr;
+        c.cr = 0.f; c.cg = 0.f; c.cb = 0.f; c.sphereRadius = 0.01f;
+        c.volumetricScale = 0.f;
+        return;
+    }
+
+    c.handle = CreateSphereLight(hash, c.px, c.py, c.pz, 0.f, 0.f, 0.f, 0.01f, g_dimmedLightVolumetric);
+    c.cr = 0.f; c.cg = 0.f; c.cb = 0.f; c.sphereRadius = 0.01f;
+    c.volumetricScale = g_dimmedLightVolumetric;
+    c.shape = LIGHT_SHAPE_SPHERE;
+}
+
+static void EmitLight(uint64_t hash, float px, float py, float pz,
+    float cr, float cg, float cb, float sr, float volumetricScale, bool moving = false)
+{
+    if (!LightVisible(hash, px, py, pz, CityLightKind::Sphere, moving)) return;
+    SourceLogRequest(hash, "SPHERE", px, py, pz, cr, cg, cb, sr);
+    auto it = g_lightCache.find(hash);
+    if (it != g_lightCache.end()) {
+        auto& c = it->second;
+        c.frameLastUsed = g_frameCounter;
+        if (ParamsChanged(c, px, py, pz, cr, cg, cb, sr, volumetricScale)) {
+            // Same-hash CreateLight on Remix Plus routes through addExternalLight ->
+            // updateLightStaticSleep on the server, which updates the existing light
+            // in place. Do NOT call DestroyLight here — both calls are EmitCs-queued
+            // onto the render thread and can execute out of order, deleting the light
+            // we just created.
+            c.handle = CreateSphereLight(hash, px, py, pz, cr, cg, cb, sr, volumetricScale);
+            c.px = px; c.py = py; c.pz = pz;
+            c.cr = cr; c.cg = cg; c.cb = cb; c.sphereRadius = sr;
+            c.volumetricScale = volumetricScale;
+            c.shape = LIGHT_SHAPE_SPHERE;
+        }
+        DrawLightInstanceTracked(c.handle);
+    }
+    else {
+        CachedLight c;
+        c.handle = CreateSphereLight(hash, px, py, pz, cr, cg, cb, sr, volumetricScale);
+        c.frameLastUsed = g_frameCounter;
+        c.px = px; c.py = py; c.pz = pz;
+        c.cr = cr; c.cg = cg; c.cb = cb; c.sphereRadius = sr;
+        c.volumetricScale = volumetricScale;
+        c.shape = LIGHT_SHAPE_SPHERE;
+        g_lightCache[hash] = c;
+        DrawLightInstanceTracked(c.handle);
+    }
+}
+
+static void EmitDiskLight(uint64_t hash, float px, float py, float pz,
+    float cr, float cg, float cb, const DiskPreset& preset, float volumetricScale)
+{
+    if (!LightVisible(hash, px, py, pz, CityLightKind::Disk, false)) return;
+    SourceLogRequest(hash, "DISK", px, py, pz, cr, cg, cb, preset.xRadius);
+    // xRadius is used as the sphereRadius placeholder in ParamsChanged; the disk
+    // shape parameters are fixed by the preset and do not change per-frame.
+    float srProxy = preset.xRadius;
+
+    auto it = g_lightCache.find(hash);
+    if (it != g_lightCache.end()) {
+        auto& c = it->second;
+        c.frameLastUsed = g_frameCounter;
+        if (ParamsChanged(c, px, py, pz, cr, cg, cb, srProxy, volumetricScale)) {
+            // Same-hash CreateLight on Remix Plus routes through addExternalLight ->
+            // updateLightStaticSleep on the server, which updates the existing light
+            // in place. Do NOT call DestroyLight here — both calls are EmitCs-queued
+            // onto the render thread and can execute out of order, deleting the light
+            // we just created.
+            c.handle = CreateDiskLight(hash, px, py, pz, cr, cg, cb, preset, volumetricScale);
+            c.px = px; c.py = py; c.pz = pz;
+            c.cr = cr; c.cg = cg; c.cb = cb; c.sphereRadius = srProxy;
+            c.volumetricScale = volumetricScale;
+            c.shape = LIGHT_SHAPE_DISK;
+        }
+        DrawLightInstanceTracked(c.handle);
+    }
+    else {
+        CachedLight c;
+        c.handle = CreateDiskLight(hash, px, py, pz, cr, cg, cb, preset, volumetricScale);
+        c.frameLastUsed = g_frameCounter;
+        c.px = px; c.py = py; c.pz = pz;
+        c.cr = cr; c.cg = cg; c.cb = cb; c.sphereRadius = srProxy;
+        c.volumetricScale = volumetricScale;
+        c.shape = LIGHT_SHAPE_DISK;
+        g_lightCache[hash] = c;
+        DrawLightInstanceTracked(c.handle);
+    }
+}
+
+// Build the rect light's local orthonormal basis from a direction
+// (+ optional rollDeg around it). Same construction as CreateRectLight.
+static void RectBasisFromDir(float dirX, float dirY, float dirZ, float rollDeg,
+    float& xX, float& xY, float& xZ, float& yX, float& yY, float& yZ)
+{
+    float dLen = sqrtf(dirX * dirX + dirY * dirY + dirZ * dirZ);
+    if (dLen < 1e-6f) { dirX = 0.f; dirY = 0.f; dirZ = -1.f; }
+    else { dirX /= dLen; dirY /= dLen; dirZ /= dLen; }
+
+    float upX, upY, upZ;
+    if (fabsf(dirZ) < 0.9f) { upX = 0.f; upY = 0.f; upZ = 1.f; }
+    else { upX = 1.f; upY = 0.f; upZ = 0.f; }
+
+    xX = upY * dirZ - upZ * dirY;
+    xY = upZ * dirX - upX * dirZ;
+    xZ = upX * dirY - upY * dirX;
+    float xLen = sqrtf(xX * xX + xY * xY + xZ * xZ);
+    if (xLen > 0.f) { xX /= xLen; xY /= xLen; xZ /= xLen; }
+
+    yX = dirY * xZ - dirZ * xY;
+    yY = dirZ * xX - dirX * xZ;
+    yZ = dirX * xY - dirY * xX;
+
+    if (rollDeg != 0.f) {
+        float roll = rollDeg * (float)(3.14159265358979323846 / 180.0);
+        float rc = cosf(roll), rs = sinf(roll);
+        float nxX = xX * rc + yX * rs;
+        float nxY = xY * rc + yY * rs;
+        float nxZ = xZ * rc + yZ * rs;
+        float nyX = -xX * rs + yX * rc;
+        float nyY = -xY * rs + yY * rc;
+        float nyZ = -xZ * rs + yZ * rc;
+        xX = nxX; xY = nxY; xZ = nxZ;
+        yX = nyX; yY = nyY; yZ = nyZ;
+    }
+}
+
+static void EmitRectLight(uint64_t hash, float px, float py, float pz,
+    float cr, float cg, float cb, const RectPreset& preset, float volumetricScale)
+{
+    if (!LightVisible(hash, px, py, pz, CityLightKind::Rect, false)) return;
+    SourceLogRequest(hash, "RECT", px, py, pz, cr, cg, cb, preset.xSize);
+    // xSize is used as the sphereRadius placeholder in ParamsChanged; the rect
+    // shape parameters are fixed by the preset and do not change per-frame.
+    float srProxy = preset.xSize;
+
+    // ============================================================
+    // 模拟模式 (g_rectEmulationMode):
+    // 部分 Remix fork 对 API 创建的 RectLight (甚至 DiskLight) 求值为 0
+    // (debug view 可见但无光照), 而 SphereLight 正常。矩形灯拆成 3 个同轴灯:
+    //   位置 = 矩形位置 + xAxis * (-xSize/3, 0, +xSize/3)
+    //   mode 1: 3 个椭圆盘 (xRadius=xSize/3, yRadius=ySize/2)
+    //   mode 2: 3 个球 (半径=ySize/2)
+    // ============================================================
+    if (g_rectEmulationMode != 0) {
+        float xX, xY, xZ, yX, yY, yZ;
+        RectBasisFromDir(preset.dirX, preset.dirY, preset.dirZ, preset.rollDeg,
+            xX, xY, xZ, yX, yY, yZ);
+
+        float step = preset.xSize / 3.f;
+        for (int i = -1; i <= 1; i++) {
+            float off = (float)i * step;
+            float sx = px + xX * off, sy = py + xY * off, sz = pz + xZ * off;
+            uint64_t subHash = hash + (uint64_t)(i + 1) * 0x9E3779B97F4A7C15ULL;
+            if (g_rectEmulationMode == 2) {
+                float radius = preset.ySize / 2.f;
+                if (radius < 0.05f) radius = 0.05f;
+                EmitLight(subHash, sx, sy, sz, cr, cg, cb, radius, preset.volScale);
+            }
+            else {
+                DiskPreset dp;
+                dp.dirX = preset.dirX; dp.dirY = preset.dirY; dp.dirZ = preset.dirZ;
+                dp.xRadius = preset.xSize / 3.f;
+                dp.yRadius = preset.ySize / 2.f;
+                dp.coneDeg = preset.coneDeg;
+                dp.coneSoft = preset.coneSoft;
+                dp.focusExp = preset.focusExp;
+                dp.radScale = preset.radScale;
+                dp.emitR = preset.emitR; dp.emitG = preset.emitG; dp.emitB = preset.emitB;
+                dp.volScale = preset.volScale;
+                dp.rollDeg = preset.rollDeg;   // keep the rect's roll on the sub-disks
+                EmitDiskLight(subHash, sx, sy, sz, cr, cg, cb, dp, preset.volScale);
+            }
+        }
+        return;
+    }
+
+    // [RectLights] DumpHits 诊断: 记录每次 RectLight 创建结果 (位置/辐射/handle),
+    // 失败(null handle)说明 fork 拒绝了这个 RectLight, 游戏里必然全黑。
+    static std::unordered_set<uint64_t> s_rectEmitLogged;
+    auto LogRectEmit = [&](remixapi_LightHandle h) {
+        if (!g_rectDumpHits || !s_rectEmitLogged.insert(hash).second) return;
+        char dbg[256];
+        _snprintf_s(dbg, sizeof(dbg), _TRUNCATE,
+            "[RemixLights] RectEmit hash=0x%08X pos=%.2f,%.2f,%.2f rad=%.4g,%.4g,%.4g vol=%.4g handle=%s",
+            (unsigned)hash, px, py, pz, cr, cg, cb, volumetricScale,
+            h ? "OK" : "NULL(FAILED)");
+        OutputDebugStringA(dbg);
+    };
+
+    auto it = g_lightCache.find(hash);
+    if (it != g_lightCache.end()) {
+        auto& c = it->second;
+        c.frameLastUsed = g_frameCounter;
+        if (ParamsChanged(c, px, py, pz, cr, cg, cb, srProxy, volumetricScale)) {
+            c.handle = CreateRectLight(hash, px, py, pz, cr, cg, cb, preset, volumetricScale);
+            c.px = px; c.py = py; c.pz = pz;
+            c.cr = cr; c.cg = cg; c.cb = cb; c.sphereRadius = srProxy;
+            c.volumetricScale = volumetricScale;
+            c.shape = LIGHT_SHAPE_RECT;
+            LogRectEmit(c.handle);
+        }
+        DrawLightInstanceTracked(c.handle);
+    }
+    else {
+        CachedLight c;
+        c.handle = CreateRectLight(hash, px, py, pz, cr, cg, cb, preset, volumetricScale);
+        c.frameLastUsed = g_frameCounter;
+        c.px = px; c.py = py; c.pz = pz;
+        c.cr = cr; c.cg = cg; c.cb = cb; c.sphereRadius = srProxy;
+        c.volumetricScale = volumetricScale;
+        c.shape = LIGHT_SHAPE_RECT;
+        g_lightCache[hash] = c;
+        LogRectEmit(c.handle);
+        DrawLightInstanceTracked(c.handle);
+    }
+}
+
+// Byte-exact match: look up a DiskPreset by reconstructed original r,g,b bytes.
+// CollectCorona normalises the colour to (r/mx, g/mx, b/mx) * (mx/255), so we
+// recover the original byte as round(cc.r * cc.intensity * 255).
+static const DiskPreset* FindDiskPreset(uint8_t r, uint8_t g, uint8_t b) {
+    for (auto& p : g_diskPresets) {
+        if (p.sentR == r && p.sentG == g && p.sentB == b) return &p;
+    }
+    return nullptr;
+}
+
+// Position-based lookup: the closest RectPreset within g_rectMatchRadius of
+// the given world position wins (ties -> first in the INI list).
+static const RectPreset* FindRectPresetNear(float x, float y, float z) {
+    const RectPreset* best = nullptr;
+    float bestDistSq = g_rectMatchRadius * g_rectMatchRadius;
+    for (auto& p : g_rectPresets) {
+        float dx = x - p.posX, dy = y - p.posY, dz = z - p.posZ;
+        float dsq = dx * dx + dy * dy + dz * dz;
+        if (dsq < bestDistSq) {
+            bestDistSq = dsq;
+            best = &p;
+        }
+    }
+    return best;
+}
+
+// ============================================================
+// [RectLights] DumpHits helper: writes the actual light positions
+// to RectLights.log (game dir) so [RectLights] presets can be
+// configured by copying coordinates. One entry per 0.5m cell,
+// capped at 5000 unique positions.
+// ============================================================
+static FILE* g_rectLogFile = nullptr;
+
+static void RectLogOpen() {
+    if (!g_rectLogFile) {
+        g_rectLogFile = fopen("RectLights.log", "w");
+        if (g_rectLogFile)
+            fprintf(g_rectLogFile, "# RectLights position dump - copy pos lines into [RectLights]\n");
+    }
+}
+
+static void RectDumpCorona(float x, float y, float z, unsigned int id) {
+    if (!g_rectDumpHits) return;
+    static std::unordered_set<uint64_t> s_seen;
+    if (s_seen.size() >= 5000) return;
+    RectLogOpen();
+    if (!g_rectLogFile) return;
+    int qx = (int)(x * 2.0f), qy = (int)(y * 2.0f), qz = (int)(z * 2.0f);
+    uint64_t key = ((uint64_t)(uint32_t)qx << 42) | ((uint64_t)(uint32_t)qy << 21) | (uint32_t)qz;
+    if (!s_seen.insert(key).second) return;
+    fprintf(g_rectLogFile, "id=0x%08X pos=%.3f, %.3f, %.3f\n", id, x, y, z);
+    fflush(g_rectLogFile);
+}
+
+static void RectDumpMatch(int presetIdx, unsigned int id,
+    float mx, float my, float mz, float ox, float oy, float oz) {
+    if (!g_rectDumpHits) return;
+    RectLogOpen();
+    if (!g_rectLogFile) return;
+    fprintf(g_rectLogFile, "RECTMATCH preset=%d id=0x%08X matched=%.3f,%.3f,%.3f output=%.3f,%.3f,%.3f\n",
+        presetIdx, id, mx, my, mz, ox, oy, oz);
+    fflush(g_rectLogFile);
+}
+
+// ============================================================
+// Helicopter searchlight (rotating disk light)
+// ============================================================
+// The game's CHeli searchlight head is a disk light whose direction must
+// track the ground light spot every frame, so the regular ParamsChanged
+// (position/color/radius only) does not apply here — this cache compares the
+// direction too and recreates the light when the beam moves.
+struct SearchlightLight {
+    remixapi_LightHandle handle;
+    float px, py, pz;
+    float dx, dy, dz;
+    int frameLastUsed;
+};
+static std::unordered_map<uint64_t, SearchlightLight> g_searchlightCache;
+
+static remixapi_LightHandle CreateSearchlightDisk(uint64_t hash, float px, float py, float pz,
+    float dirX, float dirY, float dirZ, float radiance, float size, float coneDeg,
+    float volumetricScale)
+{
+    // Normalize direction (Remix API requires a unit-length direction
+    // orthogonal to xAxis/yAxis).
+    float dLen = sqrtf(dirX * dirX + dirY * dirY + dirZ * dirZ);
+    if (dLen < 1e-6f) { dirX = 0.f; dirY = 0.f; dirZ = -1.f; }
+    else { dirX /= dLen; dirY /= dLen; dirZ /= dLen; }
+
+    // Build an orthonormal basis (xAxis, yAxis) perpendicular to direction.
+    // Choose the world axis most perpendicular to the direction as 'up' so the
+    // basis stays stable for near-vertical beams (the old |dirZ|>=0.9
+    // heuristic flipped the axes when the heli flew directly overhead).
+    float ax = fabsf(dirX), ay = fabsf(dirY), az = fabsf(dirZ);
+    float upX, upY, upZ;
+    if (az > ax && az > ay) { upX = 1.f; upY = 0.f; upZ = 0.f; }
+    else if (ay > ax) { upX = 0.f; upY = 0.f; upZ = 1.f; }
+    else { upX = 0.f; upY = 1.f; upZ = 0.f; }
+
+    float xX = upY * dirZ - upZ * dirY;
+    float xY = upZ * dirX - upX * dirZ;
+    float xZ = upX * dirY - upY * dirX;
+    float xLen = sqrtf(xX * xX + xY * xY + xZ * xZ);
+    if (xLen > 0.f) { xX /= xLen; xY /= xLen; xZ /= xLen; }
+
+    float yX = dirY * xZ - dirZ * xY;
+    float yY = dirZ * xX - dirX * xZ;
+    float yZ = dirX * xY - dirY * xX;
+
+    remixapi_LightInfoDiskEXT de; memset(&de, 0, sizeof(de));
+    de.sType = REMIXAPI_STRUCT_TYPE_LIGHT_INFO_DISK_EXT;
+    de.position.x = px; de.position.y = py; de.position.z = pz;
+    de.xAxis.x = xX; de.xAxis.y = xY; de.xAxis.z = xZ;
+    de.xRadius = size;
+    de.yAxis.x = yX; de.yAxis.y = yY; de.yAxis.z = yZ;
+    de.yRadius = size;
+    de.direction.x = dirX; de.direction.y = dirY; de.direction.z = dirZ;
+    de.shaping_hasvalue = 1;
+    de.shaping_value.direction.x = dirX;
+    de.shaping_value.direction.y = dirY;
+    de.shaping_value.direction.z = dirZ;
+    de.shaping_value.coneAngleDegrees = coneDeg;
+    de.shaping_value.coneSoftness = 0.3f;
+    de.shaping_value.focusExponent = 1.0f;
+    de.volumetricRadianceScale = volumetricScale;
+
+    remixapi_LightInfo li; memset(&li, 0, sizeof(li));
+    li.sType = REMIXAPI_STRUCT_TYPE_LIGHT_INFO;
+    li.pNext = &de; li.hash = hash;
+    li.radiance.x = radiance; li.radiance.y = radiance; li.radiance.z = radiance;
+    li.isDynamic = true;
+    li.ignoreViewModel = false;
+
+    remixapi_LightHandle h = nullptr;
+    auto sourceResult = g_remixInterface.CreateLight(&li, &h);
+    SourceLogApi(hash, "DISK", px, py, pz, radiance, radiance, radiance, size, int(sourceResult));
+    DisableRemixApiOnFailure(sourceResult);
+    return h;
+}
+
+// The hovering heli jitters every frame; feeding the raw beam position /
+// direction straight into the recreate-vs-keep decision made the light
+// destroy/recreate constantly (Remix debug view showed lights popping in and
+// out with a new entry every frame, so no light ever rendered steadily).
+// The beam is instead exponentially smoothed toward the live target and only
+// recreated once the smoothed beam has moved beyond a visible threshold.
+static const float kSearchlightSmooth = 0.15f;           // per-frame follow factor
+static const float kSearchlightPosRecreateSq = 0.16f;    // 0.4 m of origin movement
+static const float kSearchlightDirRecreateDot = 0.994f;  // ~6.3 deg of rotation
+
+void SubmitSearchlightDisk(uint64_t hash, float px, float py, float pz,
+    float dirX, float dirY, float dirZ, float radiance, float size,
+    float coneDeg, float volumetricScale)
+{
+    if (!g_remixInitialized) return;
+    if (!LightVisible(hash, px, py, pz, CityLightKind::Disk, true)) return;
+    LightSourceScope sourceScope("OTHER", "heli_searchlight", hash);
+
+    auto it = g_searchlightCache.find(hash);
+    if (it == g_searchlightCache.end()) {
+        // First frame: create directly with the raw beam.
+        SearchlightLight s;
+        s.handle = CreateSearchlightDisk(hash, px, py, pz, dirX, dirY, dirZ,
+            radiance, size, coneDeg, volumetricScale);
+        s.px = px; s.py = py; s.pz = pz;
+        s.dx = dirX; s.dy = dirY; s.dz = dirZ;
+        s.frameLastUsed = g_frameCounter;
+        g_searchlightCache[hash] = s;
+        it = g_searchlightCache.find(hash);
+    }
+    else {
+        SearchlightLight& s = it->second;
+
+        // Smooth the beam origin and direction toward the live target.
+        float spx = s.px + (px - s.px) * kSearchlightSmooth;
+        float spy = s.py + (py - s.py) * kSearchlightSmooth;
+        float spz = s.pz + (pz - s.pz) * kSearchlightSmooth;
+        float sdx = s.dx + (dirX - s.dx) * kSearchlightSmooth;
+        float sdy = s.dy + (dirY - s.dy) * kSearchlightSmooth;
+        float sdz = s.dz + (dirZ - s.dz) * kSearchlightSmooth;
+        float dLen = sqrtf(sdx * sdx + sdy * sdy + sdz * sdz);
+        if (dLen < 1e-6f) { sdx = 0.f; sdy = 0.f; sdz = -1.f; }
+        else { sdx /= dLen; sdy /= dLen; sdz /= dLen; }
+
+        float ddx = spx - s.px, ddy = spy - s.py, ddz = spz - s.pz;
+        bool recreate = (ddx * ddx + ddy * ddy + ddz * ddz > kSearchlightPosRecreateSq);
+        if (!recreate) {
+            float dot = sdx * s.dx + sdy * s.dy + sdz * s.dz;
+            if (dot < kSearchlightDirRecreateDot) recreate = true;
+        }
+
+        if (recreate) {
+            // Remix Plus: a same-hash CreateLight routes through addExternalLight ->
+            // updateLightStaticSleep on the server, which UPDATES the existing
+            // light in place (same behaviour the regular EmitLight/EmitDiskLight
+            // paths rely on). Do NOT DestroyLight here — both calls are
+            // EmitCs-queued onto the render thread and can execute out of order,
+            // deleting the light we just created. That left the searchlight
+            // blinking while the heli moved (each recreation killed the light
+            // until the next one) and permanently missing once the heli hovered
+            // still (no recreation, dead handle never replaced).
+            s.handle = CreateSearchlightDisk(hash, spx, spy, spz, sdx, sdy, sdz,
+                radiance, size, coneDeg, volumetricScale);
+            s.px = spx; s.py = spy; s.pz = spz;
+            s.dx = sdx; s.dy = sdy; s.dz = sdz;
+        }
+        s.frameLastUsed = g_frameCounter;
+    }
+    if (it != g_searchlightCache.end() && it->second.handle)
+        DrawLightInstanceTracked(it->second.handle);
+}
+
+// ============================================================
+// Public wrappers (used by CityLights.cpp)
+// ============================================================
+void SubmitCityLight(uint64_t hash, float px, float py, float pz,
+    float cr, float cg, float cb, float sr, float volumetricScale, bool moving)
+{
+    if (!g_remixInitialized) return;
+    EmitLight(hash, px, py, pz, cr, cg, cb, sr, volumetricScale, moving);
+}
+
+void SubmitCityDiskLight(uint64_t hash, float px, float py, float pz,
+    float cr, float cg, float cb, const DiskPreset& preset, float volumetricScale)
+{
+    if (!g_remixInitialized) return;
+    EmitDiskLight(hash, px, py, pz, cr, cg, cb, preset, volumetricScale);
+}
+
+const DiskPreset* FindDiskPresetPublic(uint8_t r, uint8_t g, uint8_t b) {
+    return FindDiskPreset(r, g, b);
+}
+
+void SubmitCityRectLight(uint64_t hash, float px, float py, float pz,
+    float cr, float cg, float cb, const RectPreset& preset, float volumetricScale)
+{
+    if (!g_remixInitialized) return;
+    EmitRectLight(hash, px, py, pz, cr, cg, cb, preset, volumetricScale);
+}
+
+const RectPreset* FindRectPresetPublic(float x, float y, float z) {
+    return FindRectPresetNear(x, y, z);
+}
+
+// ============================================================
+// Per-Frame Submit
+// ============================================================
+void SubmitAll() {
+    if (!g_remixInitialized || !corebench::enabled(corebench::NativeLights)) {
+        // Collection hooks and CityLights still run without the API. Discard
+        // this frame's samples after CityLights consumes them so its scans
+        // cannot grow with the length of the session.
+        g_collectedLights.clear();
+        g_collectedCoronas.clear();
+        g_collected2DFX.clear();
+        return;
+    }
+
+    g_frameCounter++;
+    LightCullingDiagnostics();
+
+    // 1. AddLight (pointlights)
+    // Corona wins: skip this pointlight when a valid (non-zero-radius) native
+    // corona occupies the same map position. oricoord= relocated lights also
+    // suppress the pointlight at their original position.
+    for (size_t i = 0; i < g_collectedLights.size(); i++) {
+        auto& cl = g_collectedLights[i];
+        LightSourceScope sourceScope("1_NATIVE", "pointlight", uint64_t(i));
+        if (CityLights_SuppressesPointLight((int)i)) continue;
+        if (NearValidNativeCorona(cl.x, cl.y, cl.z)) continue;
+        float sr = cl.range * kAddLightRadiusScale;
+        if (sr < 0.05f) sr = 0.05f;
+
+        float radR = cl.r * cl.intensity * kAddLightRadianceScale;
+        float radG = cl.g * cl.intensity * kAddLightRadianceScale;
+        float radB = cl.b * cl.intensity * kAddLightRadianceScale;
+
+        // ★ RectLight 位置匹配: 不再输出球灯, 由 RectLight 代替
+        const RectPreset* rpreset = FindRectPresetNear(cl.x, cl.y, cl.z);
+        if (rpreset) {
+            // 若附近已有 corona(含占位) 由 corona 路径输出 RectLight, 这里避免重复
+            bool coronaNear = false;
+            for (auto& cc : g_collectedCoronas) {
+                float dx = cc.x - cl.x, dy = cc.y - cl.y, dz = cc.z - cl.z;
+                if (dx * dx + dy * dy + dz * dz < 0.04f) { coronaNear = true; break; }
+            }
+            if (!coronaNear) {
+                // 纯 pointlight: 由这里输出 RectLight (按预设输出坐标)
+                float er, eg, eb;
+                if (rpreset->emitR == 0 && rpreset->emitG == 0 && rpreset->emitB == 0) {
+                    er = radR * rpreset->radScale;
+                    eg = radG * rpreset->radScale;
+                    eb = radB * rpreset->radScale;
+                }
+                else {
+                    er = rpreset->emitR / 255.f * cl.intensity * rpreset->radScale;
+                    eg = rpreset->emitG / 255.f * cl.intensity * rpreset->radScale;
+                    eb = rpreset->emitB / 255.f * cl.intensity * rpreset->radScale;
+                }
+                EmitRectLight(HashAddLight((int)i, cl.x, cl.y, cl.z),
+                    rpreset->outX, rpreset->outY, rpreset->outZ,
+                    er, eg, eb, *rpreset, rpreset->volScale);
+            }
+            continue;   // 无论是否输出 RectLight, 都不再输出球灯
+        }
+
+        EmitLight(HashAddLight((int)i, cl.x, cl.y, cl.z),
+            cl.x, cl.y, cl.z, radR, radG, radB, sr,
+            g_pointLightVolumetric);
+    }
+
+    // 2. Native Coronas
+    RwV3d cam = GetCameraPos();
+
+    // Throttle debug dump to one log per unique corona id per session.
+    static std::unordered_set<unsigned int> s_diskHitSeen;
+
+    for (auto& cc : g_collectedCoronas) {
+        if (cc.id <= 2) continue;
+        LightSourceScope sourceScope("1_NATIVE", "corona", cc.id);
+        // oricoord= relocated dat light already replaces this corona.
+        if (CityLights_SuppressesCorona(cc.id)) continue;
+
+        float dx = cc.x - cam.x, dy = cc.y - cam.y, dz = cc.z - cam.z;
+        if (sqrtf(dx * dx + dy * dy + dz * dz) > kMaxCoronaDist) continue;
+
+        RectDumpCorona(cc.x, cc.y, cc.z, cc.id);
+
+        float af = (float)cc.alpha / 255.f;
+
+        // Reconstruct original byte values (CollectCorona normalises them).
+        uint8_t origR = (uint8_t)(cc.r * cc.intensity * 255.f + 0.5f);
+        uint8_t origG = (uint8_t)(cc.g * cc.intensity * 255.f + 0.5f);
+        uint8_t origB = (uint8_t)(cc.b * cc.intensity * 255.f + 0.5f);
+
+        const DiskPreset* preset = FindDiskPreset(origR, origG, origB);
+        if (preset) {
+            // Sentinel colour matched: emit a DiskLight instead of a sphere.
+            // Do NOT also emit a sphere corona at this position.
+            float er, eg, eb;
+            if (preset->emitR == 0 && preset->emitG == 0 && preset->emitB == 0) {
+                // Reuse the corona's own colour.
+                er = cc.r * cc.intensity * preset->radScale * af;
+                eg = cc.g * cc.intensity * preset->radScale * af;
+                eb = cc.b * cc.intensity * preset->radScale * af;
+            }
+            else {
+                // Use the override colour (normalised from 0-255).
+                er = preset->emitR / 255.f * cc.intensity * preset->radScale * af;
+                eg = preset->emitG / 255.f * cc.intensity * preset->radScale * af;
+                eb = preset->emitB / 255.f * cc.intensity * preset->radScale * af;
+            }
+
+            if (g_diskDumpHits && s_diskHitSeen.find(cc.id) == s_diskHitSeen.end()) {
+                s_diskHitSeen.insert(cc.id);
+                char dbg[256];
+                int presetIdx = (int)(preset - g_diskPresets.data());
+                _snprintf_s(dbg, sizeof(dbg), _TRUNCATE,
+                    "[RemixLights] DiskHit id=0x%08X rgba=%u,%u,%u,%u pos=%.2f,%.2f,%.2f preset=%d",
+                    cc.id, (unsigned)origR, (unsigned)origG, (unsigned)origB,
+                    (unsigned)cc.alpha, cc.x, cc.y, cc.z, presetIdx);
+                OutputDebugStringA(dbg);
+            }
+
+            EmitDiskLight(HashCoronaDisk(cc.id),
+                cc.x, cc.y, cc.z, er, eg, eb, *preset, preset->volScale);
+            continue;
+        }
+
+        // Position-matched a RectLight preset: emit a RectLight instead of a
+        // sphere, re-output at the preset's configured position.
+        const RectPreset* rpreset = FindRectPresetNear(cc.x, cc.y, cc.z);
+        if (rpreset) {
+            float er, eg, eb;
+            if (rpreset->emitR == 0 && rpreset->emitG == 0 && rpreset->emitB == 0) {
+                er = cc.r * cc.intensity * rpreset->radScale * af;
+                eg = cc.g * cc.intensity * rpreset->radScale * af;
+                eb = cc.b * cc.intensity * rpreset->radScale * af;
+            }
+            else {
+                er = rpreset->emitR / 255.f * cc.intensity * rpreset->radScale * af;
+                eg = rpreset->emitG / 255.f * cc.intensity * rpreset->radScale * af;
+                eb = rpreset->emitB / 255.f * cc.intensity * rpreset->radScale * af;
+            }
+
+            if (g_rectDumpHits && s_diskHitSeen.find(cc.id) == s_diskHitSeen.end()) {
+                s_diskHitSeen.insert(cc.id);
+                int presetIdx = (int)(rpreset - g_rectPresets.data());
+                RectDumpMatch(presetIdx, cc.id, cc.x, cc.y, cc.z,
+                    rpreset->outX, rpreset->outY, rpreset->outZ);
+                char dbg[256];
+                _snprintf_s(dbg, sizeof(dbg), _TRUNCATE,
+                    "[RemixLights] RectHit id=0x%08X pos=%.2f,%.2f,%.2f preset=%d out=%.2f,%.2f,%.2f",
+                    cc.id, cc.x, cc.y, cc.z, presetIdx,
+                    rpreset->outX, rpreset->outY, rpreset->outZ);
+                OutputDebugStringA(dbg);
+            }
+
+            EmitRectLight(HashCoronaDisk(cc.id),
+                rpreset->outX, rpreset->outY, rpreset->outZ,
+                er, eg, eb, *rpreset, rpreset->volScale);
+            continue;
+        }
+
+        // Zero-radius (placeholder) coronas are skipped only for the sphere
+        // path. DiskLights don't use cc.radius (size comes from the preset's
+        // xRadius/yRadius), so a sentinel corona with radius 0 still gets its disk.
+        if (cc.radius <= 0.01f) continue;
+
+        // Default: sphere corona path.
+        float sr = cc.radius * kCoronaRadiusScale;
+        if (sr < kCoronaRadiusMin) sr = kCoronaRadiusMin;
+
+        EmitLight(HashCorona(cc.id), cc.x, cc.y, cc.z,
+            cc.r * cc.intensity * kCoronaRadianceScale * af,
+            cc.g * cc.intensity * kCoronaRadianceScale * af,
+            cc.b * cc.intensity * kCoronaRadianceScale * af,
+            sr, g_corona2DFXVolumetric);
+    }
+
+    // 3. 2DFX coronas
+    // Suppressed when CityLights takes over the dat lamps (it emits the same
+    // lights directly from the .dat, without sprite-capture artifacts).
+    int n2dfx = 0;
+    if (g_enable2DFX && !CityLights_Active()) {
+        for (auto& c : g_collected2DFX) {
+            LightSourceScope sourceScope("3_PROJECT2DFX", "legacy_sprite_capture", c.identifier);
+            float dx = c.x - cam.x, dy = c.y - cam.y, dz = c.z - cam.z;
+            float distSq = dx * dx + dy * dy + dz * dz;
+            if (distSq > k2dfxMaxDist * k2dfxMaxDist) continue;
+            if (NearAL(c.x, c.y, c.z)) continue;
+            if (NearNativeCorona(c.x, c.y, c.z)) continue;
+
+            float maxC = (float)c.red;
+            if ((float)c.green > maxC) maxC = (float)c.green;
+            if ((float)c.blue > maxC) maxC = (float)c.blue;
+            if (maxC < 1.f) maxC = 1.f;
+
+            float normR = c.red / maxC, normG = c.green / maxC, normB = c.blue / maxC;
+            float intensityF = (float)c.intensity / 255.f;
+            float radR = normR * (maxC / 255.f) * k2dfxRadianceScale * intensityF;
+            float radG = normG * (maxC / 255.f) * k2dfxRadianceScale * intensityF;
+            float radB = normB * (maxC / 255.f) * k2dfxRadianceScale * intensityF;
+            float sphereRadius = (c.customSize > 0.001f)
+                ? (c.customSize * k2dfxAdditionalRadiusMultiplier)
+                : k2dfxFixedRadius;
+
+            // ★ RectLight 位置匹配: 不再输出球灯, 由 RectLight 代替
+            const RectPreset* rpreset = FindRectPresetNear(c.x, c.y, c.z);
+            if (rpreset) {
+                float er, eg, eb;
+                if (rpreset->emitR == 0 && rpreset->emitG == 0 && rpreset->emitB == 0) {
+                    er = normR * (maxC / 255.f) * rpreset->radScale * intensityF;
+                    eg = normG * (maxC / 255.f) * rpreset->radScale * intensityF;
+                    eb = normB * (maxC / 255.f) * rpreset->radScale * intensityF;
+                }
+                else {
+                    er = rpreset->emitR / 255.f * intensityF * rpreset->radScale;
+                    eg = rpreset->emitG / 255.f * intensityF * rpreset->radScale;
+                    eb = rpreset->emitB / 255.f * intensityF * rpreset->radScale;
+                }
+                EmitRectLight(Hash2DFX(c.identifier),
+                    rpreset->outX, rpreset->outY, rpreset->outZ,
+                    er, eg, eb, *rpreset, rpreset->volScale);
+                n2dfx++;
+                continue;
+            }
+
+            EmitLight(Hash2DFX(c.identifier), c.x, c.y, c.z,
+                radR, radG, radB, sphereRadius, g_corona2DFXVolumetric);
+            n2dfx++;
+        }
+    }
+
+    // Debug log
+    static int fc = 0;
+    if (++fc >= 300) {
+        fc = 0; char b[256];
+        sprintf(b, "[RemixLights] frame=%d AL=%d Cor=%d 2DFX=%d Cache=%d City=%d",
+            g_frameCounter,
+            (int)g_collectedLights.size(), (int)g_collectedCoronas.size(),
+            n2dfx, (int)g_lightCache.size(), CityLights_Count());
+        OutputDebugStringA(b);
+    }
+
+    // ============================================================
+    // GC policy for Remix Plus variant:
+    // Stage 1: unused > 5 frames -> dim to near-zero radiance, keep handle.
+    // Stage 2: unused > LightKeepFrames (INI [Lights], floor 60) -> destroy
+    //          light and erase cache.
+    // The eviction window directly bounds how long a dimmed (black) light
+    // stays in the runtime's persistent-active light list. The persistent
+    // auto-instancing in Remix Plus re-activates every created light each
+    // frame until DestroyLight, so a 60s window made the active list grow
+    // with every lamp passed while roaming outdoors (progressive FPS drop).
+    // Destroying an already-dimmed light is visually free; the window only
+    // trades DestroyLight/CreateLight IPC churn for active-light count.
+    // ============================================================
+    static const int DIM_AFTER_FRAMES = 5;
+    extern int kLightKeepFrames;  // INI [Lights] LightKeepFrames (was loaded but unused)
+    const int evictAfterFrames = kLightKeepFrames > DIM_AFTER_FRAMES + 10
+        ? kLightKeepFrames : (DIM_AFTER_FRAMES + 10);
+
+    // Collection hooks can miss a render-list entry for a short interval even
+    // while the world and camera are stationary.  Re-submit the last accepted
+    // handle during the same temporal grace used by frustum hysteresis.  This
+    // prevents a one-frame source gap from becoming a DestroyLight/CreateLight
+    // cycle and keeps the runtime light count stable at the edge of visibility.
+    const int instanceGraceFrames = (kCullExitGraceMs > 0)
+        ? (kCullExitGraceMs * 60 + 999) / 1000 : 0;
+    if (instanceGraceFrames > 0) {
+        for (auto& entry : g_lightCache) {
+            CachedLight& c = entry.second;
+            if (!c.handle || c.frameLastUsed >= g_frameCounter) continue;
+            if (g_frameCounter - c.frameLastUsed <= instanceGraceFrames)
+                DrawLightInstanceTracked(c.handle);
+        }
+        for (auto& entry : g_searchlightCache) {
+            SearchlightLight& s = entry.second;
+            if (!s.handle || s.frameLastUsed >= g_frameCounter) continue;
+            if (g_frameCounter - s.frameLastUsed <= instanceGraceFrames)
+                DrawLightInstanceTracked(s.handle);
+        }
+    }
+
+    auto it = g_lightCache.begin();
+    while (it != g_lightCache.end()) {
+        // A rejected light was still observed in the source list this frame.
+        // Use the newest visible/observed timestamp for GC so culling alone
+        // never dims or destroys a live light handle.
+        int lastActivity = it->second.frameLastUsed;
+        auto observed = g_cullLastObservedFrame.find(it->first);
+        if (observed != g_cullLastObservedFrame.end() && observed->second > lastActivity)
+            lastActivity = observed->second;
+        int unusedFrames = g_frameCounter - lastActivity;
+
+        // A source can be observed every frame while remaining outside the
+        // camera frustum.  Keeping its handle forever makes the runtime's
+        // light-definition/HUD count look as if culling did nothing.  Once it
+        // has stayed outside for a short hysteresis window, release it; the
+        // normal source pass recreates it when the camera comes back.
+        if (g_lightCullingEnabled) {
+            auto visible = g_cullLastVisibleFrame.find(it->first);
+            const int cullRetainFrames = 8; // ~133ms at 60 Hz
+            if (visible != g_cullLastVisibleFrame.end() &&
+                g_frameCounter - visible->second > cullRetainFrames) {
+                if (it->second.handle) {
+                    SourceLogLifecycle("CACHE_DESTROY", it->first);
+                    g_remixInterface.DestroyLight(it->second.handle);
+                }
+                g_cullLastVisibleFrame.erase(it->first);
+                g_cullLastObservedFrame.erase(it->first);
+                g_cullNearLatched.erase(it->first);
+                it = g_lightCache.erase(it);
+                continue;
+            }
+        }
+
+        if (unusedFrames > evictAfterFrames) {
+            if (it->second.handle) {
+                SourceLogLifecycle("CACHE_DESTROY", it->first);
+                g_remixInterface.DestroyLight(it->second.handle);
+            }
+            g_cullLastVisibleFrame.erase(it->first);
+            g_cullLastObservedFrame.erase(it->first);
+            g_cullNearLatched.erase(it->first);
+            it = g_lightCache.erase(it);
+        }
+        else if (unusedFrames > DIM_AFTER_FRAMES && !g_lightCullingEnabled) {
+            DimLight(it->second, it->first);
+            ++it;
+        }
+        else {
+            ++it;
+        }
+    }
+
+    // Heli searchlight cache: same eviction window (heli left the world /
+    // searchlight turned off -> destroy the beam light).
+    auto sit = g_searchlightCache.begin();
+    while (sit != g_searchlightCache.end()) {
+        if (g_frameCounter - sit->second.frameLastUsed > evictAfterFrames) {
+            if (sit->second.handle) {
+                SourceLogLifecycle("CACHE_DESTROY", sit->first);
+                g_remixInterface.DestroyLight(sit->second.handle);
+            }
+            g_cullLastVisibleFrame.erase(sit->first);
+            g_cullLastObservedFrame.erase(sit->first);
+            g_cullNearLatched.erase(sit->first);
+            sit = g_searchlightCache.erase(sit);
+        }
+        else {
+            ++sit;
+        }
+    }
+
+    g_collectedLights.clear();
+    g_collectedCoronas.clear();
+    g_collected2DFX.clear();
+
+    // AutoInstancePersistentLights is useful for uncullable integrations, but
+    // it also re-adds every cached handle after our own frustum pass.  With
+    // culling enabled that defeats the pass and leaves the runtime's internal
+    // light list oscillating as its second frustum pass catches up.  The source
+    // collectors above submit every currently observed visible light, so let
+    // the runtime expire only the handles we intentionally did not instance.
+    if (g_remixInterface.AutoInstancePersistentLights && !g_lightCullingEnabled) {
+        g_remixInterface.AutoInstancePersistentLights();
+    }
+    SourceLogFlush();
+}
