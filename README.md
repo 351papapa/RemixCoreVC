@@ -109,10 +109,21 @@ MVL 自定义模型兼容，以及排气火焰、尾气、胎烟和车辆相关�
 
 ## 安装
 
-将 `RemixCoreVC.asi` 放入游戏目录，并保留现有的 `VCRTXRemix` 配置文件。源码位于
-`RemixCoreVC/source`，头文件位于 `RemixCoreVC/include`，模块说明位于
-`RemixCoreVC/docs`。
+1. 将 `RemixCoreVC.asi` 放入游戏目录。
+2. 将仓库中的 `RemixCoreVC/assets/VCRTXRemix/Textures` 内容复制到：
 
-随仓库发布的粒子纹理位于 `RemixCoreVC/assets/VCRTXRemix/Textures`；体育馆 LED 的
-albedo、emissive 和 Remix 材质定义位于同一资源树和
-`RemixCoreVC/assets/rtx-remix/mods/RTXLights_StadiumLED`。
+```text
+<游戏目录>\VCRTXRemix\Textures
+```
+
+粒子贴图、体育馆 LED 的 albedo/emissive 都必须位于这个运行时目录，而不是留在仓库的
+`assets` 文件夹里。
+
+体育馆 LED 的 Remix 材质定义需要放到：
+
+```text
+<游戏目录>\rtx-remix\mods\RTXLights_StadiumLED
+```
+
+源码位于 `RemixCoreVC/source`，头文件位于 `RemixCoreVC/include`，模块说明位于
+`RemixCoreVC/docs`。
