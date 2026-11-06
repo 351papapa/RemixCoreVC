@@ -31,15 +31,6 @@
 namespace coronaboard {
 
 
-// The VC SDK declares this getter but its library has no implementation.
-// Read RW's pending cache rather than IDirect3DDevice8's stale, unflushed state.
-// Verified in the shipped 1.0 executable: RwD3D8SetTextureStageState at 0x658310
-// writes value at 0x7876F8 + ((stage * 32 + type) * 8), then marks it dirty.
-static void FlareGetTextureStageState(RwUInt32 stage, RwUInt32 type, RwUInt32* value)
-{
-    *value = *reinterpret_cast<const RwUInt32*>(0x7876F8 + ((stage * 32 + type) * 8));
-}
-
 // Upper bound on boards submitted in one frame. The list is filled first-come-
 // first-served, so an undersized cap does not drop a few: it drops whatever
 // happened to be pushed last, which is why the producer applies the same distance
@@ -850,29 +841,6 @@ static RwTexture* BuildCoronaTextureFromDds(const char* path)
     return texture;
 }
 
-// The runtime hashes this same independent DDS for the flare material profile.
-// RwRasterGetStride is an SDK struct macro, not a runtime accessor on this build.
-static RwTexture* LensFlareTexture()
-{
-    static RwTexture* texture = nullptr;
-    static bool tried = false;
-    if (tried) return texture;
-    tried = true;
-    char path[MAX_PATH] = { 0 };
-    GetModuleFileNameA(nullptr, path, MAX_PATH);
-    char* slash = strrchr(path, '\\');
-    if (slash) *(slash + 1) = '\0'; else path[0] = '\0';
-    strcat_s(path, "VCRTXRemix\\Textures\\lens_flare_identity.dds");
-    texture = BuildCoronaTextureFromDds(path);
-    FILE* log = fopen(GameLogPath("CoronaBoard.log"), "a");
-    if (log) {
-        fprintf(log, "[LensFlare] identity=%s texture=%s format=BGRA8 alpha=255 blend=ONE/ONE\n",
-            path, texture ? "ready" : "FAILED");
-        fclose(log);
-    }
-    return texture;
-}
-
 // Resolves the configured texture across the same bases the mesh backend tries, then builds
 // the runtime texture once. A missing or unreadable file returns null so the caller keeps the
 // game's own artwork instead of drawing untextured quads.
@@ -1616,10 +1584,9 @@ static bool RenderBoards()
     }
 
     StarBatch<REMIXAPI_LOCAL_STARBURST_LIMIT> batch;
-    int flareEligible = 0, flareSubmitted = 0, flareTransform = 0;
+    int flareEligible = 0;
     unsigned rejectedRect = 0, rejectedSpot = 0;
     unsigned flareTinted = 0;
-    RwUInt32 flareColorOp = 0, flareColorArg1 = 0, flareColorArg2 = 0, flareLighting = 0;
     unsigned flareBySource[kSrcCount] = {};
     if (g_cfg.lensFlare) {
         // Extend only the flare distance band; the corona band and close fade stay unchanged.
@@ -1673,57 +1640,6 @@ static bool RenderBoards()
     }
     const int flares = static_cast<int>(batch.count);
     const bool runtimeStars = SubmitStars(batch.records, static_cast<uint32_t>(batch.count));
-    RwTexture* flareTex = !runtimeStars && flares ? LensFlareTexture() : nullptr;
-    if (flareTex) {
-        for (int i = 0; i < flares; ++i) {
-            const auto& star = batch.records[i];
-            const float x = star.position[0], y = star.position[1], z = star.position[2];
-            const float fwd = (x-cx)*fx + (y-cy)*fy + (z-cz)*fz;
-            const float halfW = fwd * viewHalf * star.halfScreenHeight;
-            const float halfH = halfW / star.aspect;
-            const int vb = i*4;
-            const auto byte = [](float v) { return static_cast<unsigned char>(v*255.f + 0.5f); };
-            for (int q = 0; q < 4; ++q) {
-                RwIm3DVertex* v = &g_verts[vb+q];
-                const float ox = su[q]*halfW, oy = sv[q]*halfH;
-                RwIm3DVertexSetPos(v, x+rx*ox+ux*oy, y+ry*ox+uy*oy, z+rz*ox+uz*oy);
-                RwIm3DVertexSetRGBA(v, byte(star.color[0]), byte(star.color[1]), byte(star.color[2]), byte(star.opacity));
-                RwIm3DVertexSetU(v, tu[q]); RwIm3DVertexSetV(v, tv[q]);
-            }
-            RwImVertexIndex* ix = &g_idx[i*6];
-            ix[0]=vb; ix[1]=vb+1; ix[2]=vb+2; ix[3]=vb+2; ix[4]=vb+1; ix[5]=vb+3;
-        }
-        if (flares > 0) {
-            RwRenderStateSet(rwRENDERSTATETEXTURERASTER, RwTextureGetRaster(flareTex));
-            // D3D8 constants: LIGHTING=137, COLORVERTEX=141,
-            // DIFFUSEMATERIALSOURCE=145; COLOROP/ARG1/ARG2=1/2/3.
-            // Do not inherit the preceding vehicle material's diffuse source.
-            const RwUInt32 renderKeys[] = {137, 141, 145};
-            const RwUInt32 renderValues[] = {FALSE, TRUE, 1}; // COLOR1
-            RwUInt32 savedRender[3], savedStage[6];
-            for (int s=0; s<3; ++s) RwD3D8GetRenderState(renderKeys[s], &savedRender[s]);
-            for (int s=0; s<6; ++s) FlareGetTextureStageState(0, s+1, &savedStage[s]);
-            if (RwIm3DTransform(g_verts, flares*4, nullptr, rwIM3D_VERTEXRGBA | rwIM3D_VERTEXXYZ | rwIM3D_VERTEXUV)) {
-                flareTransform = 1;
-                for (int s=0; s<3; ++s) RwD3D8SetRenderState(renderKeys[s], renderValues[s]);
-                RwD3D8SetTextureStageState(0, 1, 4); // MODULATE
-                RwD3D8SetTextureStageState(0, 2, 2); // TEXTURE
-                RwD3D8SetTextureStageState(0, 3, 0); // DIFFUSE (vertex COLOR1)
-                RwD3D8SetTextureStageState(0, 4, 2); // ALPHAOP = SELECTARG1
-                RwD3D8SetTextureStageState(0, 5, 0); // ALPHAARG1 = DIFFUSE
-                RwRenderStateSet(rwRENDERSTATESRCBLEND, (void*)rwBLENDSRCALPHA);
-                RwRenderStateSet(rwRENDERSTATEDESTBLEND, (void*)rwBLENDONE);
-                if (RwIm3DRenderIndexedPrimitive(rwPRIMTYPETRILIST, g_idx, flares*6)) flareSubmitted = flares;
-                RwD3D8GetRenderState(137, &flareLighting);
-                FlareGetTextureStageState(0, 1, &flareColorOp);
-                FlareGetTextureStageState(0, 2, &flareColorArg1);
-                FlareGetTextureStageState(0, 3, &flareColorArg2);
-                RwIm3DEnd();
-            }
-            for (int s=0; s<3; ++s) RwD3D8SetRenderState(renderKeys[s], savedRender[s]);
-            for (int s=0; s<6; ++s) RwD3D8SetTextureStageState(0, s+1, savedStage[s]);
-        }
-    }
 
     // ---- restore ----
     RwRenderStateSet(rwRENDERSTATECULLMODE, oCull);
@@ -1745,15 +1661,15 @@ static bool RenderBoards()
         if (flareLog) {
             unsigned types[4] = {};
             for (size_t i=0; i<batch.count; ++i) ++types[batch.records[i].kind];
-            fprintf(flareLog, "[LocalStars] owner=%s submitted=%d legacyDrawn=%d point=%u streetSpot=%u head=%u tail=%u rejectedRect=%u rejectedSpot=%u duplicates=%u overflow=%u frame=%u\n",
-                runtimeStars ? "postfx" : "legacy", runtimeStars ? flares : 0, flareSubmitted,
+            fprintf(flareLog, "[LocalStars] owner=%s submitted=%d point=%u streetSpot=%u head=%u tail=%u rejectedRect=%u rejectedSpot=%u duplicates=%u overflow=%u frame=%u\n",
+                runtimeStars ? "postfx" : "unavailable", runtimeStars ? flares : 0,
                 types[0], types[1], types[2], types[3], rejectedRect, rejectedSpot, batch.duplicates, batch.overflow, CTimer::m_FrameCounter);
-            fprintf(flareLog, "[LensFlare] enabled=%d texture=%d eligible=%d queued=%d transform=%d submitted=%d lamps=%d src(map=%u entity=%u distantBridgeVehicle=%u distantStockVehicle=%u realHead=%u realTail=%u) vehicleFrame=%u renderFrame=%u vehicleQueued=%d\n",
-                (int)g_cfg.lensFlare, flareTex != nullptr, flareEligible, flares, flareTransform, flareSubmitted, g_lampCount,
+            fprintf(flareLog, "[LensFlare] enabled=%d eligible=%d queued=%d lamps=%d src(map=%u entity=%u distantBridgeVehicle=%u distantStockVehicle=%u realHead=%u realTail=%u) vehicleFrame=%u renderFrame=%u vehicleQueued=%d\n",
+                (int)g_cfg.lensFlare, flareEligible, flares, g_lampCount,
                 flareBySource[kSrcDatLamp], flareBySource[kSrcDatEntity], flareBySource[kSrcBridgeTraffic], flareBySource[kSrcStockTraffic],
                 flareBySource[kSrcVehicleHead], flareBySource[kSrcVehicleTail], g_vehicleFlareFrame, CTimer::m_FrameCounter, g_vehicleFlareCount);
-            fprintf(flareLog, "[LensFlareState] tinted=%u angular=%.3f aspect=%.2f lighting=%u colorOp=%u arg1=%u arg2=%u camera=rwLTM switches=resolvedBulbState direction=vehicleForward profile=star8-square\n",
-                flareTinted, g_cfg.flareAngular, g_cfg.flareAspect, flareLighting, flareColorOp, flareColorArg1, flareColorArg2);
+            fprintf(flareLog, "[LensFlareState] tinted=%u angular=%.3f aspect=%.2f camera=rwLTM switches=resolvedBulbState direction=vehicleForward\n",
+                flareTinted, g_cfg.flareAngular, g_cfg.flareAspect);
             fclose(flareLog);
         }
 
