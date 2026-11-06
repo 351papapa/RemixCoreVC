@@ -1,25 +1,113 @@
 # RemixCore VC
 
-GTA Vice City Remix Plus host plugin.
+RemixCoreVC 是 GTA Vice City Remix Plus 的一体化游戏端插件。它负责读取游戏状态、向
+Remix 提供灯光和材质数据，并通过 F10 面板提供运行时配置。
 
-## Build
+## 菜单
 
-Requires a matching x86 Visual Studio toolset and Plugin SDK checkout.
+- `F10`：打开或关闭 RemixCore 设置。
+- `Esc`：关闭设置。
+- `F5`：快速开关地图植被。
+- 大部分选项会即时预览；需要持久化时使用菜单中的保存功能。
+
+## 功能模块
+
+### 核心运行时
+
+负责插件生命周期、游戏事件注册、Remix API 初始化与失效处理、配置文件路径、日志目录
+和跨模块命令分发。它还处理世界切换、室内外状态变化以及游戏重启后的状态恢复。
+
+### 设置面板
+
+提供游戏内 ImGui 菜单，分为场景灯光、灯晕与灯芯、车辆与灯光、水面交互、天空与日月、
+天气、粒子特效、渲染方式、视锥与 LOD、Vegetation IPL、DFF Capture 和 Texture Hash
+等页面。所有页面共享保存、还原和未保存状态提示。
+
+### 灯光系统
+
+接管和扩展城市灯、街灯、交通灯、车辆灯、灯晕、探照灯、体育场灯与窗户灯光。支持灯光
+强度、半径、颜色、聚光、体积光、灯芯、灯牌和车辆灯光参数，并提供灯光剔除与射线遮挡
+以控制性能。`场景灯光`、`灯晕与灯芯`和`车辆与灯光`页面用于调整对应功能。
+
+### 车辆系统
+
+处理车辆灯具节点、贴图切换式车灯、前灯、尾灯、刹车灯、倒车灯、雾灯、转向灯、双闪、
+警灯、出租车顶灯、牌照灯和车辆附加物理光源。还处理车灯与损坏部件的绑定、载具拖车和
+MVL 自定义模型兼容，以及排气火焰、尾气、胎烟和车辆相关粒子。
+
+### 粒子特效
+
+把游戏原生粒子与自定义特效转换为 Remix 可用的网格、材质和发光数据。模块覆盖火焰、
+爆炸、烟雾、火花、血液、水花、尘土、胎烟、排气和枪口特效，并支持全局距离上限以及
+逐特效的亮度、透明度、尺寸和可见距离设置。
+
+### 渲染与材质
+
+修正游戏材质在 Remix 中的颜色、粗糙度和后处理状态，处理雨天湿润、室内外材质差异、
+色调变化以及 2DFX 尺寸。渲染方式页面用于选择 WorldMesh 的工作模式。
+
+### 天空与日月
+
+同步游戏时间到 Remix 的天空、太阳和月亮，支持天空模式、渐变参数、天空盒、日月强度、
+角直径、方位和高度偏移。还包含时间跳变检测和平滑处理，避免过场动画或读档时天空状态
+滞后。
+
+### 天气与世界状态
+
+把 Vice City 的天气类型、雨量、室内区域和世界切换同步给 Remix。天气模块负责过渡时间、
+雨天湿度、表面粗糙度、积水与湿润标签；世界状态模块在区域变化时通知 Remix 刷新环境。
+
+### 水面
+
+包含原版水面参数调整和 WaterLab 水体扩展。可调整步行与船只的波浪距离、波高和纹理
+流速，也支持海浪、岸边泡沫、船尾浪、脚步水花和 GPU 水面数据。`水面交互`页面集中控制
+这些功能。
+
+### Vegetation IPL
+
+读取并管理地图植被的 IPL、模型和纹理，控制植被显示、密度和排除名单。近景与 LOD 会使用
+一致的可见性决策，植被关闭时不会继续创建对应实例。该模块拥有独立设置页面，同时支持
+`F5` 快速开关。
+
+### WorldMesh
+
+把游戏世界建筑和蒙皮网格提交给 Remix，支持原生/保留实例等渲染模式、材质缓存、绘制
+观察和稳定皮肤身份。人物和载具的稳定网格键可供 DFF Capture 输出到替换清单。
+
+### 视锥、LOD 与流式加载
+
+扩展相机前方、后方和侧面的可见范围，保留成对建筑 LOD，恢复远处模型和过场动画资源。
+包含宽视锥、内环流式恢复、异步请求、原生遮挡绕过、建筑射线遮挡、离屏人物动画、
+360 度水面和距离环等功能。菜单提供总开关和完整参数控制。
+
+### DFF Capture
+
+按单个模型或 ID 范围逐个展示 DFF 网格，并记录材质、绘制调用和运行时 Hash。人物模型
+额外输出稳定皮肤 Hash，可直接用于角色替换；支持开始、暂停、继续、下一网格和停止，
+结果按会话写入 JSON。
+
+### Texture Hash
+
+通过 Remix 运行时的纹理接口记录 TXD、纹理名称、尺寸和实际 Hash。支持手动请求和自动
+扫描，使用有界任务队列避免阻塞游戏线程，结果写入可分卷的 CSV 日志。
+
+### Remix API 与兼容层
+
+封装 Remix API、Water GPU 扩展和游戏桥接接口，统一处理 API 版本、函数表可用性、
+材质状态、实例提交以及不支持版本时的安全降级。
+
+## 构建
+
+需要兼容的 x86 Visual Studio 工具链和 Plugin SDK：
 
 ```powershell
 .\build.ps1 -PluginSdkDir I:\plugin-sdk
 ```
 
-Output: `build\bin\RemixCoreVC.asi`
+输出：`build\bin\RemixCoreVC.asi`
 
-## Install
+## 安装
 
-Copy `RemixCoreVC.asi` to the game directory and keep the existing
-`VCRTXRemix` configuration.
-
-## Settings
-
-Press `F10` in game to open the RemixCore menu.
-
-Source code is under `RemixCoreVC/source`; headers are under
-`RemixCoreVC/include`.
+将 `RemixCoreVC.asi` 放入游戏目录，并保留现有的 `VCRTXRemix` 配置文件。源码位于
+`RemixCoreVC/source`，头文件位于 `RemixCoreVC/include`，模块说明位于
+`RemixCoreVC/docs`。
