@@ -99,11 +99,15 @@ MVL 自定义模型兼容，以及排气火焰、尾气、胎烟和车辆相关�
 
 ## 构建
 
-需要兼容的 x86 Visual Studio 工具链和 Plugin SDK：
+需要兼容的 x86 Visual Studio 工具链和 Plugin SDK。先设置 Plugin SDK 路径：
 
 ```powershell
-.\build.ps1 -PluginSdkDir I:\plugin-sdk
+$env:PLUGIN_SDK_DIR = '<plugin-sdk 完整路径>'
+.\build.ps1
 ```
+
+也可以直接传入：`.\build.ps1 -PluginSdkDir '<plugin-sdk 完整路径>'`。MSBuild 会自动查找，
+需要时可通过 `-MSBuild` 指定。
 
 输出：`build\bin\RemixCoreVC.asi`
 

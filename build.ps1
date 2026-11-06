@@ -1,19 +1,41 @@
 param(
-    [string]$PluginSdkDir = 'I:\plugin-sdk',
-    [string]$MSBuild = 'E:\Microsoft Visual Studio\18\Community\MSBuild\Current\Bin\MSBuild.exe',
+    [string]$PluginSdkDir = $env:PLUGIN_SDK_DIR,
+    [string]$MSBuild = $env:MSBUILD_EXE,
     [string]$Configuration = 'Release GTA-VC'
 )
 
 $ErrorActionPreference = 'Stop'
+
+if ([string]::IsNullOrWhiteSpace($PluginSdkDir)) {
+    throw 'Plugin SDK path is not set. Set PLUGIN_SDK_DIR or pass -PluginSdkDir.'
+}
+
+if ([string]::IsNullOrWhiteSpace($MSBuild)) {
+    $command = Get-Command msbuild.exe -ErrorAction SilentlyContinue
+    if ($command) {
+        $MSBuild = $command.Source
+    } else {
+        $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+        if (Test-Path -LiteralPath $vswhere) {
+            $MSBuild = & $vswhere -latest -products * -requires Microsoft.Component.MSBuild `
+                -find 'MSBuild\**\Bin\MSBuild.exe' | Select-Object -First 1
+        }
+    }
+}
+
+if ([string]::IsNullOrWhiteSpace($MSBuild)) {
+    throw 'MSBuild was not found. Install Visual Studio or pass -MSBuild.'
+}
+
 $project = Join-Path $PSScriptRoot 'RemixCoreVC\RemixCoreVC.vcxproj'
 $buildRoot = Join-Path $PSScriptRoot 'build'
 $binDir = Join-Path $buildRoot 'bin'
 $objDir = Join-Path $buildRoot 'obj'
 
-if (!(Test-Path -LiteralPath $MSBuild)) {
+if (!(Test-Path -LiteralPath $MSBuild -PathType Leaf)) {
     throw "MSBuild not found: $MSBuild"
 }
-if (!(Test-Path -LiteralPath $PluginSdkDir)) {
+if (!(Test-Path -LiteralPath $PluginSdkDir -PathType Container)) {
     throw "Plugin SDK not found: $PluginSdkDir"
 }
 
