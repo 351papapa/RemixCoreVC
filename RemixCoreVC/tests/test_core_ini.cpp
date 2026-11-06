@@ -1,5 +1,5 @@
 #include <iostream>
-#include "particle_effect_settings.h"
+#include "particles/particle_effect_settings.h"
 
 // Run in either a legacy installation fixture or its migrated copy. The test
 // harness compares the complete parsed map, including duplicate last-wins keys.

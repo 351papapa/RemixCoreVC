@@ -1,6 +1,6 @@
 # Embedded texture hash recorder
 
-`RemixCoreVC/source/texture_hash_module.cpp` replaces the standalone hashv2 worker. Its UI is the Core **Texture Hash** category. Automatic recording starts off. Manual TXD requests also work while automatic recording is off.
+`RemixCoreVC/source/texturehash/texture_hash_module.cpp` replaces the standalone hashv2 worker. Its UI is the Core **Texture Hash** category. Automatic recording starts off. Manual TXD requests also work while automatic recording is off.
 
 The preserved `reference/hashv2_original.cpp.txt` is the former standalone worker from plugin-sdk commit `ad155260b67b29d79c96ddca5267534011734968`. It is a reference only, not a build input. The original periodically locked all loaded textures and calculated XXH3 itself. The embedded recorder instead follows the existing WorldMesh resource path and calls the running Remix `dxvk_GetTextureHash` interface. It does not lock/copy texture pixels or read an ever-growing list of old hashes.
 

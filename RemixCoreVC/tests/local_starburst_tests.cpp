@@ -1,7 +1,7 @@
 #define NOMINMAX
-#include "LocalStarburst.h"
-#include "LensFlareProfile.h"
-#include "Original2DFXSize.h"
+#include "lighting/LocalStarburst.h"
+#include "lighting/LensFlareProfile.h"
+#include "rendering/Original2DFXSize.h"
 #include <limits>
 #include <cassert>
 #include <cstdio>

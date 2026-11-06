@@ -1,4 +1,4 @@
-#include "../include/sun_clock_snap.h"
+#include "../include/sky/sun_clock_snap.h"
 
 #include <cassert>
 

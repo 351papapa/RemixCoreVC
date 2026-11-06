@@ -3,7 +3,7 @@
 #define REMIXCORE_HOST_API_EXPORTS 1
 #include "worldmesh/core_host_api.h"
 #undef REMIXCORE_HOST_API_EXPORTS
-#include "../GameLogPath.h"
+#include "GameLogPath.h"
 /**
  * GTA Vice City - RTX Remix Vehicle Color Fix  v10 (merged into ColorFixRemixPlus)
  *
