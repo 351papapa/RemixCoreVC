@@ -340,6 +340,34 @@ void reloadRuntime() {
     nextRead = 0;
 }
 
+bool resetDefaults(const wchar_t* directory) {
+    if (!directory || !*directory) return false;
+    initializeFields();
+    const auto path = std::filesystem::path(directory) / L"VCRTXRemix" / L"GTAVC_NoCull_MVL.ini";
+    std::vector<host_ini::Request> requests;
+    requests.reserve(fields.size());
+    for (const auto& field : fields)
+        requests.push_back({field.section, field.key, {}, false});
+    host_ini::readMany(path, requests.data(), requests.size());
+    entries.resize(fields.size());
+    for (size_t i = 0; i < fields.size(); ++i)
+        entries[i] = {requests[i].value, requests[i].readable};
+
+    state = nocull::RuntimeSettings{};
+    file = path;
+    bool ok = true;
+    bool readable = true;
+    for (size_t i = 0; i < fields.size(); ++i) {
+        readable = readable && entries[i].readable;
+        ok = writeField(fields[i], entries[i]) && ok;
+    }
+    if (readable) applyRuntime();
+    failed = !ok;
+    invalidValue = false;
+    nextRead = 0;
+    return ok;
+}
+
 const char* glyphs() {
     static const std::string value = [] {
         initializeFields();

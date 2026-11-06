@@ -97,4 +97,26 @@ void draw(const wchar_t* directory) {
     if (failed || !entries.front().readable)
         ImGui::TextWrapped("%s", zh ? failure : "Could not read or stage the water settings. Check the configuration file.");
 }
+
+bool resetDefaults(const wchar_t* directory) {
+    if (!directory || !*directory) return false;
+    const auto path = std::filesystem::path(directory) / L"VCRTXRemix" / L"WaterWaves.ini";
+    bool ok = true;
+    for (const auto& field : fields) {
+        host_ini::Value token;
+        if (!host_ini::read(path, "Water", field.key, token)) {
+            ok = false;
+            continue;
+        }
+        char value[48]{};
+        const auto converted = std::to_chars(
+            value, value + sizeof(value), field.fallback, std::chars_format::general, 7);
+        if (converted.ec != std::errc() ||
+            !host_ini::write(path, "Water", field.key, token, std::string(value, converted.ptr)))
+            ok = false;
+    }
+    vc_native_water::setReducedDistance(false);
+    reset();
+    return ok;
+}
 }

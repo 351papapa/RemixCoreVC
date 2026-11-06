@@ -131,4 +131,16 @@ void draw(const wchar_t *gameDirectory) {
   if (state.status)
     ImGui::TextWrapped("%s", label(state.status > 0 ? accepted : rejected));
 }
+
+bool resetDefaults(const wchar_t *gameDirectory) {
+  if (!gameDirectory || !*gameDirectory) return false;
+  const auto ini = vcconfig::path(gameDirectory, L"WorldMeshVC.ini");
+  std::error_code error;
+  const bool exists = std::filesystem::exists(ini, error);
+  if (error) return false;
+  host_ini::Value token;
+  if (!host_ini::read(ini, "WorldMesh", "Mode", token)) return !exists;
+  reset();
+  return host_ini::write(ini, "WorldMesh", "Mode", token, "0");
+}
 } // namespace vc_world_panel

@@ -33,17 +33,21 @@ host_ini::Value languageToken;
 bool chinese=false;
 bool languageWriteFailed=false;
 std::filesystem::path languageFile;
-enum class Action { None, Save, Revert };
+enum class Action { None, Save, Revert, Defaults };
 Action lastAction=Action::None;
 host_ini::Result lastResult{};
+bool lastDefaultsOk=true;
 constexpr const char* saveZh="保存";
 constexpr const char* revertZh="还原到上次保存";
+constexpr const char* defaultsZh="重置全部为默认值";
 constexpr const char* pendingZh="已暂存 %zu 项修改。关闭面板后仍会保留，点击保存可在下次游戏中使用。";
 constexpr const char* languageErrorZh="无法暂存语言选择，请重试。";
 constexpr const char* savedZh="已保存。";
 constexpr const char* revertedZh="已还原到上次保存。";
 constexpr const char* retryZh="仍有修改未能处理。请检查文件权限后重试。";
 constexpr const char* conflictZh="保留了其他程序修改的值：";
+constexpr const char* defaultsDoneZh="已重置为默认值。点击保存后持久化到配置文件。";
+constexpr const char* defaultsFailedZh="部分设置无法重置。请检查配置文件权限或是否存在未处理的外部修改。";
 void readLanguage() {
     languageToken={};
     host_ini::read(languageFile,"Panel","Language",languageToken);
@@ -72,7 +76,48 @@ void finish(Action action) {
     vc_nocull_panel::reset();
     vc_texture_hash_panel::reset();
 }
-void sessionControls(bool zh) {
+
+bool resetAllToDefaults(const wchar_t* dir) {
+    bool ok = vc_environment::resetDefaults(dir);
+    ok = vc_lighting::resetDefaults(dir) && ok;
+    ok = vc_water_panel::resetDefaults(dir) && ok;
+    ok = vc_world_panel::resetDefaults(dir) && ok;
+    ok = vc_vegetation_panel::resetDefaults(dir) && ok;
+    ok = vc_native_water_panel::resetDefaults(dir) && ok;
+    ok = vc_nocull_panel::resetDefaults(dir) && ok;
+    ok = vc_texture_hash_panel::resetDefaults() && ok;
+
+    vc_environment::reset();
+    vc_lighting::pump();
+    vc_water_panel::reset();
+    vc_world_panel::reset();
+    vc_vegetation_panel::reset();
+    vc_dff_capture_panel::reset();
+    vc_native_water_panel::reset();
+    vc_nocull_panel::reset();
+    vc_texture_hash_panel::reset();
+    page = Page::World;
+    return ok;
+}
+
+void sessionControls(bool zh,const wchar_t* dir) {
+    if (ImGui::Button(zh ? defaultsZh : "Reset all to defaults"))
+        ImGui::OpenPopup("###reset_all_defaults");
+    if (ImGui::BeginPopupModal("###reset_all_defaults",nullptr,ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::TextWrapped("%s",zh
+            ? "将所有可持久化设置改为默认值，并停止实时贴图记录。改动仍需要点击保存才会写入磁盘。"
+            : "Reset every persistent setting to its default and stop real-time texture recording. You still need to Save to write the changes to disk.");
+        if (ImGui::Button(zh ? "重置" : "Reset",ImVec2(120,0))) {
+            lastAction=Action::Defaults;
+            lastResult={};
+            lastDefaultsOk=resetAllToDefaults(dir);
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button(zh ? "取消" : "Cancel",ImVec2(120,0)))
+            ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
     const auto pending=host_ini::pendingCount();
     ImGui::BeginDisabled(pending==0);
     if (ImGui::Button(zh ? saveZh : "Save")) finish(Action::Save);
@@ -85,6 +130,14 @@ void sessionControls(bool zh) {
     const auto remaining=host_ini::pendingCount();
     if (remaining) ImGui::TextWrapped(zh ? pendingZh : "%zu unsaved changes. Close the panel to keep them for this game. Save to use them next time.",remaining);
     if (lastAction==Action::None) return;
+    if (lastAction==Action::Defaults) {
+        ImGui::TextWrapped("%s",zh
+            ? (lastDefaultsOk ? defaultsDoneZh : defaultsFailedZh)
+            : (lastDefaultsOk
+                ? "Defaults staged. Save to persist them."
+                : "Some defaults could not be staged. Check file permissions or external changes."));
+        return;
+    }
     if (lastResult.pending) {
         ImGui::TextWrapped("%s",zh ? retryZh : "Some edits could not be processed. Check permissions and retry.");
     } else if (!remaining && lastResult.conflicts.empty()) {
@@ -125,8 +178,8 @@ void OpenVcPluginSettings(const wchar_t* dir) {
 }
 const char* VcPluginPanelGlyphs() {
     static const std::string chars=[] {
-        std::string s="罪恶都市插件设置中文语言关闭保存语言选择失败本次调整只影响插件中相应的功能";
-        for (auto text:{saveZh,revertZh,pendingZh,savedZh,revertedZh,retryZh,conflictZh,languageErrorZh}) s+=text;
+        std::string s="罪恶都市插件设置中文语言关闭保存重置全部为默认值取消语言选择失败本次调整只影响插件中相应的功能";
+        for (auto text:{saveZh,revertZh,defaultsZh,pendingZh,savedZh,revertedZh,retryZh,conflictZh,defaultsDoneZh,defaultsFailedZh,languageErrorZh}) s+=text;
         for (const auto& p:pages) s+=p.zh;
         s+=vc_environment::glyphs();
         s+=vc_water_panel::glyphs();
@@ -183,7 +236,7 @@ void DrawVcPluginSettings(const wchar_t* dir) {
     }
     ImGui::EndChild();
     ImGui::TableSetColumnIndex(1);
-    sessionControls(zh);
+    sessionControls(zh,dir);
     ImGui::PushID(static_cast<int>(page));
     ImGui::BeginChild("###parameters",ImVec2(0,0),0,ImGuiWindowFlags_HorizontalScrollbar);
     const auto& current=pages[static_cast<int>(page)];

@@ -192,4 +192,44 @@ void draw(Group group,const wchar_t* gameDirectory) {
     }
     ImGui::PopID();
 }
+
+bool resetDefaults(const wchar_t* gameDirectory) {
+    if (!gameDirectory || !*gameDirectory) return false;
+    bool ok = true;
+    for (auto group : {Group::World, Group::Coronas, Group::Vehicles}) {
+        const auto file = std::filesystem::path(gameDirectory) / L"VCRTXRemix" /
+            (group == Group::Vehicles ? L"VehLightsRTX.ini" : L"RTXLights.ini");
+        std::error_code error;
+        const bool exists = std::filesystem::exists(file, error);
+        if (error) {
+            ok = false;
+            continue;
+        }
+        auto list = controls(group);
+        auto& page = pages[static_cast<size_t>(group)];
+        for (size_t i = 0; i < list.count; ++i) {
+            const auto& item = list.first[i];
+            host_ini::Value token;
+            if (!host_ini::read(file, item.section, item.key, token)) {
+                if (!exists) continue;
+                ok = false;
+                continue;
+            }
+            char text[48]{};
+            const auto converted = std::to_chars(
+                text, text + sizeof(text), item.fallback, std::chars_format::general, 7);
+            if (converted.ec != std::errc{} ||
+                !host_ini::write(file, item.section, item.key, token, std::string(text, converted.ptr))) {
+                ok = false;
+                continue;
+            }
+            enqueue(item, item.fallback);
+        }
+        page.file = file;
+        page.lastFrame = -2;
+        page.failed = false;
+    }
+    pump();
+    return ok;
+}
 }

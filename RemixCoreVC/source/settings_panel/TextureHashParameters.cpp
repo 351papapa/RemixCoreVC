@@ -40,6 +40,7 @@ std::array<char,64> name{};
 const char* text(Caption value){return VcPanelUseChinese()?value.zh:value.en;}
 }
 void reset(){name.fill(0);}
+bool resetDefaults(){texturehash::setRealtime(false);reset();return true;}
 const char* glyphs() {
   static const std::string value=[] {
     std::string value;

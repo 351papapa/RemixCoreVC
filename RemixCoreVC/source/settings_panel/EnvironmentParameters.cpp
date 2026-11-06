@@ -179,8 +179,84 @@ void controls(const std::filesystem::path& file, const char* section, const Opti
         }
     }
 }
+
+std::string optionDefault(const Option& option, const std::filesystem::path& file) {
+    if (option.toggle) {
+        if (file.filename() == L"VegetationIPL.ini") return option.fallback != 0 ? "on" : "off";
+        return option.fallback != 0 ? "1" : "0";
+    }
+    char text[48]{};
+    if (option.integer) {
+        const auto result = std::to_chars(text, text + sizeof(text), static_cast<int>(option.fallback));
+        return result.ec == std::errc() ? std::string(text, result.ptr) : std::string();
+    }
+    const auto result = std::to_chars(text, text + sizeof(text), option.fallback, std::chars_format::general, 7);
+    return result.ec == std::errc() ? std::string(text, result.ptr) : std::string();
+}
+
+template <size_t N>
+bool writeDefaults(const std::filesystem::path& file, const char* section,
+                   const Option (&options)[N], Apply apply, bool existingOnly=false) {
+    std::error_code error;
+    const bool fileExists = std::filesystem::exists(file, error);
+    if (error) return false;
+    bool ok = true;
+    for (const auto& option : options) {
+        host_ini::Value token;
+        if (!host_ini::read(file, section, option.key, token)) {
+            if (!fileExists) continue;
+            return false;
+        }
+        if (existingOnly && !token.present) continue;
+        const auto value = optionDefault(option, file);
+        if (value.empty()) return false;
+        const bool deferredEnable = option.toggle && (apply == Apply::Brightness || apply == Apply::Weather);
+        const bool live = apply != Apply::Restart && !deferredEnable;
+        if (!host_ini::write(file, section, option.key, token, value, live)) return false;
+    }
+    return ok;
+}
 }
 void reset() { cache.clear(); skyModeLoaded=false; failed=false; }
+bool resetDefaults(const wchar_t* dir) {
+    if (!dir || !*dir) return false;
+    const auto folder = std::filesystem::path(dir) / L"VCRTXRemix";
+    const auto lights = folder / L"RTXLights.ini";
+    const auto skyBrightness = folder / L"SkyBrightness.ini";
+    const auto vegetationFile = vcconfig::path(dir, L"VegetationIPL.ini");
+    const auto particles = folder / L"ParticleEffects.ini";
+
+    bool ok = true;
+    ok = writeDefaults(lights, "SunMoon", sun, Apply::Sun) && ok;
+    ok = writeDefaults(lights, "Skybox", classicSky, Apply::Sky) && ok;
+    ok = writeDefaults(lights, "Skybox", legacySky, Apply::Sky) && ok;
+    ok = writeDefaults(skyBrightness, "General", brightness, Apply::Brightness) && ok;
+    ok = writeDefaults(lights, "WeatherBridge", weather, Apply::Weather) && ok;
+    ok = writeDefaults(lights, "Skybox", skybox, Apply::Sky) && ok;
+    ok = writeDefaults(lights, "ColorFix", scorch, Apply::Color) && ok;
+    ok = writeDefaults(vegetationFile, "Lod", lod, Apply::Restart) && ok;
+    ok = writeDefaults(vegetationFile, "Limits", limits, Apply::Restart) && ok;
+    ok = writeDefaults(particles, "General", particleGeneral, Apply::Restart) && ok;
+    for (const auto& effect : effects)
+        ok = writeDefaults(particles, effect.section, appearance, Apply::Restart, true) && ok;
+
+    std::error_code error;
+    if (std::filesystem::exists(lights, error) && !error) {
+        host_ini::Value token;
+        if (host_ini::read(lights, "Skybox", "SkyMode", token) &&
+            !host_ini::write(lights, "Skybox", "SkyMode", token, "classic"))
+            ok = false;
+    }
+
+    reload(Apply::Sun);
+    reload(Apply::Sky);
+    reload(Apply::Brightness);
+    reload(Apply::Weather);
+    reload(Apply::Color);
+    reload(Apply::Vegetation);
+    reset();
+    return ok;
+}
 void refresh(const std::vector<host_ini::Key>& keys) {
     std::array<bool,static_cast<size_t>(Apply::Restart)> affected{};
     for (const auto& key:keys) {

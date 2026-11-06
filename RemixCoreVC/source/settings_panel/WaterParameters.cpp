@@ -214,4 +214,24 @@ void draw(const wchar_t *gameDirectory) {
   if (state.failed)
     ImGui::TextWrapped("%s", label(saveError));
 }
+
+bool resetDefaults(const wchar_t *gameDirectory) {
+  if (!gameDirectory || !*gameDirectory) return false;
+  const auto path = std::filesystem::path(gameDirectory) / L"WaterLab.ini";
+  std::error_code error;
+  const bool exists = std::filesystem::exists(path, error);
+  if (error) return false;
+  bool ok = true;
+  for (const auto &setting : settings) {
+    host_ini::Value previous;
+    if (!host_ini::read(path, "WaterLab", setting.key, previous)) {
+      if (!exists) continue;
+      ok = false;
+      continue;
+    }
+    if (!saveValue(path, setting.key, setting.fallback, previous)) ok = false;
+  }
+  reset();
+  return ok;
+}
 } // namespace vc_water_panel
