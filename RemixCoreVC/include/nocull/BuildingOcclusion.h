@@ -1,4 +1,5 @@
 #pragma once
+#include "CoreIni.h"
 // VC 1.0 EN. Fixed storage, render-thread only. No native scan-code changes escape.
 namespace buildingocc {
 struct V { float x,y,z; };
@@ -167,7 +168,7 @@ static void run(){
     }
 }
 static void load(const char* ini){
-    requested=GetPrivateProfileIntA("Culling","BuildingRayOcclusion",1,ini)!=0;
+    requested=coreini::readIntA("Culling","BuildingRayOcclusion",1,ini)!=0;
     const unsigned char signature[]={0x53,0x56,0x57,0x55,0x81,0xEC,0x08,0x01,0,0};
     setAvailable(matches(0x4D8C60,signature,sizeof(signature)));
     if(!available)logText("BUILDING disabled: native collision entry signature mismatch.\r\n");

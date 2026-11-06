@@ -251,11 +251,11 @@ public:
     initPaths(); std::error_code ec; std::filesystem::create_directories(root/"logs",ec);
     if(ec) { feedback="Cannot create the capture log directory: "+ec.message();return; }
     auto ini=vcconfig::path(root,L"DffCapture.ini");
-    duration=std::clamp((int)GetPrivateProfileIntW(L"Capture",L"DisplayMilliseconds",2000,ini.c_str()),100,600000);
-    startId=GetPrivateProfileIntW(L"Capture",L"StartId",0,ini.c_str());
-    endId=GetPrivateProfileIntW(L"Capture",L"EndId",1000000,ini.c_str());
-    skipVehicles=GetPrivateProfileIntW(L"Capture",L"SkipVehicles",1,ini.c_str())!=0;
-    skipExisting=GetPrivateProfileIntW(L"Capture",L"SkipExisting",1,ini.c_str())!=0;
+    duration=std::clamp((int)coreini::readIntW(L"Capture",L"DisplayMilliseconds",2000,ini.c_str()),100,600000);
+    startId=coreini::readIntW(L"Capture",L"StartId",0,ini.c_str());
+    endId=coreini::readIntW(L"Capture",L"EndId",1000000,ini.c_str());
+    skipVehicles=coreini::readIntW(L"Capture",L"SkipVehicles",1,ini.c_str())!=0;
+    skipExisting=coreini::readIntW(L"Capture",L"SkipExisting",1,ini.c_str())!=0;
     // A panel click explicitly requests a new capture of these IDs, including
     // vehicles. Legacy skip/reuse settings apply only to standalone traversal.
     if(selectedFirst>=0) {startId=selectedFirst;endId=selectedLast;skipVehicles=false;skipExisting=false;}

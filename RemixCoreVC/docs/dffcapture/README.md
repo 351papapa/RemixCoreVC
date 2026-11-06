@@ -13,10 +13,10 @@
 人物类型通过 Clump/Skin 路径捕捉。设置页提交的单个模型或范围请求会同时
 支持人物和载具。模型仅临时加载、引用，展示结束释放本插件的引用，不保存到存档。
 
-## DffCapture.ini
+## RemixCore.ini
 
 ```ini
-[Capture]
+[DffCapture.Capture]
 DisplayMilliseconds=500
 SkipExisting=1
 SkipVehicles=1
@@ -24,8 +24,9 @@ StartId=0
 EndId=1000000
 ```
 
-显示间隔在每次开始时重读。旧版筛选范围和载具开关仅保留配置兼容，
-实际选择以设置页为准。
+配置位于 `VCRTXRemix\RemixCore.ini`。显示间隔在每次开始时重读。
+旧版筛选范围和载具开关仅保留配置兼容，实际选择以设置页为准。
+独立 `DffCapture.ini` 会在首次启动时导入，之后不再写入。
 
 ## 输出
 

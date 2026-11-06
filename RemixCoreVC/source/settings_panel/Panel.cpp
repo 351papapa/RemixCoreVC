@@ -1,4 +1,5 @@
 #include "Panel.h"
+#include "CoreIni.h"
 #include "VcPluginConfigPath.h"
 #include "CPad.h"
 #include "PanelCursor.h"
@@ -118,7 +119,8 @@ void vc_settings::start(HWND window) {
   if (!n || n == MAX_PATH)
     return;
   directory = std::filesystem::path(exe).parent_path();
-  if (GetPrivateProfileIntW(L"VCPluginSettings", L"EnableLog", 1, vcconfig::path(directory,L"PluginLogging.ini").c_str())) {
+  if (coreini::readIntW(L"VCPluginSettings", L"EnableLog", 1,
+                        vcconfig::path(directory,L"PluginLogging.ini").c_str())) {
     std::error_code error;
     std::filesystem::create_directory(directory / L"logs", error);
     panelLog.open(directory / L"logs" / L"VCPluginSettings.log", std::ios::app);

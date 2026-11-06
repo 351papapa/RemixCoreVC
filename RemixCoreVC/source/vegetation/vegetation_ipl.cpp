@@ -53,7 +53,7 @@ static void Log(const char* fmt, ...) {
         wchar_t exe[MAX_PATH]{};
         if (!GetModuleFileNameW(nullptr,exe,MAX_PATH)) return true;
         const auto ini=vcconfig::path(std::filesystem::path(exe).parent_path(),L"PluginLogging.ini");
-        return GetPrivateProfileIntW(L"noipl",L"EnableLog",1,ini.c_str())!=0;
+        return coreini::readIntW(L"noipl",L"EnableLog",1,ini.c_str())!=0;
     }();
     if (!logging) return;
     if (!g_log) g_log=fopen(GameLogPath("VegetationIPL.log"),"w");

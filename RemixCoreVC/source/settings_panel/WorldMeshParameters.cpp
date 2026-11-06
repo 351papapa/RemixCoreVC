@@ -39,7 +39,8 @@ constexpr Caption fallback{"D3D9 模式下，场景由游戏绘制。支持的�
                            "D3D9 mode draws the world through the game. Supported single-surface skinned models "
                            "send bones and bind poses through the bridge for Remix replacements. Other models use the game draw."};
 constexpr Caption unloaded{"内置 WorldMesh 未就绪，无法切换。", "The embedded WorldMesh module is not ready."};
-constexpr Caption missing{"无法读取 WorldMeshVC.ini。", "WorldMeshVC.ini could not be read."};
+constexpr Caption missing{"无法读取 RemixCore.ini 中的 WorldMeshVC 配置。",
+                          "The WorldMeshVC settings in RemixCore.ini could not be read."};
 constexpr Caption invalid{"Mode 的现有值无法识别，已保留原值。",
                           "The existing Mode value could not be read. It has been preserved."};
 constexpr Caption rejected{
@@ -125,7 +126,8 @@ void draw(const wchar_t *gameDirectory) {
     ImGui::EndCombo();
   }
   ImGui::PopID();
-  ImGui::TextDisabled("WorldMeshVC.ini / [WorldMesh] / Mode=%d", choices[choiceIndex(state.disk)].mode);
+  ImGui::TextDisabled("RemixCore.ini / [WorldMeshVC.WorldMesh] / Mode=%d",
+                      choices[choiceIndex(state.disk)].mode);
   ImGui::TextWrapped("%s", label(details));
   ImGui::TextWrapped("%s", label(fallback));
   if (state.status)

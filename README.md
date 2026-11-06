@@ -114,7 +114,17 @@ $env:PLUGIN_SDK_DIR = '<plugin-sdk 完整路径>'
 ## 安装
 
 1. 将 `RemixCoreVC.asi` 放入游戏目录。
-2. 将仓库中的 `RemixCoreVC/assets/VCRTXRemix/Textures` 内容复制到：
+2. 将 `RemixCoreVC/config/RemixCore.ini` 放到：
+
+```text
+<游戏目录>\VCRTXRemix\RemixCore.ini
+```
+
+如果该文件已经存在，不要覆盖；新版首次启动只会补齐缺失键。
+如果是从旧版模块升级、还没有 `RemixCore.ini`，应先启动一次让旧文件完成迁移，
+再对照模板补充新选项；不要在迁移前复制模板，否则模板中的默认值会被视为已有值。
+
+3. 将仓库中的 `RemixCoreVC/assets/VCRTXRemix/Textures` 内容复制到：
 
 ```text
 <游戏目录>\VCRTXRemix\Textures
@@ -131,3 +141,30 @@ $env:PLUGIN_SDK_DIR = '<plugin-sdk 完整路径>'
 
 源码位于 `RemixCoreVC/source`，头文件位于 `RemixCoreVC/include`，模块说明位于
 `RemixCoreVC/docs`。
+
+## 配置
+
+RemixCoreVC 自己管理的灯光、车辆灯、天空亮度、粒子、水体、DFF Capture、
+WorldMesh、Vegetation IPL、NoCull/LOD 和日志设置全部位于同一份
+`VCRTXRemix\RemixCore.ini`。分区名保留原模块前缀，例如：
+
+```ini
+[RTXLights.SunMoon]
+[VehLightsRTX.RTXLights]
+[DffCapture.Capture]
+[WorldMeshVC.WorldMesh]
+[VegetationIPL.Settings]
+[NoCull.Culling]
+[Logging.DffCapture]
+```
+
+旧版 `RTXLights.ini`、`VehLightsRTX.ini`、`VehLights.ini`、`SkyBrightness.ini`、
+`ParticleEffects.ini`、`ParticleAnchors.ini`、`WaterLab.ini`、
+`WaterWaves.ini`、`DffCapture.ini`、`WorldMeshVC.ini`、
+`VegetationIPL.ini`、`GTAVC_NoCull_MVL.ini` 和 `PluginLogging.ini`
+会在首次启动时迁移到统一文件。统一文件中已有的值优先，只补充缺失键。
+确认迁移结果并可删除不再被其他插件读取的旧文件。`PluginLogging.ini`
+可能仍被外部插件共用，删除前请先检查这些插件。`imgui.ini` 不再生成。
+
+`WeatherConfig.ini`、`VCBenchmark.ini`、`StreamingToggle.ini`、代理 INI 和
+其他独立插件自己的配置不属于 RemixCoreVC，不会被合并。

@@ -3,6 +3,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include "CoreIni.h"
 #include "VcPluginConfigPath.h"
 #include <cstdio>
 #include <cstring>
@@ -13,7 +14,7 @@ inline bool PluginLogEnabled() {
     DWORD n=GetModuleFileNameW(nullptr,exe,MAX_PATH);
     if(!n || n>=MAX_PATH)return true;
     const auto ini=vcconfig::path(std::filesystem::path(exe).parent_path(),L"PluginLogging.ini");
-    return GetPrivateProfileIntW(L"vehlights",L"EnableLog",1,ini.c_str())!=0;
+    return coreini::readIntW(L"vehlights",L"EnableLog",1,ini.c_str())!=0;
   }();
   return enabled;
 }

@@ -9,9 +9,15 @@ int main() {
     const auto game = std::filesystem::path(exe).parent_path();
     const auto lights = game / L"VCRTXRemix" / L"RTXLights.ini";
     const auto config = coreini::resolve(lights,L"Lights");
-    if (config.unified != std::filesystem::exists(game/L"VCRTXRemix"/L"RemixCore.ini")) return 2;
+    if (!config.unified || config.path.filename()!=L"RemixCore.ini" ||
+        config.section!=L"RTXLights.Lights") return 2;
     const auto shared=coreini::resolve(game/L"PluginLogging.ini",L"Logging");
-    if (shared.unified || shared.section!=L"Logging") return 3;
+    if (!shared.unified || shared.path!=game/L"VCRTXRemix"/L"RemixCore.ini" ||
+        shared.section!=L"Logging.Logging") return 3;
+    const auto legacy=coreini::resolveExisting(
+        game/L"VCRTXRemix"/L"RTXLights.ini",L"Lights");
+    if (legacy.unified != std::filesystem::exists(config.path) ||
+        legacy.path!=(legacy.unified ? config.path : lights)) return 5;
     const auto data=particlecfg::settings().values;
     if (data.empty()) return 4;
     for (const auto& item : data) std::cout << item.first << "=" << item.second << "\n";

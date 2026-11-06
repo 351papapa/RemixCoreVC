@@ -23,7 +23,12 @@ bool same(string_view a, string_view b) {
 }
 struct Handle {
     HANDLE value = INVALID_HANDLE_VALUE;
-    ~Handle() { if (value != INVALID_HANDLE_VALUE) CloseHandle(value); }
+    ~Handle() { close(); }
+    void close() {
+        if (value==INVALID_HANDLE_VALUE) return;
+        CloseHandle(value);
+        value=INVALID_HANDLE_VALUE;
+    }
 };
 bool loadBytes(const path& file, string& dest) {
     Handle h{ CreateFileW(file.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
@@ -44,16 +49,10 @@ struct Document {
     size_t bom=0, step=1;
     bool bigEndian=false;
     bool missing=false;
-    bool load(const path& file) {
+    bool load(const path& file, bool allowMissing=false) {
         missing=false;
         if (loadBytes(file,raw)) return parse();
-        // These embedded modules support a fresh installation with no INI.
-        // Their configuration files are created only when Save commits.
-        if ((_wcsicmp(file.filename().c_str(),L"VegetationIPL.ini")!=0 &&
-             _wcsicmp(file.filename().c_str(),L"WaterWaves.ini")!=0 &&
-             _wcsicmp(file.filename().c_str(),L"GTAVC_NoCull_MVL.ini")!=0) ||
-            _wcsicmp(file.parent_path().filename().c_str(),L"VCRTXRemix")!=0 ||
-            GetFileAttributesW(file.c_str())!=INVALID_FILE_ATTRIBUTES) return false;
+        if (!allowMissing || GetFileAttributesW(file.c_str())!=INVALID_FILE_ATTRIBUTES) return false;
         const auto error=GetLastError();
         if (error!=ERROR_FILE_NOT_FOUND && error!=ERROR_PATH_NOT_FOUND) return false;
         missing=true;
@@ -145,13 +144,14 @@ struct Document {
         return replacement;
     }
 };
-bool resolve(const path& file,string_view section,string_view key,path& target,string& physicalSection) {
+bool resolve(const path& file,string_view section,string_view key,path& target,string& physicalSection,bool& mapped) {
     if (!validName(section) || !validName(key)) return false;
     const auto location=coreini::resolve(file,std::wstring(section.begin(),section.end()));
     if (location.path.empty() || !std::all_of(location.section.begin(),location.section.end(),[](wchar_t c){return c>=32 && c<127;})) return false;
     std::error_code error;
     target=std::filesystem::absolute(location.path,error).lexically_normal();
     if (error) return false;
+    mapped=location.unified;
     for (wchar_t c:location.section) physicalSection.push_back(static_cast<char>(c));
     return validName(physicalSection);
 }
@@ -179,15 +179,28 @@ bool save(const path& target,const string& expected,const string& contents,bool 
         DeleteFileW(tmp.c_str());
         return false;
     }
-    // Deny in-place writers while replacing. An independent atomic rename can
-    // still win between a path check and ReplaceFileW. Ask Windows to retain
-    // the actual displaced file, then validate it before finalizing the save.
-    Handle guard{CreateFileW(target.c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_DELETE,
+    // Keep an open guard and verify the exact bytes immediately before
+    // replacement. Ask Windows to retain the displaced file when ReplaceFileW
+    // is supported, then validate it before finalizing the save.
+    Handle guard{CreateFileW(target.c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
                             nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr)};
     string current;
     path previous=tmp; previous+=L".previous";
-    if (!ready || guard.value==INVALID_HANDLE_VALUE || !loadBytes(target,current) || current!=expected ||
-        !ReplaceFileW(target.c_str(),tmp.c_str(),previous.c_str(),0,nullptr,nullptr)) {
+    if (!ready || guard.value==INVALID_HANDLE_VALUE || !loadBytes(target,current) || current!=expected) {
+        DeleteFileW(tmp.c_str());
+        return false;
+    }
+    if (!ReplaceFileW(target.c_str(),tmp.c_str(),previous.c_str(),0,nullptr,nullptr)) {
+        // Some filesystems reject ReplaceFileW even though the same-directory
+        // move is supported. Recheck before releasing the guard, then use the
+        // verified same-directory replacement path.
+        if (!loadBytes(target,current) || current!=expected) {
+            DeleteFileW(tmp.c_str());
+            return false;
+        }
+        guard.close();
+        if (MoveFileExW(tmp.c_str(),target.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH) &&
+            loadBytes(target,current) && current==contents) return true;
         DeleteFileW(tmp.c_str());
         return false;
     }
@@ -220,6 +233,7 @@ struct Edit {
     Value baseline;
     string desired;
     bool live = false;
+    bool mapped = false;
 };
 bool active=false;
 std::vector<Edit> edits;
@@ -263,22 +277,29 @@ bool read(const path& file,string_view section,string_view key,Value& out) {
 }
 void readMany(const path& file,Request* requests,size_t count) {
     std::lock_guard<std::mutex> lock(writeMutex);
-    Document doc;
+    Document unified,legacy;
     path lastFile;
-    bool loaded=false;
+    bool loaded=false,legacyLoaded=false;
     for (size_t i=0;i<count;++i) {
         auto& request=requests[i];
-        path target; string name;
+        path target; string name; bool mapped=false;
         request.readable=false;
         request.value={};
-        if (!resolve(file,request.section,request.key,target,name)) continue;
+        if (!resolve(file,request.section,request.key,target,name,mapped)) continue;
         if (target!=lastFile) {
-            doc={};
-            loaded=doc.load(target);
+            unified={};
+            loaded=unified.load(target,mapped);
             lastFile=target;
         }
         if (!loaded) continue;
-        request.value=doc.find(name,request.key).value;
+        request.value=unified.find(name,request.key).value;
+        if (!request.value.present && mapped) {
+            if (!legacyLoaded) {
+                legacy={};
+                legacyLoaded=legacy.load(file);
+            }
+            if (legacyLoaded) request.value=legacy.find(request.section,request.key).value;
+        }
         const auto edit=findEdit(target,name,request.key);
         if (edit!=edits.end())
             request.value={true,edit->desired};
@@ -289,25 +310,32 @@ bool write(const path& file,string_view section,string_view key,const Value& exp
            string_view newValue,bool livePreview) {
     if (!ascii(newValue) || newValue.find_first_of(";#\"'")!=newValue.npos) return false;
     std::lock_guard<std::mutex> lock(writeMutex);
-    path target; string name; Document doc;
-    if (!resolve(file,section,key,target,name) || !doc.load(target)) return false;
+    path target; string name; bool mapped=false; Document doc;
+    if (!resolve(file,section,key,target,name,mapped) || !doc.load(target,mapped)) return false;
     auto match=doc.find(name,key);
     auto existing=findEdit(target,name,key);
     const bool known=existing!=edits.end();
     if (known && existing->live!=livePreview) return false;
     const Value& disk=known ? existing->baseline : expected;
-    if (!equalValue(match.value,disk) || (known && !equalValue(expected,{true,existing->desired}))) return false;
+    bool baselineMatches=equalValue(match.value,disk);
+    if (!baselineMatches && mapped && !match.value.present) {
+        // A first unified edit starts from a value that still lives only in a
+        // legacy file. Verify that logical baseline before staging the new key.
+        Document legacy;
+        baselineMatches=legacy.load(file) &&
+            equalValue(legacy.find(section,key).value,expected);
+    }
+    if (!baselineMatches || (known && !equalValue(expected,{true,existing->desired}))) return false;
     if (expected.present && expected.text==newValue) return true;
     Edit next=known ? *existing : Edit{};
     if (!known) {
         next.logical={file,string(section),string(key)};
-        next.target=target; next.section=name; next.baseline=match.value;
+        next.target=target; next.section=name; next.baseline=match.value; next.mapped=mapped;
     }
     if (!active) {
-        if (doc.missing) return false;
         string original=doc.raw;
         doc.edit(match,name,key,newValue);
-        if (!save(target,original,doc.raw)) return false;
+        if (!save(target,original,doc.raw,doc.missing)) return false;
     }
     else {
         next.desired=string(newValue);
@@ -331,15 +359,15 @@ size_t pendingCount() {
 Result saveSession() {
     std::lock_guard<std::mutex> lock(writeMutex);
     Result r;
-    struct Change { path target; Document doc; string original; };
+    struct Change { path target; Document doc; string original; bool create; };
     std::vector<Change> files;
     for (size_t i=0;i<edits.size();++i) {
         Edit& e=edits[i];
         auto it=std::find_if(files.begin(),files.end(),[&](const Change& f){return f.target==e.target;});
         if (it==files.end()) {
-            files.push_back({e.target,{},{}});
+            files.push_back({e.target,{},{},e.mapped});
             it=std::prev(files.end());
-            if (!it->doc.load(e.target)) {r.ok=false;break;}
+            if (!it->doc.load(e.target,e.mapped)) {r.ok=false;break;}
             it->original=it->doc.raw;
         }
         auto m=it->doc.find(e.section,e.logical.key);
@@ -388,9 +416,8 @@ Result revertSession(bool closing) {
 // The separate WorldMesh ASI reads its regular INI when there is no override.
 extern "C" __declspec(dllexport) int __cdecl RemixCoreVC_GetWorldMeshModePreview(const wchar_t* iniPath) {
     if (!iniPath || !*iniPath) return -1;
-    auto read=coreini::previewReader.load();
-    string value;
-    if (!read || !read({iniPath,L"WorldMesh",false},"Mode",value)) return -1;
-    return value.size()==1 && value[0]>='0' && value[0]<='3' ? value[0]-'0' : -1;
+    Value value;
+    if (!host_ini::read(iniPath,"WorldMesh","Mode",value) || !value.present) return -1;
+    return value.text.size()==1 && value.text[0]>='0' && value.text[0]<='3' ? value.text[0]-'0' : -1;
 }
 }

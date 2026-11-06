@@ -1,4 +1,5 @@
 #include "CoreBisection.h"
+#include "CoreIni.h"
 #include "WorldMeshModule.h"
 #include "DffCaptureModule.h"
 #include "NativeWater.h"
@@ -55,6 +56,11 @@ RemixCoreLifecycle g_lifecycle;
 BOOL WINAPI DllMain(HINSTANCE module, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(module);
+        wchar_t executable[MAX_PATH]{};
+        const DWORD length = GetModuleFileNameW(module, executable, MAX_PATH);
+        if (length && length < MAX_PATH &&
+            !coreini::migrateAll(std::filesystem::path(executable).parent_path()))
+            OutputDebugStringA("RemixCoreVC: legacy INI migration was incomplete.\n");
         nocull::install();
     }
     return TRUE;

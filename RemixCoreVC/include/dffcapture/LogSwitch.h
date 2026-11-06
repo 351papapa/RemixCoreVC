@@ -1,4 +1,5 @@
 ﻿#pragma once
+#include "CoreIni.h"
 #include "VcPluginConfigPath.h"
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -14,7 +15,7 @@ inline bool PluginLogEnabled() {
     DWORD n=GetModuleFileNameW(nullptr,exe,MAX_PATH);
     if(!n || n>=MAX_PATH)return true;
     const auto ini=vcconfig::path(std::filesystem::path(exe).parent_path(),L"PluginLogging.ini");
-    return GetPrivateProfileIntW(L"DffCapture",L"EnableLog",1,ini.c_str())!=0;
+    return coreini::readIntW(L"DffCapture",L"EnableLog",1,ini.c_str())!=0;
   }();
   return enabled;
 }

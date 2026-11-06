@@ -1,4 +1,5 @@
 #pragma once
+#include "CoreIni.h"
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -13,7 +14,7 @@ inline bool WaterLabLogEnabled() {
     DWORD n=GetModuleFileNameW(nullptr,exe,MAX_PATH);
     if(!n || n>=MAX_PATH)return true;
     const auto ini=vcconfig::path(std::filesystem::path(exe).parent_path(),L"PluginLogging.ini");
-    return GetPrivateProfileIntW(L"WaterLab",L"EnableLog",1,ini.c_str())!=0;
+    return coreini::readIntW(L"WaterLab",L"EnableLog",1,ini.c_str())!=0;
   }();
   return enabled;
 }

@@ -1,4 +1,5 @@
 ﻿#pragma once
+#include "CoreIni.h"
 #include "headlight_corona_merge.h"
 #include <windows.h>
 #include <algorithm>
@@ -61,7 +62,7 @@ static float Clamp(float x,float lo,float hi) {return std::isfinite(x)?(std::max
 static float DistanceSq(const CVector& a,const CVector& b) {float x=a.x-b.x,y=a.y-b.y,z=a.z-b.z;return x*x+y*y+z*z;}
 static uint64_t Key(CVehicle* v,unsigned id) {return (uint64_t(uintptr_t(v))<<32)|id;}
 static float ReadFloat(const char* ini,const char* section,const char* key,float def,float lo,float hi) {
-    char text[64];GetPrivateProfileStringA(section,key,"",text,sizeof(text),ini);
+    char text[64];coreini::readStringA(section,key,"",text,sizeof(text),ini);
     if(!text[0])return def;char* end=nullptr;float f=strtof(text,&end);
     while(*end==' '||*end=='\t')++end;
     return end==text||*end||!std::isfinite(f)?def:Clamp(f,lo,hi);
@@ -71,13 +72,13 @@ static void LoadConfig() {
     char ini[MAX_PATH]={};GetModuleFileNameA(nullptr,ini,MAX_PATH);
     char* end=strrchr(ini,'\\');if(!end)return;strcpy_s(end+1,MAX_PATH-(end+1-ini),"VehLights.ini");
     s_headlightMergeDistance=ReadFloat(ini,"Headlight","CoronaMergeDistance",0.4f,0,2);
-    s_coronas=GetPrivateProfileIntA("NativeLights","Coronas",1,ini)!=0;
-    s_points=GetPrivateProfileIntA("NativeLights","PointLights",1,ini)!=0;
-    s_losCheck=GetPrivateProfileIntA("NativeLights","CoronaCheckObstacles",1,ini)!=0;
-    s_reflections=GetPrivateProfileIntA("NativeLights","CoronaReflections",1,ini)!=0;
+    s_coronas=coreini::readIntA("NativeLights","Coronas",1,ini)!=0;
+    s_points=coreini::readIntA("NativeLights","PointLights",1,ini)!=0;
+    s_losCheck=coreini::readIntA("NativeLights","CoronaCheckObstacles",1,ini)!=0;
+    s_reflections=coreini::readIntA("NativeLights","CoronaReflections",1,ini)!=0;
     s_farClip=ReadFloat(ini,"NativeLights","CoronaDrawDistance",160,20,500);
-    s_maxCoronas=(unsigned)Clamp((float)GetPrivateProfileIntA("NativeLights","MaxCoronasPerFrame",24,ini),0,48);
-    s_maxPoints=(unsigned)Clamp((float)GetPrivateProfileIntA("NativeLights","MaxPointLightsPerFrame",12,ini),0,32);
+    s_maxCoronas=(unsigned)Clamp((float)coreini::readIntA("NativeLights","MaxCoronasPerFrame",24,ini),0,48);
+    s_maxPoints=(unsigned)Clamp((float)coreini::readIntA("NativeLights","MaxPointLightsPerFrame",12,ini),0,32);
     s_headRange=ReadFloat(ini,"NativeLights","HeadlightRange",14,0.5f,40);
     s_pointRange=ReadFloat(ini,"NativeLights","PointLightRange",6,0.5f,30);
     s_sirenRange=ReadFloat(ini,"NativeLights","SirenRange",8,0.5f,30);
@@ -88,9 +89,9 @@ static void LoadConfig() {
       {"Carplate",&s_cpIntensity,&s_cpCoronaSize},{"Siren",&s_sirenIntensity,&s_sirenCoronaSize}};
     for(auto& c:configs){*c.intensity=ReadFloat(ini,c.name,"Intensity",*c.intensity,0,2);*c.size=ReadFloat(ini,c.name,"CoronaSize",*c.size,0,2);}
     s_hlCoronaSizeY=s_hlCoronaSizeX;
-    s_sirenEnable=GetPrivateProfileIntA("Siren","Enabled",1,ini)!=0;
-    s_sirenLightEnable=GetPrivateProfileIntA("Siren","Lights",1,ini)!=0;
-    s_sirenStepMs=(int)Clamp((float)GetPrivateProfileIntA("Siren","StepMs",256,ini),20,5000);
+    s_sirenEnable=coreini::readIntA("Siren","Enabled",1,ini)!=0;
+    s_sirenLightEnable=coreini::readIntA("Siren","Lights",1,ini)!=0;
+    s_sirenStepMs=(int)Clamp((float)coreini::readIntA("Siren","StepMs",256,ini),20,5000);
     s_hlConeAngle=ReadFloat(ini,"Headlight","CoronaConeAngle",70,10,170);
     char log[MAX_PATH];strcpy_s(log,ini);end=strrchr(log,'\\');strcpy_s(end+1,MAX_PATH-(end+1-log),"VehLights.log");
     fopen_s(&s_log,log,"w");if(s_log){fprintf(s_log,"VehLights native VC: coronas=%d points=%d, budgets=%u/%u, native point pool=32; no Remix API.\n",s_coronas,s_points,s_maxCoronas,s_maxPoints);fflush(s_log);}

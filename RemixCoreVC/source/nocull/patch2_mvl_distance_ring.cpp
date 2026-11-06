@@ -1,4 +1,5 @@
 #include "nocull/GameLogPath.h"
+#include "CoreIni.h"
 #include "CPools.h"
 #include "CMenuManager.h"
 #include "CStreaming.h"
@@ -221,7 +222,7 @@ static std::string configPath() {
 }
 static float readRadius(const char* ini, const char* key, float fallback) {
     char b[64], *end;
-    GetPrivateProfileStringA("Culling", key, "", b, sizeof(b), ini);
+    coreini::readStringA("Culling", key, "", b, sizeof(b), ini);
     if (!b[0]) return fallback;
     double v = strtod(b, &end);
     while (*end == ' ' || *end == '\t') ++end;
@@ -803,17 +804,17 @@ static void installRuntime(HMODULE module) {
     const auto iniPath=configPath();
     const char* ini=iniPath.c_str();
     runtimeLogEnabled=PluginLogEnabled();
-    logConfigured=GetPrivateProfileIntA("GTAVC_NoCull_MVL","EnableLog",1,ini)!=0;
-    masterEnabled=GetPrivateProfileIntA("Culling","Enabled",1,ini)!=0;
+    logConfigured=coreini::readIntA("GTAVC_NoCull_MVL","EnableLog",1,ini)!=0;
+    masterEnabled=coreini::readIntA("Culling","Enabled",1,ini)!=0;
     float r=readRadius(ini,"RearRadius",300.0f);
     scanRadius=readRadius(ini,"ScanRadius",r);
     if(scanRadius<r) scanRadius=r;
     radiusSq=r*r;
     nearScanRadius=readRadius(ini,"NearScanRadius",350.0f);
-    extraScan=GetPrivateProfileIntA("Culling","ExtraSectorScan",1,ini)!=0;
-    skipOcclusion=GetPrivateProfileIntA("Culling","DisableOcclusionInRadius",1,ini)!=0;
-    diagnostics=GetPrivateProfileIntA("Culling","Diagnostics",1,ini)!=0;
-    offscreenPedAnimation=GetPrivateProfileIntA("Culling","AnimateOffscreenPeds",1,ini)!=0;
+    extraScan=coreini::readIntA("Culling","ExtraSectorScan",1,ini)!=0;
+    skipOcclusion=coreini::readIntA("Culling","DisableOcclusionInRadius",1,ini)!=0;
+    diagnostics=coreini::readIntA("Culling","Diagnostics",1,ini)!=0;
+    offscreenPedAnimation=coreini::readIntA("Culling","AnimateOffscreenPeds",1,ini)!=0;
     offscreenPedAnimationRadius=readRadius(ini,"OffscreenPedAnimRadius",200.0f);
     offscreenPedAnimationRadiusSq=offscreenPedAnimationRadius*offscreenPedAnimationRadius;
     sprintf_s(msg,"RearRadius=%.1f ScanRadius=%.1f ExtraSectorScan=%d; no draw-distance writes.\r\n",r,scanRadius,extraScan);
@@ -822,7 +823,7 @@ static void installRuntime(HMODULE module) {
     if(buildingFrustumDegrees>0 && (buildingFrustumDegrees<30 || buildingFrustumDegrees>170))buildingFrustumDegrees=120;
     wideFrustumAvailable=*(unsigned char*)0x4885FA==0x68 && *(unsigned*)0x4885FB==0x7E4EA8 && *(unsigned short*)0x488682==0x0DD8 && *(unsigned*)0x488684==0x7E4F44;
     sprintf_s(msg,"WIDE_FRUSTUM available=%d horizontal=%.1f vertical=native cameraFov=unchanged\r\n",wideFrustumAvailable,buildingFrustumDegrees);logText(msg);
-    nativeFrontEnabled=GetPrivateProfileIntA("Culling","NativeFrontVisibility",1,ini)!=0;
+    nativeFrontEnabled=coreini::readIntA("Culling","NativeFrontVisibility",1,ini)!=0;
     reflectionRadius=readRadius(ini,"ReflectionLodRadius",1000.0f);
     sprintf_s(msg,"NATIVE_FRONT enabled=%d reflectionLOD=%.1f; camera FOV unchanged\r\n",nativeFrontEnabled,reflectionRadius);logText(msg);
     reportEntry();
@@ -830,7 +831,7 @@ static void installRuntime(HMODULE module) {
     buildingocc::load(ini);
     rendererInstalled=installAll();
     logText(rendererInstalled?"Installed 19 renderer CALL hooks; original/MVL entry preserved.\r\n":"NOT INSTALLED.\r\n");
-    ringConfiguredEnabled=GetPrivateProfileIntA("Culling","DistanceRing",1,ini)!=0;
+    ringConfiguredEnabled=coreini::readIntA("Culling","DistanceRing",1,ini)!=0;
     if(rendererInstalled && installFadeGuard()) {
         ringRadius=readRadius(ini,"InnerModelRadius",300.0f);
         ringRadiusSq=ringRadius*ringRadius;
@@ -841,11 +842,11 @@ static void installRuntime(HMODULE module) {
         }
         installRingPolicy();
     }
-    flatWaterConfigured=GetPrivateProfileIntA("Culling","FlatWater360",1,ini)!=0;
+    flatWaterConfigured=coreini::readIntA("Culling","FlatWater360",1,ini)!=0;
     if(masterEnabled && flatWaterConfigured) installFlatWater();
     else logText(masterEnabled?"FlatWater360 disabled.\r\n":"FlatWater360 deferred because the NoCull master switch is off.\r\n");
-    streamRecovery=GetPrivateProfileIntA("Culling","StreamingRecovery",1,ini)!=0;
-    streamRecoveryCutscenes=GetPrivateProfileIntA("Culling","StreamingRecoveryCutscenes",1,ini)!=0;
+    streamRecovery=coreini::readIntA("Culling","StreamingRecovery",1,ini)!=0;
+    streamRecoveryCutscenes=coreini::readIntA("Culling","StreamingRecoveryCutscenes",1,ini)!=0;
     cutsceneLodRadius=readRadius(ini,"CutsceneLodRadius",1500.0f);
     cutsceneHdRadius=readRadius(ini,"CutsceneHdRadius",600.0f);
     sprintf_s(msg,"STREAM CutsceneHdRadius=%.1f; temporary HD selection + scan + request radius; normal radius=%.1f.\r\n",cutsceneHdRadius,ringRadius);logText(msg);
@@ -970,30 +971,30 @@ void reloadSettings() {
     const auto iniPath=configPath();
     const char* ini=iniPath.c_str();
     RuntimeSettings settings;
-    settings.enabled=GetPrivateProfileIntA("Culling","Enabled",1,ini)!=0;
+    settings.enabled=coreini::readIntA("Culling","Enabled",1,ini)!=0;
     settings.rearRadius=readRadiusAsInt(ini,"RearRadius",300);
     settings.scanRadius=readRadiusAsInt(ini,"ScanRadius",static_cast<float>(settings.rearRadius));
     settings.nearScanRadius=readRadiusAsInt(ini,"NearScanRadius",350);
-    settings.extraSectorScan=GetPrivateProfileIntA("Culling","ExtraSectorScan",1,ini)!=0;
-    settings.disableOcclusionInRadius=GetPrivateProfileIntA("Culling","DisableOcclusionInRadius",1,ini)!=0;
-    settings.diagnostics=GetPrivateProfileIntA("Culling","Diagnostics",1,ini)!=0;
-    settings.animateOffscreenPeds=GetPrivateProfileIntA("Culling","AnimateOffscreenPeds",1,ini)!=0;
+    settings.extraSectorScan=coreini::readIntA("Culling","ExtraSectorScan",1,ini)!=0;
+    settings.disableOcclusionInRadius=coreini::readIntA("Culling","DisableOcclusionInRadius",1,ini)!=0;
+    settings.diagnostics=coreini::readIntA("Culling","Diagnostics",1,ini)!=0;
+    settings.animateOffscreenPeds=coreini::readIntA("Culling","AnimateOffscreenPeds",1,ini)!=0;
     settings.offscreenPedAnimRadius=readRadiusAsInt(ini,"OffscreenPedAnimRadius",200);
     settings.buildingFrustumHorizontalDegrees=readRadiusAsInt(ini,"BuildingFrustumHorizontalDegrees",120);
-    settings.nativeFrontVisibility=GetPrivateProfileIntA("Culling","NativeFrontVisibility",1,ini)!=0;
+    settings.nativeFrontVisibility=coreini::readIntA("Culling","NativeFrontVisibility",1,ini)!=0;
     settings.reflectionLodRadius=readRadiusAsInt(ini,"ReflectionLodRadius",1000);
-    settings.distanceRing=GetPrivateProfileIntA("Culling","DistanceRing",1,ini)!=0;
+    settings.distanceRing=coreini::readIntA("Culling","DistanceRing",1,ini)!=0;
     settings.innerModelRadius=readRadiusAsInt(ini,"InnerModelRadius",300);
-    settings.streamingRecovery=GetPrivateProfileIntA("Culling","StreamingRecovery",1,ini)!=0;
-    settings.streamingRecoveryCutscenes=GetPrivateProfileIntA("Culling","StreamingRecoveryCutscenes",1,ini)!=0;
+    settings.streamingRecovery=coreini::readIntA("Culling","StreamingRecovery",1,ini)!=0;
+    settings.streamingRecoveryCutscenes=coreini::readIntA("Culling","StreamingRecoveryCutscenes",1,ini)!=0;
     settings.cutsceneLodRadius=readRadiusAsInt(ini,"CutsceneLodRadius",1500);
     settings.cutsceneHdRadius=readRadiusAsInt(ini,"CutsceneHdRadius",600);
-    settings.buildingRayOcclusion=GetPrivateProfileIntA("Culling","BuildingRayOcclusion",1,ini)!=0;
+    settings.buildingRayOcclusion=coreini::readIntA("Culling","BuildingRayOcclusion",1,ini)!=0;
     settings.buildingRayBudget=readRadiusAsInt(ini,"BuildingRayBudget",64);
     settings.buildingRayBudgetMs=readRadius(ini,"BuildingRayBudgetMs",2);
     settings.buildingNearKeepRadius=readRadiusAsInt(ini,"BuildingNearKeepRadius",60);
-    settings.flatWater360=GetPrivateProfileIntA("Culling","FlatWater360",1,ini)!=0;
-    settings.enableLog=GetPrivateProfileIntA("GTAVC_NoCull_MVL","EnableLog",1,ini)!=0;
+    settings.flatWater360=coreini::readIntA("Culling","FlatWater360",1,ini)!=0;
+    settings.enableLog=coreini::readIntA("GTAVC_NoCull_MVL","EnableLog",1,ini)!=0;
     flatWaterConfigured=settings.flatWater360;
     logConfigured=settings.enableLog;
     applySettings(settings);

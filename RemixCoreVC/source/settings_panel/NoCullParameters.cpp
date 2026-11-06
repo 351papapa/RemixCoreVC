@@ -16,7 +16,8 @@ namespace vc_nocull_panel {
 namespace {
 constexpr const char* title = "视锥、LOD 与流送";
 constexpr const char* unavailable = "NoCull 模块未成功安装。请检查 GTAVC_NoCull_MVL.log。";
-constexpr const char* fileFailure = "无法读取或暂存全部 NoCull 设置，请检查 GTAVC_NoCull_MVL.ini。";
+constexpr const char* fileFailure =
+    "无法读取或暂存全部 NoCull 设置，请检查 RemixCore.ini 的 [NoCull.*] 分区。";
 constexpr const char* parseFailure = "部分数值无效，当前进程已使用安全默认值；请重新调整该值后保存。";
 constexpr const char* masterHelp =
     "关闭后，视锥、LOD、扫描、流送、遮挡、角色动画和距离环都立即回退为原版路径。"
