@@ -7,12 +7,10 @@ into one `RemixCoreVC.asi`.
 
 ## Repository layout
 
-- `RemixCoreVC_rpv2rc2` - main plugin project and settings UI.
-- `WorldMeshVC_rpv2rc2` - retained/API world renderer and stable skin identity.
-- `DffCaptureRemix_rpv2rc2` - integrated DFF capture module.
-- `NoCull` - MVL distance-ring and cutscene streaming controls.
-- `TextureHashVC` - shared texture-hash policy.
-- `VcPluginConfigPath.h` - shared configuration path resolution.
+- `RemixCoreVC` - the single unified plugin project. Module sources live under
+  `source/`, and all shared/module headers live under the one `include/` tree.
+- `RemixCoreVC/config` - reference INI files.
+- `RemixCoreVC/docs` - per-module documentation and retained licenses.
 
 Plugin SDK is intentionally not vendored. Set `PLUGIN_SDK_DIR` to a compatible
 checkout containing `Plugin_VC` and its build outputs.

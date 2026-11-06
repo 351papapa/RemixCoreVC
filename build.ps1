@@ -5,7 +5,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$project = Join-Path $PSScriptRoot 'RemixCoreVC_rpv2rc2\RemixCoreVC.vcxproj'
+$project = Join-Path $PSScriptRoot 'RemixCoreVC\RemixCoreVC.vcxproj'
 $buildRoot = Join-Path $PSScriptRoot 'build'
 $binDir = Join-Path $buildRoot 'bin'
 $objDir = Join-Path $buildRoot 'obj'

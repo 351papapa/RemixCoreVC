@@ -5,3 +5,10 @@
 *.user
 *.suo
 *.VC.db
+logs/
+*.log
+*.asi
+*.exp
+*.lib
+*.pdb
+*.ilk
