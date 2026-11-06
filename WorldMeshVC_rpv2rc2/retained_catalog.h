@@ -1,0 +1,342 @@
+#pragma once
+#include "remix_retained.h"
+#include <cstdint>
+#include <cstring>
+#include <map>
+#include <vector>
+#include <tuple>
+#include <array>
+#include <algorithm>
+
+namespace vcmesh {
+// CPU mirror of the renderer catalog. A record is acknowledged only after the
+// entire delta has entered the ordered bridge queue.
+class RetainedCatalog {
+public:
+  struct ChangeStats { uint64_t missing=0, transform=0, category=0, wet=0; };
+  struct VisibilityStats {
+    uint64_t hide=0, show=0, reuse=0, prune=0, evict=0;
+    uint64_t compactHides=0, compactShows=0, compactCalls=0;
+  };
+  static constexpr uint64_t VisibilityLifetime = 120;
+  static constexpr size_t VisibilityRecordBudget = 32768;
+private:
+  ChangeStats changeStats;
+
+  struct Key {
+    uintptr_t entity=0;uint64_t generation=0;uint32_t group=0;
+    bool operator<(const Key& rhs)const {
+      return std::tie(entity,generation,group)<std::tie(rhs.entity,rhs.generation,rhs.group);
+    }
+  };
+  struct Node {
+    remixapi_RetainedInstance value{};
+    remixapi_RetainedInstance sent{};
+    uint64_t seen = 0;
+    bool published = false;
+    bool dirty = true;
+    uint8_t persistentGroupSize = 0;
+    bool invalidMesh = false, removeOnAck = false;
+  };
+  std::map<Key,Node> nodes;
+  uint64_t serial = 0, frame = 0;
+  std::vector<uint64_t> retired;
+  bool persistent = false, prepared = false;
+  size_t recordBudget = VisibilityRecordBudget;
+  VisibilityStats totals{}, next{};
+  static bool opaqueUnordered(const remixapi_RetainedInstance& r) {
+    const auto& b = r.blend;
+    return r.flags == 0 && (!r.useBlend || !b.alphaBlendEnabled ||
+        (b.alphaBlendEnabled == 1 && b.colorBlendOp == 0 && b.srcColorBlendFactor == 1 &&
+         b.dstColorBlendFactor == 0 && b.alphaBlendOp == 0 && b.srcAlphaBlendFactor == 1 &&
+         b.dstAlphaBlendFactor == 0));
+  }
+public:
+  struct Delta {
+    std::vector<remixapi_RetainedInstance> upserts;
+    std::vector<uint64_t> removals;
+    std::vector<uint64_t> hides, shows;
+
+    bool submit(uint64_t epoch, const remixapi_RetainedInterface& api,
+                const remixapi_RetainedVisibilityInterface& visibility) const {
+      auto batches = [&](const auto& records, auto send) {
+        for (size_t i=0; i<records.size(); i+=REMIXAPI_RETAINED_MAX_BATCH) {
+          auto count=uint32_t(std::min<size_t>(REMIXAPI_RETAINED_MAX_BATCH, records.size()-i));
+          if (send(count, records.data()+i) != REMIXAPI_ERROR_CODE_SUCCESS) return false;
+        }
+        return true;
+      };
+      if ((!hides.empty() || !shows.empty()) && !visibility.BatchSetVisibility) return false;
+      return batches(removals, [&](auto count, auto ids){ return api.BatchRemove(epoch, count, ids); }) &&
+             batches(upserts, [&](auto count, auto records){ return api.BatchUpsert(epoch, count, records); }) &&
+             batches(hides, [&](auto count, auto ids){ return visibility.BatchSetVisibility(epoch, 0, count, ids); }) &&
+             batches(shows, [&](auto count, auto ids){ return visibility.BatchSetVisibility(epoch, 1, count, ids); }) &&
+             api.CommitFrame(epoch) == REMIXAPI_ERROR_CODE_SUCCESS;
+    }
+  };
+  // Called after a successful remote Clear. Never carry a hidden ID across sessions.
+  void startSession(bool useVisibility, size_t budget = VisibilityRecordBudget) {
+    clear(); persistent = useVisibility; recordBudget = budget; totals = {};
+  }
+  bool visibilityEnabled() const { return persistent; }
+  const VisibilityStats& visibilityStats() const { return totals; }
+  void begin() { ++frame; prepared = false; }
+  void observe(uintptr_t key,remixapi_RetainedInstance value) {
+    auto& node=nodes[Key{key,0,0}];
+    if(!node.value.id)node.value.id=++serial;
+    value.id=node.value.id;
+    node.value=value; node.seen=frame;
+    node.dirty=!node.published || std::memcmp(&node.value,&node.sent,sizeof(node.value))!=0;
+  }
+  // Allocate all new keys before touching any existing node. A failed group
+  // must not mark only part of an atomic visible in this frame.
+  bool observeGroups(uintptr_t entity,uint64_t generation,
+      const std::vector<remixapi_RetainedInstance>& records) {
+    return observeGroups(entity,generation,records.data(),records.size());
+  }
+  bool observeGroups(uintptr_t entity,uint64_t generation,
+      const remixapi_RetainedInstance* records,size_t count) {
+    if(!entity || !generation || !records || !count || count>64)return false;
+    bool eligible = persistent;
+    for(size_t i=0;i<count;++i) {
+      if(!records[i].mesh || (records[i].flags & ~REMIXAPI_RETAINED_ORDERED))return false;
+      if(eligible && !opaqueUnordered(records[i]))eligible=false;
+    }
+    std::array<Key,64> inserted{};std::array<Node*,64> prepared{};size_t added=0;
+    try {
+      for(size_t i=0;i<count;++i) {
+        Key key{entity,generation,uint32_t(i)};
+        auto result=nodes.try_emplace(key);
+        if(result.second)inserted[added++]=key;
+        if(result.first->second.invalidMesh) {
+          for(size_t j=0;j<added;++j)nodes.erase(inserted[j]);
+          return false;
+        }
+        prepared[i]=&result.first->second;
+      }
+    }catch(...) {
+      for(size_t i=0;i<added;++i)nodes.erase(inserted[i]);
+      return false;
+    }
+    for(size_t i=0;i<count;++i) {
+      auto& node=*prepared[i];
+      node.persistentGroupSize=eligible?uint8_t(count):0;
+      if(!node.value.id)node.value.id=++serial;
+      const auto id=node.value.id;
+      node.value=records[i];node.value.id=id;
+      node.seen=frame;
+      node.dirty=!node.published || std::memcmp(&node.value,&node.sent,sizeof(node.value))!=0;
+    }
+    if(persistent) {
+      // A rebuilt atomic may shrink. Its old tail must never reappear.
+      auto tail=nodes.lower_bound(Key{entity,generation,uint32_t(count)});
+      for(;tail!=nodes.end() && tail->first.entity==entity && tail->first.generation==generation;++tail) {
+        tail->second.invalidMesh=true;tail->second.persistentGroupSize=0;
+      }
+    }
+    return true;
+  }
+  // Geometry generation owns the immutable mesh/blend/picking fields. Validate
+  // every group before updating the mutable state of an atomic.
+  bool touchGroups(uintptr_t entity,uint64_t generation,size_t count,
+      const remixapi_Transform& transform,uint32_t categoryFlags,uint32_t wetTag,int doubleSided=-1) {
+    if(!entity || !generation || !count || count>64)return false;
+    auto first=nodes.find(Key{entity,generation,0});
+    auto it=first;
+    for(size_t i=0;i<count;++i,++it) {
+      if(it==nodes.end() || it->first.entity!=entity || it->first.generation!=generation ||
+          it->first.group!=i || it->second.invalidMesh){++changeStats.missing;return false;}
+    }
+    if(it!=nodes.end() && it->first.entity==entity && it->first.generation==generation)return false;
+    unsigned reason=0;
+    for(size_t i=0;i<count;++i,++first) {
+      auto& node=first->second;
+      auto& value=node.value;
+      const bool moved=std::memcmp(&value.transform,&transform,sizeof(transform))!=0;
+      const bool category=value.categoryFlags!=categoryFlags;
+      const bool wet=value.wetTag!=wetTag;
+      const bool sided=doubleSided>=0 && value.doubleSided!=uint32_t(doubleSided);
+      if(moved || category || wet || sided) {
+        if(!reason)reason=moved?1:category?2:wet?3:4;
+        value.transform=transform;
+        value.categoryFlags=categoryFlags;
+        value.wetTag=wetTag;
+        if(doubleSided>=0)value.doubleSided=uint32_t(doubleSided);
+        node.dirty=!node.published || std::memcmp(&value,&node.sent,sizeof(value))!=0;
+      }
+      node.seen=frame;
+    }
+    if(reason==1)++changeStats.transform;
+    else if(reason==2)++changeStats.category;
+    else if(reason==3)++changeStats.wet;
+    return true;
+  }
+  bool submitOrdered(uintptr_t entity,uint64_t generation,size_t count,
+      const remixapi_RetainedInterface& api,uint64_t epoch,uint64_t& upserts) {
+    if(!count || count>64 || !api.BatchUpsert || !api.DrawOrdered)return false;
+    std::array<Node*,64> selected{};
+    std::array<uint64_t,64> ids{};
+    std::array<remixapi_RetainedInstance,64> changed{};uint32_t changes=0;
+    auto it=nodes.find(Key{entity,generation,0});
+    for(size_t i=0;i<count;++i,++it) {
+      if(it==nodes.end() || it->first.entity!=entity || it->first.generation!=generation ||
+          it->first.group!=i || it->second.invalidMesh || it->second.seen!=frame || !(it->second.value.flags&REMIXAPI_RETAINED_ORDERED))return false;
+      auto& node=it->second;selected[i]=&node;ids[i]=node.value.id;
+      if(!node.published || node.dirty)changed[changes++]=node.value;
+    }
+    if(it!=nodes.end() && it->first.entity==entity && it->first.generation==generation)return false;
+    if(changes && api.BatchUpsert(epoch,changes,changed.data())!=REMIXAPI_ERROR_CODE_SUCCESS)return false;
+    if(api.DrawOrdered(epoch,uint32_t(count),ids.data())!=REMIXAPI_ERROR_CODE_SUCCESS)return false;
+    for(size_t i=0;i<count;++i) {
+      auto& node=*selected[i];node.sent=node.value;node.published=true;node.dirty=false;
+    }
+    upserts+=changes;return true;
+  }
+  void forgetMesh(uint64_t mesh) {
+    if(persistent) {
+      // No allocations in the destruction callback. Mark the complete opaque
+      // atomic before its asset is released. Ordered records retire individually.
+      for(auto it=nodes.begin();it!=nodes.end();++it) {
+        auto& node=it->second;
+        if(node.invalidMesh || node.value.mesh!=mesh)continue;
+        node.invalidMesh=true;
+        if(!node.persistentGroupSize)continue;
+        auto member=nodes.find(Key{it->first.entity,it->first.generation,0});
+        for(uint8_t i=0;i<node.persistentGroupSize && member!=nodes.end();++i,++member) {
+          if(member->first.entity!=it->first.entity || member->first.generation!=it->first.generation)break;
+          member->second.invalidMesh=true;
+        }
+      }
+      return;
+    }
+    for(auto it=nodes.begin();it!=nodes.end();) {
+      if(it->second.value.mesh==mesh) {
+        if(it->second.published)retired.push_back(it->second.value.id);
+        it=nodes.erase(it);
+      } else ++it;
+    }
+  }
+  Delta prepare(bool compactVisibility=false) {
+    if(persistent)return prepareVisibility(compactVisibility);
+    Delta result;
+    for(auto it=nodes.begin();it!=nodes.end();) {
+      auto& node=it->second;
+      if(node.seen!=frame) {
+        if(node.published)retired.push_back(node.value.id);
+        it=nodes.erase(it); continue;
+      }
+      if(!node.published || node.dirty)
+        result.upserts.push_back(node.value);
+      ++it;
+    }
+    result.removals=retired;
+    return result;
+  }
+  void acknowledge() {
+    if(persistent) {
+      if(!prepared)return;
+      for(auto it=nodes.begin();it!=nodes.end();) {
+        auto& node=it->second;
+        if(node.removeOnAck) {it=nodes.erase(it);continue;}
+        const bool hidden=node.seen!=frame;
+        if(!node.published || node.dirty || hidden!=bool(node.sent.flags&REMIXAPI_RETAINED_HIDDEN)) {
+          node.sent=node.value;
+          if(hidden)node.sent.flags|=REMIXAPI_RETAINED_HIDDEN;
+          node.published=true;node.dirty=false;
+        }
+        ++it;
+      }
+      totals.hide+=next.hide;totals.show+=next.show;totals.reuse+=next.reuse;
+      totals.prune+=next.prune;totals.evict+=next.evict;
+      totals.compactHides+=next.compactHides;totals.compactShows+=next.compactShows;
+      totals.compactCalls+=next.compactCalls;
+      prepared=false;return;
+    }
+    for(auto& pair:nodes) {
+      auto& node=pair.second;
+      if(!node.published || node.dirty) {
+        node.sent=node.value;node.published=true;node.dirty=false;
+      }
+    }
+    retired.clear();
+  }
+  void resynchronize() {
+    prepared=false;
+    for(auto& pair:nodes)pair.second.published=false;
+    retired.clear();
+  }
+  void clear() { prepared=false;nodes.clear();retired.clear(); }
+  const ChangeStats& changes() const { return changeStats; }
+  size_t size() const { return nodes.size(); }
+private:
+  Delta prepareVisibility(bool compactVisibility) {
+    Delta result;
+    prepared=false;next={};
+    using Iterator=decltype(nodes)::iterator;
+    std::vector<Iterator> candidates;
+    size_t remaining=nodes.size();
+    const bool pressure=remaining>recordBudget;
+    auto markExpired=[&](Node& n) {
+      const bool missing=n.seen!=frame;
+      const bool expired=frame-n.seen>=VisibilityLifetime;
+      n.removeOnAck=n.invalidMesh || (missing && (!n.published || !n.persistentGroupSize || expired));
+      if(n.removeOnAck && n.published && !n.invalidMesh && n.persistentGroupSize && expired)++next.prune;
+    };
+    if(pressure) {
+      for(auto it=nodes.begin();it!=nodes.end();++it) {
+        auto& n=it->second;
+        markExpired(n);
+        if(n.removeOnAck)--remaining;
+        else if(n.seen!=frame && it->first.group==0)candidates.push_back(it);
+      }
+    }
+    if(remaining>recordBudget && !candidates.empty()) {
+      std::sort(candidates.begin(),candidates.end(),[](Iterator a,Iterator b){
+        return a->second.seen!=b->second.seen ? a->second.seen<b->second.seen : a->first<b->first;
+      });
+      for(auto first:candidates) {
+        if(remaining<=recordBudget)break;
+        const auto count=first->second.persistentGroupSize;
+        for(uint8_t i=0;i<count;++i,++first)first->second.removeOnAck=true;
+        remaining-=count;next.evict+=count;
+      }
+    }
+    for(auto& entry:nodes) {
+      auto& n=entry.second;
+      if(!pressure)markExpired(n);
+      if(n.removeOnAck) {
+        if(n.published)result.removals.push_back(n.value.id);
+        continue;
+      }
+      const bool hide=n.seen!=frame;
+      const bool wasHidden=n.published && (n.sent.flags&REMIXAPI_RETAINED_HIDDEN);
+      if(n.published && !n.dirty && hide==wasHidden)continue;
+      auto wire=n.value;
+      if(hide)wire.flags|=REMIXAPI_RETAINED_HIDDEN;
+      bool onlyVisibility=false;
+      if(n.published && hide!=wasHidden && (compactVisibility || wasHidden)) {
+        // Match the complete last-published record, including geometry, transform,
+        // blend, wetness and picking identity. Ignore only the HIDDEN bit.
+        wire.flags^=REMIXAPI_RETAINED_HIDDEN;
+        onlyVisibility=std::memcmp(&wire,&n.sent,sizeof(wire))==0;
+        wire.flags^=REMIXAPI_RETAINED_HIDDEN;
+      }
+      if(compactVisibility && n.persistentGroupSize && onlyVisibility)
+        (hide ? result.hides : result.shows).push_back(wire.id);
+      else
+        result.upserts.push_back(wire);
+      if(hide && !wasHidden)++next.hide;
+      if(!hide && wasHidden) {
+        ++next.show;
+        if(onlyVisibility)++next.reuse;
+      }
+    }
+    next.compactHides=result.hides.size();
+    next.compactShows=result.shows.size();
+    next.compactCalls=(next.compactHides+REMIXAPI_RETAINED_MAX_BATCH-1)/REMIXAPI_RETAINED_MAX_BATCH +
+                      (next.compactShows+REMIXAPI_RETAINED_MAX_BATCH-1)/REMIXAPI_RETAINED_MAX_BATCH;
+    prepared=true;
+    return result;
+  }
+};
+}

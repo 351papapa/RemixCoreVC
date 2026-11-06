@@ -1,0 +1,31 @@
+#usda 1.0
+(
+ customLayerData = {
+  string lightspeed_layer_type = "replacement"
+  string lightspeed_mod_name = "RemixCore Flare Emissive"
+ }
+)
+def Xform "RootNode" {
+ def Scope "Looks" {
+  def Material "mat_93901F1D3B618BFB" {
+   token outputs:mdl:surface.connect = </RootNode/Looks/mat_93901F1D3B618BFB/Shader.outputs:out>
+   def Shader "Shader" {
+    uniform token info:implementationSource = "sourceAsset"
+    uniform asset info:mdl:sourceAsset = @AperturePBR_Opacity.mdl@
+    uniform token info:mdl:sourceAsset:subIdentifier = "AperturePBR_Opacity"
+    asset inputs:diffuse_texture = @../../../VCRTXRemix/Textures/lens_flare_identity.dds@
+    asset inputs:emissive_mask_texture = @../../../VCRTXRemix/Textures/lens_flare_identity.dds@
+    color3f inputs:emissive_color_constant = (1, 1, 1)
+    bool inputs:enable_emission = true
+    float inputs:emissive_intensity = 800
+    bool inputs:use_legacy_alpha_state = false
+    bool inputs:blend_enabled = true
+    int inputs:blend_type = 1
+    bool inputs:inverted_blend = false
+    int inputs:alpha_test_type = 7
+    float inputs:opacity_constant = 1
+    token outputs:out
+   }
+  }
+ }
+}
