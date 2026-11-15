@@ -3,7 +3,6 @@
 #include "VegetationControl.h"
 #include <fstream>
 #include <iostream>
-#include <iterator>
 #include <stdexcept>
 
 namespace fs = std::filesystem;
@@ -28,9 +27,6 @@ int wmain(int argc, wchar_t** argv) {
         const auto file = directory / L"VegetationIPL.ini";
         const std::string original = "; keep this comment\r\n[Settings]\r\nEnabled=on\r\n[Limits]\r\nMaxInstances=0\r\n";
         { std::ofstream stream(file, std::ios::binary); stream << original; expect(bool(stream), "write fixture"); }
-        expect(coreini::migrateAll(directory), "migrate vegetation fixture");
-        const auto unified = directory / L"VCRTXRemix" / L"RemixCore.ini";
-        expect(bytes(file) == original && fs::exists(unified), "legacy remains while unified is created");
         const auto fragments = vegetation_ipl::density::canonical(" PALM;tree\nBush, palm ");
         expect(fragments == "palm,tree,bush", "INI-safe fragments");
         host_ini::beginSession();
@@ -49,14 +45,7 @@ int wmain(int argc, wchar_t** argv) {
             std::cerr << "save ok=" << result.ok << " changed=" << result.changed.size() << " pending=" << result.pending
                       << " conflicts=" << result.conflicts.size() << " win32=" << GetLastError() << '\n';
         expect(result.ok && result.changed.size() == 2 && !result.pending, "save both controls");
-        expect(bytes(file) == original, "legacy source is never edited");
-        wchar_t maxInstances[16]{};
-        GetPrivateProfileStringW(L"VegetationIPL.Limits", L"MaxInstances", L"",
-                                 maxInstances, static_cast<DWORD>(std::size(maxInstances)),
-                                 unified.c_str());
-        expect(effective(file, "DensityExemptModels", "") == fragments &&
-               std::wstring(maxInstances) == L"0",
-               "saved fragments and unrelated section use unified file");
+        expect(bytes(file).find("DensityExemptModels=palm,tree,bush\r\n") != std::string::npos && bytes(file).find("[Limits]\r\nMaxInstances=0\r\n") != std::string::npos, "saved fragments and unrelated section intact");
         host_ini::revertSession(true);
         expect(effective(file, "Density", "1") == "0.25" && effective(file, "DensityExemptModels", "") == fragments, "saved settings survive closing preview");
         std::cout << "Vegetation settings preview, revert and persistence checks passed.\n";

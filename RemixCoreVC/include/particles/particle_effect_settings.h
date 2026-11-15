@@ -11,7 +11,7 @@ inline const Ini& settings(){
         Ini ini;wchar_t exe[32768]{};const auto n=GetModuleFileNameW(nullptr,exe,32768);
         if(!n||n>=32768)return ini;
         const auto path=std::filesystem::path(exe).parent_path()/L"VCRTXRemix"/L"ParticleEffects.ini";
-        const auto source=coreini::resolveExisting(path,L"");
+        const auto source=coreini::resolve(path,L"");
         std::ifstream file(source.path,std::ios::binary);
         if(!file)return ini;
         std::string bytes((std::istreambuf_iterator<char>(file)),{});

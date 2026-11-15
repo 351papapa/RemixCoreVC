@@ -47,8 +47,8 @@ static RpGeometry* CloneGeometry(RpGeometry* source) {
     }
     if(!valid){RpGeometryDestroy(copy);return nullptr;}return copy;
 }
-static RpGeometry* PrivateGeometry(RpAtomic* atomic) {
-    if(!active || !atomic || (canEdit && !canEdit(atomic)))return nullptr;
+static RpGeometry* PrivateGeometry(RpAtomic* atomic, bool verifiedLampMaterial=false) {
+    if(!active || !atomic || (!verifiedLampMaterial && canEdit && !canEdit(atomic)))return nullptr;
     auto source=RpAtomicGetGeometry(atomic);if(!source)return nullptr;
     auto it=active->find(atomic);if(it!=active->end() && it->second==source)return source;
     auto copy=CloneGeometry(source);if(!copy)return nullptr;

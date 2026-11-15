@@ -1,7 +1,7 @@
 ﻿#include "CoreIni.h"
 #include "CoreBisection.h"
 #define REMIXCORE_HOST_API_EXPORTS 1
-#include "worldmesh/core_host_api.h"
+#include "../../include/worldmesh/core_host_api.h"
 #undef REMIXCORE_HOST_API_EXPORTS
 #include "GameLogPath.h"
 /**
@@ -35,6 +35,7 @@
 #include <cstdarg>
 
 #include "colorfix.h"
+#include "DiagnosticLog.h"
 #include "CEntity.h"
 #include "CVehicle.h"
 #include "CSimpleModelInfo.h"
@@ -45,19 +46,19 @@
 // ============================================================
 static void CF_Log(const char* fmt, ...)
 {
-    static char s_path[MAX_PATH] = { 0 };
-    if (!s_path[0])
-    {
-        strcpy_s(s_path, GameLogPath("RTXSphere_colorfix.log"));
-    }
-    FILE* f = nullptr;
-    PluginLogFopenS(&f, s_path, "a");
-    if (!f) return;
+    static const bool enabled = [] {
+        wchar_t exe[MAX_PATH]{};
+        const DWORD length = GetModuleFileNameW(nullptr, exe, MAX_PATH);
+        if (length == 0 || length >= MAX_PATH) return true;
+        const auto ini = vcconfig::path(std::filesystem::path(exe).parent_path(), L"PluginLogging.ini");
+        return coreini::readIntW(L"RTXSphere", L"EnableLog", 1, ini.c_str()) != 0;
+    }();
+    if (!enabled) return;
+    static DiagnosticLog log(GameLogPath("RTXSphere_colorfix.log"));
     va_list ap;
     va_start(ap, fmt);
-    vfprintf(f, fmt, ap);
+    log.appendV(fmt, ap);
     va_end(ap);
-    fclose(f);
 }
 
  // ============================================================
@@ -204,9 +205,20 @@ static void SyncWetTag()
     if (composed != s_lastSentWetTag)
     {
         long hr = SetWetTagDev(composed);
-        if (hr == 0) { s_lastSentWetTag = composed; }
-        CF_Log("[wettag] sync tag 0x%08X (class=%u strength=%u) hr=%d\n",
-            composed, g_wetClass, g_rainStrength, hr);
+        static long lastError = 0;
+        static DWORD lastErrorAt = 0;
+        if (hr == 0) {
+            s_lastSentWetTag = composed;
+            lastError = 0;
+            return;
+        }
+        const DWORD now = GetTickCount();
+        if (hr != lastError || now - lastErrorAt >= 1000) {
+            lastError = hr;
+            lastErrorAt = now;
+            CF_Log("[wettag] sync failed for 0x%08X (class=%u strength=%u) hr=%ld\n",
+                composed, g_wetClass, g_rainStrength, hr);
+        }
     }
 }
 

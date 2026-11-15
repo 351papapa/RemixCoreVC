@@ -2,7 +2,7 @@
 #include "HostIni.h"
 #include "PanelLanguage.h"
 #include "imgui.h"
-#include "VcPluginConfigPath.h"
+#include "../../include/core/VcPluginConfigPath.h"
 #include <algorithm>
 #include <array>
 #include <charconv>
@@ -17,12 +17,13 @@ void CoreReloadSkybox();
 int CoreCurrentSkyMode();
 void CoreReloadSkyBrightness();
 void CoreReloadColorFix();
+void CoreReloadScreenDrops();
 void WeatherBridge_LoadConfig();
 namespace vegetation_ipl { bool available(); void reloadEnabled(); }
 
 namespace vc_environment {
 namespace {
-enum class Apply { Sun, Sky, Brightness, Weather, Color, Vegetation, Restart };
+enum class Apply { Sun, Sky, Brightness, Weather, Color, Vegetation, ScreenDrops, Restart };
 struct Option {
     const char* key;
     const char* zh;
@@ -86,6 +87,16 @@ constexpr Option particleGeneral[] = {
     {"Enabled","使用自定义粒子配置","Use custom particle settings",1,0,1,true},
     {"DistanceLimit","引擎粒子的全局距离上限","Engine particle distance limit",80,0,1000}
 };
+constexpr const char* screenDropHelpZh="屏幕水滴和血滴沿用原版存续时间，保存后生效。船速响应仅增强玩家船真实船壳水花触发的水滴；频率随船速和原生水花强度增加，镜头距离最后20%平滑减弱。上限只限制新增水滴，不删除原有水滴。需要兼容的 RTX 运行库；未连接时保留原版效果。天气雨滴单独控制。";
+constexpr Option screenDrops[] = {
+    {"WaterEnabled","RTX 屏幕水滴","RTX native screen water droplets",0,0,1,true},
+    {"BloodEnabled","RTX 屏幕血滴","RTX native screen blood droplets",0,0,1,true},
+    {"BoatSprayEnabled","船速响应屏幕水花","Boat-speed screen spray",0,0,1,true},
+    {"BoatDropsPerSecond","高速水花频率（滴/秒）","Full-speed droplets per second",24,0,60},
+    {"BoatFullRateSpeedMeters","达到最高频率的船速（米/秒）","Full-rate boat speed (m/s)",25,1,100},
+    {"BoatCameraRangeMeters","船体水花到镜头距离（米）","Spray-to-camera range (m)",18,1,50},
+    {"BoatMaxWaterDrops","屏幕水滴上限","Screen water droplet limit",32,1,63,false,true}
+};
 constexpr Option appearance[] = {
     {"EmissiveIntensity","自发光强度","Emission intensity",0,0,10000},
     {"OpacityScale","不透明度倍率","Opacity scale",1,0,1},
@@ -116,6 +127,7 @@ void reload(Apply kind) {
     case Apply::Weather: WeatherBridge_LoadConfig(); break;
     case Apply::Color: CoreReloadColorFix(); break;
     case Apply::Vegetation: vegetation_ipl::reloadEnabled(); break;
+    case Apply::ScreenDrops: CoreReloadScreenDrops(); break;
     case Apply::Restart: break;
     }
 }
@@ -179,88 +191,13 @@ void controls(const std::filesystem::path& file, const char* section, const Opti
         }
     }
 }
-
-std::string optionDefault(const Option& option, const std::filesystem::path& file) {
-    if (option.toggle) {
-        if (file.filename() == L"VegetationIPL.ini") return option.fallback != 0 ? "on" : "off";
-        return option.fallback != 0 ? "1" : "0";
-    }
-    char text[48]{};
-    if (option.integer) {
-        const auto result = std::to_chars(text, text + sizeof(text), static_cast<int>(option.fallback));
-        return result.ec == std::errc() ? std::string(text, result.ptr) : std::string();
-    }
-    const auto result = std::to_chars(text, text + sizeof(text), option.fallback, std::chars_format::general, 7);
-    return result.ec == std::errc() ? std::string(text, result.ptr) : std::string();
-}
-
-template <size_t N>
-bool writeDefaults(const std::filesystem::path& file, const char* section,
-                   const Option (&options)[N], Apply apply, bool existingOnly=false) {
-    std::error_code error;
-    const bool fileExists = std::filesystem::exists(file, error);
-    if (error) return false;
-    bool ok = true;
-    for (const auto& option : options) {
-        host_ini::Value token;
-        if (!host_ini::read(file, section, option.key, token)) {
-            if (!fileExists) continue;
-            return false;
-        }
-        if (existingOnly && !token.present) continue;
-        const auto value = optionDefault(option, file);
-        if (value.empty()) return false;
-        const bool deferredEnable = option.toggle && (apply == Apply::Brightness || apply == Apply::Weather);
-        const bool live = apply != Apply::Restart && !deferredEnable;
-        if (!host_ini::write(file, section, option.key, token, value, live)) return false;
-    }
-    return ok;
-}
 }
 void reset() { cache.clear(); skyModeLoaded=false; failed=false; }
-bool resetDefaults(const wchar_t* dir) {
-    if (!dir || !*dir) return false;
-    const auto folder = std::filesystem::path(dir) / L"VCRTXRemix";
-    const auto lights = folder / L"RTXLights.ini";
-    const auto skyBrightness = folder / L"SkyBrightness.ini";
-    const auto vegetationFile = vcconfig::path(dir, L"VegetationIPL.ini");
-    const auto particles = folder / L"ParticleEffects.ini";
-
-    bool ok = true;
-    ok = writeDefaults(lights, "SunMoon", sun, Apply::Sun) && ok;
-    ok = writeDefaults(lights, "Skybox", classicSky, Apply::Sky) && ok;
-    ok = writeDefaults(lights, "Skybox", legacySky, Apply::Sky) && ok;
-    ok = writeDefaults(skyBrightness, "General", brightness, Apply::Brightness) && ok;
-    ok = writeDefaults(lights, "WeatherBridge", weather, Apply::Weather) && ok;
-    ok = writeDefaults(lights, "Skybox", skybox, Apply::Sky) && ok;
-    ok = writeDefaults(lights, "ColorFix", scorch, Apply::Color) && ok;
-    ok = writeDefaults(vegetationFile, "Lod", lod, Apply::Restart) && ok;
-    ok = writeDefaults(vegetationFile, "Limits", limits, Apply::Restart) && ok;
-    ok = writeDefaults(particles, "General", particleGeneral, Apply::Restart) && ok;
-    for (const auto& effect : effects)
-        ok = writeDefaults(particles, effect.section, appearance, Apply::Restart, true) && ok;
-
-    std::error_code error;
-    if (std::filesystem::exists(lights, error) && !error) {
-        host_ini::Value token;
-        if (host_ini::read(lights, "Skybox", "SkyMode", token) &&
-            !host_ini::write(lights, "Skybox", "SkyMode", token, "classic"))
-            ok = false;
-    }
-
-    reload(Apply::Sun);
-    reload(Apply::Sky);
-    reload(Apply::Brightness);
-    reload(Apply::Weather);
-    reload(Apply::Color);
-    reload(Apply::Vegetation);
-    reset();
-    return ok;
-}
 void refresh(const std::vector<host_ini::Key>& keys) {
     std::array<bool,static_cast<size_t>(Apply::Restart)> affected{};
     for (const auto& key:keys) {
         Apply apply=Apply::Restart;
+        if (key.file.filename()==L"ParticleEffects.ini" && key.section=="ScreenDrops") apply=Apply::ScreenDrops;
         if (key.file.filename()==L"SkyBrightness.ini") apply=Apply::Brightness;
         if (key.file.filename()==L"VegetationIPL.ini" && key.section=="Settings" && key.key=="Enabled") apply=Apply::Vegetation;
         if (key.file.filename()==L"RTXLights.ini") {
@@ -307,9 +244,9 @@ void draw(Group group,const wchar_t* dir) {
         ImGui::EndDisabled();
         if (CoreCurrentSkyMode()==0) controls(lights,"Skybox",classicSky,Apply::Sky);
         if (CoreCurrentSkyMode()==2) controls(lights,"Skybox",legacySky,Apply::Sky);
-    } else if (group==Group::Weather) {
-        ImGui::SeparatorText(tr("天空","Sky"));
+        ImGui::SeparatorText(tr("天空盒栅格化","Skybox rasterization"));
         controls(lights,"Skybox",skybox,Apply::Sky);
+    } else if (group==Group::Weather) {
         ImGui::SeparatorText(tr("游戏天气同步","Game weather sync"));
         ImGui::TextWrapped("%s",tr("天气同步开关在保存后生效。","Weather sync changes take effect on Save."));
         controls(lights,"WeatherBridge",weather,Apply::Weather);
@@ -326,8 +263,12 @@ void draw(Group group,const wchar_t* dir) {
         ImGui::SeparatorText(tr("生成与绘制限制","Placement and drawing limits"));
         controls(file,"Limits",limits,Apply::Restart);
     } else {
-        ImGui::TextWrapped("%s",tr(particleHelpZh,"Particle assets and emitters are created at startup. Changes on this page take effect next launch."));
         const auto file=folder/L"ParticleEffects.ini";
+        ImGui::SeparatorText(tr("屏幕水滴与血滴","Screen water and blood droplets"));
+        ImGui::TextWrapped("%s",tr(screenDropHelpZh,"Screen droplets retain native triggers and lifetimes. Changes apply on save. A compatible RTX runtime is required; vanilla rendering remains when unavailable. Weather droplets use the separate RTX Lens Rain controls."));
+        controls(file,"ScreenDrops",screenDrops,Apply::ScreenDrops);
+        ImGui::Separator();
+        ImGui::TextWrapped("%s",tr(particleHelpZh,"Particle assets and emitters are created at startup. Settings below take effect next launch."));
         controls(file,"General",particleGeneral,Apply::Restart);
         static size_t selected=0;
         if (ImGui::BeginCombo(tr("特效","Effect"),tr(effects[selected].zh,effects[selected].section))) {
@@ -344,7 +285,7 @@ const char* glyphs() {
     static const std::string chars=[] {
         std::string s="日月光源天空亮度渐变按游戏时刻控制天气同步烧毁车辆配置有变动或无法写入请重新载入粒子发射器在载入游戏时创建本页修改保存后在下次启动生效特效当前模式外观";
         auto append=[&](const auto& options){for(const auto& o:options)s+=o.zh;};
-        s+=particleHelpZh;
+        s+=particleHelpZh; s+=screenDropHelpZh; s+="屏幕水滴与血滴"; append(screenDrops);
         s+=vegetationHelpZh; s+=vegetationUnavailableZh; s+="远景模型生成与绘制限制";
         append(vegetation);append(lod);append(limits);
         s+="天空亮度同步开关在保存后生效。天气同步";

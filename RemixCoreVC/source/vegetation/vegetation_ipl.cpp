@@ -1,6 +1,7 @@
 #include "GameLogPath.h"
 #include "CoreIni.h"
-#include "VcPluginConfigPath.h"
+#include "config.h"
+#include "../../include/core/VcPluginConfigPath.h"
 #include "VegetationControl.h"
 #include "settings_panel/VegetationParameters.h"
 #include <plugin.h>
@@ -16,6 +17,7 @@
 #include <vector>
 #include <map>
 #include <algorithm>
+#include <cctype>
 
 #include <CFileLoader.h>
 #include <CModelInfo.h>
@@ -428,6 +430,11 @@ static RpMaterial* BindMaterialTexture(RpMaterial* material, void* data) {
 }
 
 class VegetationIPLPlugin {
+    struct GrassTrailPoint {
+        CVector pos;
+        DWORD tick = 0;
+    };
+
     std::string m_ini;
     std::string m_root;
     std::string m_mapDir;
@@ -465,6 +472,13 @@ class VegetationIPLPlugin {
     size_t m_createIndex = 0;
     size_t m_skippedRadius = 0;
     size_t m_skippedCap = 0;
+    bool m_grassPushersEnabled = true;
+    DWORD m_grassTrailIntervalMs = 120;
+    float m_grassTrailLifeSeconds = 1.2f;
+    GrassTrailPoint m_grassTrail[10] = {};
+    size_t m_grassTrailCount = 0;
+    DWORD m_grassTrailLastTick = 0;
+    bool m_pusherPublishFailed = false;
 
     void ApplyVegetationVisibility() {
         for (Placement& p : m_placements) {
@@ -538,6 +552,71 @@ class VegetationIPLPlugin {
     }
 
     bool GateAllowsCreation() const { return m_vegetationEnabled; }
+
+    void PublishGrassPushers() {
+        if (!g_remixInitialized || !g_remixInterface.SetGameValue) return;
+
+        CPlayerPed* ped = FindPlayerPed();
+        if (!m_grassPushersEnabled || !ped) {
+            m_grassTrailCount = 0;
+            if (!m_pusherPublishFailed &&
+                g_remixInterface.SetGameValue("__vegetation.pushers_v1", "0;") != REMIXAPI_ERROR_CODE_SUCCESS) {
+                m_pusherPublishFailed = true;
+                Log("Grass pusher bridge rejected by Remix runtime");
+            }
+            return;
+        }
+
+        CVehicle* vehicle = FindPlayerVehicle();
+        CEntity* source = vehicle ? static_cast<CEntity*>(vehicle) : static_cast<CEntity*>(ped);
+        const CVector pos = source->GetPosition();
+        const DWORD now = GetTickCount();
+        const float radius = vehicle ? 1.4f : 0.25f;
+
+        if (!m_grassTrailCount ||
+            ((now - m_grassTrailLastTick) >= m_grassTrailIntervalMs &&
+             (pos - m_grassTrail[0].pos).MagnitudeSqr() > (0.25f * 0.25f))) {
+            for (size_t i = (std::min)(m_grassTrailCount, static_cast<size_t>(9)); i > 0; --i) {
+                m_grassTrail[i] = m_grassTrail[i - 1];
+            }
+            m_grassTrail[0].pos = pos;
+            m_grassTrail[0].tick = now;
+            m_grassTrailCount = (std::min)(m_grassTrailCount + 1, static_cast<size_t>(10));
+            m_grassTrailLastTick = now;
+        }
+
+        struct Pusher {
+            CVector pos;
+            float radius;
+            float weight;
+        };
+        Pusher pushers[16] = {};
+        size_t count = 0;
+        pushers[count++] = { pos, radius, 1.0f };
+
+        const float lifeMs = (std::max)(m_grassTrailLifeSeconds, 0.01f) * 1000.0f;
+        for (size_t i = 0; i < m_grassTrailCount && count < 16; ++i) {
+            const float weight = 1.0f - static_cast<float>(now - m_grassTrail[i].tick) / lifeMs;
+            if (weight <= 0.0f) continue;
+            pushers[count++] = { m_grassTrail[i].pos, radius, (std::min)(weight, 1.0f) };
+        }
+
+        char packet[2048] = {};
+        int written = sprintf_s(packet, sizeof(packet), "%u", static_cast<unsigned>(count));
+        for (size_t i = 0; i < count && written > 0 && written < static_cast<int>(sizeof(packet)); ++i) {
+            written += sprintf_s(packet + written, sizeof(packet) - written, ";%.4f,%.4f,%.4f,%.4f,%.4f",
+                pushers[i].pos.x, pushers[i].pos.y, pushers[i].pos.z, pushers[i].radius, pushers[i].weight);
+        }
+        if (written < 0 ||
+            g_remixInterface.SetGameValue("__vegetation.pushers_v1", packet) != REMIXAPI_ERROR_CODE_SUCCESS) {
+            if (!m_pusherPublishFailed) {
+                m_pusherPublishFailed = true;
+                Log("Grass pusher bridge rejected by Remix runtime");
+            }
+        } else {
+            m_pusherPublishFailed = false;
+        }
+    }
 
     bool LoadReferencedModels() {
         if (m_modelsLoaded) return true;
@@ -1278,6 +1357,8 @@ class VegetationIPLPlugin {
     void ResetWorldState(bool waitingForPools) {
         Log("World pool reset epoch=%u native=%zu lod=%zu waiting=%d", m_poolEpoch,
             m_entities.size(), m_lodEntities.size(), waitingForPools ? 1 : 0);
+        m_grassTrailCount = 0;
+        m_grassTrailLastTick = 0;
         ++m_poolEpoch;
         // Full shutdown already destroyed entities and model infos: never dereference or delete them here.
         m_entities.clear(); m_lodEntities.clear(); m_lodPairs.clear();
@@ -1317,6 +1398,9 @@ public:
         m_vegetationEnabled = IsTrue(ReadString(ini, "Settings", "Enabled", "on").c_str(), true);
         m_density = density::clamp(ReadFloat(ini, "Settings", "Density", 1.0f));
         m_densityExemptModels = density::tokens(ReadString(ini, "Settings", "DensityExemptModels", ""));
+        m_grassPushersEnabled = IsTrue(ReadString(ini, "Interaction", "Enabled", "on").c_str(), true);
+        m_grassTrailIntervalMs = static_cast<DWORD>((std::max)(1, ReadInt(ini, "Interaction", "TrailIntervalMs", 120)));
+        m_grassTrailLifeSeconds = (std::max)(0.05f, ReadFloat(ini, "Interaction", "TrailLifeSeconds", 1.2f));
         m_initialStateRead = true;
         m_visibilityDirty = true;
     }
@@ -1336,6 +1420,7 @@ public:
         }
         if (m_restartPending) RefreshAfterRestart();
         if (m_visibilityDirty) ApplyVegetationVisibility();
+        PublishGrassPushers();
         if (m_loaded) {
             EnforceLodFarCutoff();
             return;

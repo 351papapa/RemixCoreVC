@@ -7,6 +7,7 @@
 #include "CoreBisection.h"
 #include "plugin.h"
 #include "GameLogPath.h"
+#include "ModuleLogSwitch.h"
 #include "CWorld.h"
 #include "CCamera.h"
 #include "CTimer.h"
@@ -57,18 +58,10 @@ static const char* SkyModeName(int mode)
     }
 }
 
-// Sky diagnosis log: logs/RTXSphere_sky.log, gated by PluginLogging.ini
-// [RTXSphere] EnableLog like the other plugins in this repo.
+// Sky diagnostics use the RTXSphere logging setting.
 static void SkyLog(const char* fmt, ...)
 {
-    static char s_path[MAX_PATH] = { 0 };
-    if (!s_path[0]) {
-        const char* p = GameLogPath("RTXSphere_sky.log");
-        if (!p || !p[0]) return;
-        strcpy_s(s_path, p);
-    }
-    FILE* f = nullptr;
-    PluginLogFopenS(&f, s_path, "a");
+    FILE* f = modulelog::open<modulelog::RtxSphere>("RTXSphere_sky.log", "a");
     if (!f) return;
     va_list ap;
     va_start(ap, fmt);

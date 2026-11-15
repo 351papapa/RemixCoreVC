@@ -1,8 +1,11 @@
-﻿#pragma once
+#pragma once
 #include "CoreIni.h"
 #include "CoreBisection.h"
+#include "DiagnosticLog.h"
+#include "ModuleLogSwitch.h"
 #include "engine_particle_pool.h"
 #include "particle_horizontal_spread.h"
+#include "boat_particle_context.h"
 #include "particle_effect_settings.h"
 #include "fire_core_geometry.h"
 #include "CParticle.h"
@@ -31,7 +34,7 @@ inline bool __fastcall Melee(CWeapon* weapon,void*,CEntity* firing,CVector& sour
 inline thread_local bool wheelContext=false;
 inline thread_local CVector wheelPosition, wheelDirection;
 inline thread_local bool bulletImpact = false;
-inline void Observe(int type, const CVector* pos, const CVector* dir);
+inline void Observe(int type, const CVector* pos, const CVector* dir, uintptr_t caller=0);
 inline void (__thiscall* originalBulletImpact)(CWeapon*, CEntity*, CEntity*, CVector*, CVector*, CColPoint*, CVector2D) = nullptr;
 inline void __fastcall BulletImpact(CWeapon* weapon, void*, CEntity* firing, CEntity* hit,
     CVector* start, CVector* end, CColPoint* point, CVector2D ahead) {
@@ -111,8 +114,7 @@ inline bool QueueExplosion(const CVector& pos) {
 }
 
 inline void Log(const char* message) {
-    FILE* f = nullptr;
-    if (!fopen_s(&f, GameLogPath("EngineParticles.log"), "a") && f) {
+    if (FILE* f = modulelog::open<modulelog::ParticleAnchors>("EngineParticles.log", "a")) {
         fprintf(f, "%s\n", message); fclose(f);
     }
 }
@@ -414,7 +416,7 @@ inline bool DrawFireWave(float x,float y,float z,uint32_t ageMs) {
     }
     return true;
 }
-inline void Observe(int type, const CVector* pos, const CVector* dir) {
+inline void Observe(int type, const CVector* pos, const CVector* dir, uintptr_t caller) {
     if (!enabled || !installed || !ready || !pos || CTimer::m_UserPause || CTimer::m_CodePause) return;
     // Automobile contacts supply the exact tyre position and outward direction.
     // Bikes also emit WATERSPRAY without this hook; retain their native event
@@ -424,6 +426,9 @@ inline void Observe(int type, const CVector* pos, const CVector* dir) {
         pos = &wheelPosition; dir = &wheelDirection;
     }
     if (!acceptsSource(type, heliDownwash) || !acceptsImpact(type,bulletImpact,chainsawContact)) return;
+    CVector hullDirection;
+    const bool hullLocalAzimuth=boatparticles::redirect(type,caller,dir,hullDirection);
+    if (hullLocalAzimuth) dir=&hullDirection;
     for (int k = 0; k < presetCount; ++k) if (type == specs[k].type && presets[k].mesh) {
         // Reject distant sources before they can consume the fixed source pool.
         if (Scene.m_pCamera) {
@@ -445,7 +450,7 @@ inline void Observe(int type, const CVector* pos, const CVector* dir) {
         }
         const bool terrain = type == 107 || type == 106 || type == 4 || type == 3 || type == 47 || type == 55 || type == 31 || type == 17 || type == 18 || type == 0 || type == 1 || type == 9 || type == 39 || type == 90 || type == 92 || type == 6 || type == 7 || type == 8 || type == 91;
         pool.observe(k, pos->x, pos->y, pos->z, uint32_t(CTimer::m_snTimeInMilliseconds), CTimer::m_FrameCounter,
-            (terrain || type==105 || isFountain(type)) && dir ? dir->x : 0, (terrain || type==105 || isFountain(type)) && dir ? dir->y : 0, (terrain || type==105 || isFountain(type)) && dir ? dir->z : 1);
+            (terrain || type==105 || isFountain(type)) && dir ? dir->x : 0, (terrain || type==105 || isFountain(type)) && dir ? dir->y : 0, (terrain || type==105 || isFountain(type)) && dir ? dir->z : 1, hullLocalAzimuth);
         if (type == 69 && RainBurnActive()) {
             for (auto& e : pool.entries) {
                 if (e.kind == k && e.frame == CTimer::m_FrameCounter &&
@@ -460,15 +465,23 @@ inline void Observe(int type, const CVector* pos, const CVector* dir) {
         break;
     }
 }
+inline void LogCameraTelemetry(uint32_t now, const RwMatrix& camera, const CVector& playerPos) {
+    static DiagnosticLog log(GameLogPath("CameraTelemetry.log"));
+    log.appendFormat("t=%u frame=%u player=(%.3f,%.3f,%.3f) camera=(%.3f,%.3f,%.3f) right=(%.5f,%.5f,%.5f) up=(%.5f,%.5f,%.5f) forward=(%.5f,%.5f,%.5f)\n",
+        now, CTimer::m_FrameCounter, playerPos.x, playerPos.y, playerPos.z,
+        camera.pos.x, camera.pos.y, camera.pos.z, camera.right.x, camera.right.y, camera.right.z,
+        camera.up.x, camera.up.y, camera.up.z, camera.at.x, camera.at.y, camera.at.z);
+}
+
 inline void __cdecl Render() {
     if (!enabled || CTimer::m_UserPause || CTimer::m_CodePause || !BuildAssets()) {
-        pool.clear(); originalRender(); return;
+        pool.clear(); screenlens::Render(originalRender, systems); return;
     }
     // Hide only these lists during drawing; retain the simulation, allocation,
     // return values and caller edits. Restore even on an SEH exception.
     CParticle* saved[presetCount]{};
     for (int k = 0; k < presetCount; ++k) { if (specs[k].type >= 90) continue; saved[k] = systems[specs[k].type].field_90; if (presets[k].mesh && hidesNative(specs[k].type)) systems[specs[k].type].field_90 = nullptr; }
-    __try { originalRender(); }
+    __try { screenlens::Render(originalRender, systems); }
     __finally { for (int k = 0; k < presetCount; ++k) if (specs[k].type < 90) systems[specs[k].type].field_90 = saved[k]; }
     if (lastFrame == CTimer::m_FrameCounter) return;
     lastFrame = CTimer::m_FrameCounter;
@@ -479,16 +492,8 @@ inline void __cdecl Render() {
     if (telemetry && uint32_t(now - telemetryLastMs) >= telemetryIntervalMs) {
         telemetryLastMs = now;
         const auto& camera = *RwFrameGetLTM(frame);
-        const CVector camPos(camera.pos.x, camera.pos.y, camera.pos.z);
         const CVector playerPos = FindPlayerPed() ? FindPlayerPed()->GetPosition() : CVector(0, 0, 0);
-        FILE* f = nullptr;
-        if (!fopen_s(&f, GameLogPath("CameraTelemetry.log"), "a") && f) {
-            fprintf(f, "t=%u frame=%u player=(%.3f,%.3f,%.3f) camera=(%.3f,%.3f,%.3f) right=(%.5f,%.5f,%.5f) up=(%.5f,%.5f,%.5f) forward=(%.5f,%.5f,%.5f)\n",
-                now, CTimer::m_FrameCounter, playerPos.x, playerPos.y, playerPos.z,
-                camPos.x, camPos.y, camPos.z, camera.right.x, camera.right.y, camera.right.z,
-                camera.up.x, camera.up.y, camera.up.z, camera.at.x, camera.at.y, camera.at.z);
-            fclose(f);
-        }
+        LogCameraTelemetry(now, camera, playerPos);
     }
     const auto& camera = RwFrameGetLTM(frame)->pos;
     for(auto& burst:bursts) if(burst.active) {
@@ -597,7 +602,7 @@ inline void __cdecl Render() {
             inst.transform.matrix[2][1]=n.x*rightY-n.y*rightX;
             inst.transform.matrix[0][2]=n.x;inst.transform.matrix[1][2]=n.y;inst.transform.matrix[2][2]=n.z;
         }
-        if (!flash && presets[e.kind].horizontalSpreadDegrees > 0.f) {
+        if (!flash && !e.hullLocalAzimuth && presets[e.kind].horizontalSpreadDegrees > 0.f) {
             // Stable per source slot: widen only world-XY azimuth, without new
             // sources, per-frame jitter, vertical motion or particle count changes.
             const auto yaw = horizontalSpreadRotation(presets[e.kind].horizontalSpreadDegrees,
@@ -630,7 +635,8 @@ inline void __cdecl Render() {
 }
 inline void Install() {
     static bool attempted = false;
-    if (attempted || !LoadEnabled()) return;
+    const bool worldEnabled = LoadEnabled();
+    if (attempted || (!worldEnabled && !screenlens::Requested())) return;
     attempted = true;
     // Verified VC 1.0 Render prologue and particle-table operand. Reject other
     // versions/hooks instead of patching an assumed address or table.
@@ -655,6 +661,9 @@ inline void Install() {
     if (create((void*)0x5608c0, (void*)&Render, (void**)&originalRender) != 0) return;
     installed = enable((void*)0x5608c0) == 0;
     Log(installed ? "CParticle::Render hook installed." : "Render hook enable failed.");
+    Log(boatparticles::Install(mh)?"Boat hull splash context installed: mirrored 80-degree jets.":
+        "Boat hull splash context unavailable; existing native-direction effect retained.");
+    if (!worldEnabled) return;
     fountainSitesVerified=installed;
     for(unsigned i=0;i<5;++i) {
         const auto address=fountainCalls[i];

@@ -8,7 +8,7 @@
 #define private public
 #include "legacy_capture.h"
 #undef private
-#include "legacy_capture.cpp"
+#include "../../source/worldmesh/legacy_capture.cpp"
 #include <iostream>
 #include <cstdlib>
 static unsigned checks=0;

@@ -1,10 +1,10 @@
 #pragma once
-#include "CoreIni.h"
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
 #include <windows.h>
-#include "VcPluginConfigPath.h"
+#include "../../core/CoreIni.h"
+#include "../../core/VcPluginConfigPath.h"
 #include <cstdio>
 #include <cstring>
 #include <cerrno>

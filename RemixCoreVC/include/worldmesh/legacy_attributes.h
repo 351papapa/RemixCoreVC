@@ -1,5 +1,5 @@
 #pragma once
-#include "worldmesh/remix_legacy_surface_v2.h"
+#include "remix_legacy_surface_v2.h"
 #include <cstddef>
 #include <cstdint>
 namespace vcattributes {

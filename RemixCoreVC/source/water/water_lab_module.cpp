@@ -22,6 +22,7 @@
 #include "enums/eVehicleType.h"
 #include <remixapi/bridge_remix_api.h>
 #include "waterlab/GameLogPath.h"
+#include "DiagnosticLog.h"
 #include "WaveField.h"
 #include "OceanWaves.h"
 #include "WaterContact.h"
@@ -363,10 +364,14 @@ private:
 
 
   void log(const char* format,...) {
-    FILE* f=nullptr; WaterLabLogFopenS(&f,logPath,"ab"); if(!f)return;
-    std::fprintf(f,"[%lu] ",GetTickCount());
-    va_list args; va_start(args,format); std::vfprintf(f,format,args); va_end(args);
-    std::fputc('\n',f); std::fclose(f);
+    if (!WaterLabLogEnabled() || !logPath[0]) return;
+    static DiagnosticLog output(logPath);
+    char prefix[32];
+    std::snprintf(prefix, sizeof(prefix), "[%lu] ", GetTickCount());
+    va_list args;
+    va_start(args, format);
+    output.appendV(format, args, prefix, true);
+    va_end(args);
   }
   void initialize() {
     QueryPerformanceFrequency(&performanceFrequency);

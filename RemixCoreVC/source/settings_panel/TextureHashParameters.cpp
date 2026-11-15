@@ -16,12 +16,12 @@ constexpr Caption nameLabel{"TXD 名称", "TXD name"};
 constexpr Caption recordLabel{"记录这个 TXD", "Record this TXD"};
 constexpr Caption manualHelp{"输入 TXD 名称，例如 generic 或 generic.txd，大小写不限。只请求这个 TXD；实时开关关闭时也可使用。",
   "Enter a TXD name, such as generic or generic.txd; case does not matter. Requests only this TXD. Works while real-time recording is off."};
-constexpr Caption outputHelp{"输出：logs/TextureHashVC.csv。哈希直接来自 Remix 运行库；失败条目的 hash 为空，status 说明原因。文件到 16 MiB 后轮换，保留一份 TextureHashVC.previous.csv。",
-  "Output: logs/TextureHashVC.csv. Hashes come directly from the Remix runtime. Failed entries have an empty hash and a status. Files rotate at 16 MiB, keeping TextureHashVC.previous.csv."};
-constexpr Caption counters{"实时成功：%llu；未能记录：%llu；待处理：%u", "Real-time recorded: %llu; unavailable/dropped: %llu; pending: %u"};
-constexpr Caption manualCounters{"请求 #%llu：%s；贴图 %u；成功 %u；不可用 %u", "Request #%llu: %s; textures %u; recorded %u; unavailable %u"};
+constexpr Caption outputHelp{"logs/TextureHashVC.csv 只追加成功取得的新哈希。已有哈希从旧 texture_map.txt 和历史 CSV 载入。失败次数仅在此显示。",
+  "logs/TextureHashVC.csv appends only new hashes from successful queries. Known hashes are loaded from legacy texture_map.txt and existing CSV files. Query failures are counted here."};
+constexpr Caption counters{"实时新增 %llu，已知 %llu，未能取得 %llu，待处理 %u", "Real time: %llu new, %llu known, %llu unavailable/dropped, %u pending"};
+constexpr Caption manualCounters{"请求 #%llu（%s） 贴图 %u，新增 %u，已知 %u，不可用 %u", "Request #%llu (%s): %u textures, %u new, %u known, %u unavailable"};
 constexpr Caption apiWaiting{"等待运行库哈希接口（首次记录时检查）。", "Waiting for the runtime hash interface (checked when recording starts)."};
-constexpr Caption ioFailure{"写入日志失败，请检查游戏 logs 目录权限和剩余磁盘空间。", "Could not write the log. Check the game logs directory permissions and free disk space."};
+constexpr Caption ioFailure{"无法读写哈希记录。请检查旧记录和游戏 logs 目录的权限与剩余磁盘空间。", "Could not read or write the hash records. Check permissions and free disk space."};
 constexpr std::array<Caption,12> statuses{{
   {"尚未请求 TXD。", "No TXD requested."},
   {"请求已排队。", "Request queued."},
@@ -40,7 +40,6 @@ std::array<char,64> name{};
 const char* text(Caption value){return VcPanelUseChinese()?value.zh:value.en;}
 }
 void reset(){name.fill(0);}
-bool resetDefaults(){texturehash::setRealtime(false);reset();return true;}
 const char* glyphs() {
   static const std::string value=[] {
     std::string value;
@@ -59,6 +58,7 @@ void draw() {
   ImGui::TextWrapped("%s",text(realtimeHelp));
   if(!status.hooksReady)ImGui::TextWrapped("%s",text(hookMissing));
   ImGui::Text(text(counters),static_cast<unsigned long long>(status.realtimeWritten),
+    static_cast<unsigned long long>(status.realtimeKnown),
     static_cast<unsigned long long>(status.realtimeDropped),status.pending);
   ImGui::Separator();
   ImGui::BeginDisabled(status.busy);
@@ -77,7 +77,7 @@ void draw() {
   const auto index=static_cast<unsigned>(status.requestState);
   if(index<statuses.size())ImGui::TextWrapped("%s",text(statuses[index]));
   if(status.requestId)ImGui::Text(text(manualCounters),static_cast<unsigned long long>(status.requestId),
-    status.txd,status.found,status.written,status.unavailable);
+    status.txd,status.found,status.written,status.known,status.unavailable);
   if((status.busy || status.realtime) && !status.apiReady)ImGui::TextWrapped("%s",text(apiWaiting));
   if(status.ioError)ImGui::TextWrapped("%s",text(ioFailure));
   ImGui::Separator();

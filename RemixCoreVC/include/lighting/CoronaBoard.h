@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <cstddef>
 
 // ============================================================
 // CoronaBoard -- restore the city's 2DFX lamp coronas as world-space im3d
@@ -119,5 +120,6 @@ void Render(bool drawBoards);
 
 // Whether the feature is enabled by config.
 bool Enabled();
+void CoreStatus(char* buffer, size_t capacity);
 
 } // namespace coronaboard

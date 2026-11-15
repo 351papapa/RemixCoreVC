@@ -23,6 +23,19 @@ inline bool invertAffine(const float* in, float* out) {
     for (int i=0;i<3;++i) out[12+i]=-(in[12]*out[i]+in[13]*out[4+i]+in[14]*out[8+i]);
     return true;
 }
+// VC's RenderWare view matrix maps camera X/Y into raster coordinates:
+// (0.5 * depth - x / (2 * viewWindow.x),
+//  0.5 * depth - z / (2 * viewWindow.y), depth).
+// Undo that mapping before using GTA's forward-Y frustum planes.
+inline void decodeRenderWareView(const float* in,float wx,float wy,float* out) {
+    for (int row=0;row<4;++row) {
+        const float x=in[row*4],y=in[row*4+1],depth=in[row*4+2];
+        out[row*4]=(depth-2.f*x)*wx;
+        out[row*4+1]=depth;
+        out[row*4+2]=(depth-2.f*y)*wy;
+        out[row*4+3]=row==3 ? 1.f : 0.f;
+    }
+}
 inline bool resolveOrigin(Camera& cam) {
     const float* m=cam.matrix;
     const Vec a={m[0],m[1],m[2]},b={m[4],m[5],m[6]},c={m[8],m[9],m[10]};

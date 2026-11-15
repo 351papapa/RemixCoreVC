@@ -1,6 +1,7 @@
 #include "CoreBisection.h"
 #include <string>
 #include "GameLogPath.h"
+#include "ModuleLogSwitch.h"
 /**
  * @file Main.cpp
  * @brief This file implements the advanced vehicle lights system for GTA VC using Plugin-SDK.
@@ -17,6 +18,7 @@
 #include "game_vc/CCamera.h"
 #include "game_vc/CDraw.h"
 #include "game_vc/CCoronas.h"
+#include "native_corona_view.h"
 #include "game_vc/CPools.h"
 #include "game_vc/CScene.h"
 #include "game_vc/cHandlingDataMgr.h"
@@ -62,7 +64,10 @@
 
 // XXH3-64：计算上传纹理的 Remix 哈希（与 fork d3d9_common_texture.cpp 一致）
 #include "xxhash.h"
+#include "screen_lens_drops.h"
 #include "engine_particles.h"
+
+void CoreReloadScreenDrops() { screenlens::Reload(); }
 #include "wall_blood.h"
 #include "particle_contacts.h"
 #include "migrated_effects.h"
@@ -629,6 +634,37 @@ static void Exhaust1_AttachPlate(CVehicle* v, VehicleLightData& d,
         d.exhaust1PlateClump = v->m_pRwClump;
     }
 
+    // The model loader flattens the native damage parts. Lamp anchors are
+    // authored under the chassis and restored once the vehicle clump exists.
+    static void AttachAuthoredLampParts(RpClump* clump) {
+        if (!clump) return;
+        struct Part { const char* anchor; const char* name; RwFrame* parked; RwFrame* live; };
+        Part parts[] = {
+            { "lamp_wlf", "wing_lf_dummy" }, { "lamp_wrf", "wing_rf_dummy" },
+            { "lamp_bfront", "bump_front_dummy" }, { "lamp_brear", "bump_rear_dummy" },
+            { "lamp_boot", "boot_dummy" },
+        };
+        auto scan = [&](auto&& self, RwFrame* frame) -> void {
+            const char* name = GetFrameNodeName(frame);
+            if (name) {
+                for (auto& part : parts) {
+                    if (std::strcmp(name, part.anchor) == 0) part.parked = frame;
+                    if (std::strcmp(name, part.name) == 0) part.live = frame;
+                }
+            }
+            for (auto child = frame->child; child; child = child->next) self(self, child);
+        };
+        if (auto root = RpClumpGetFrame(clump)) scan(scan, root);
+        for (const auto& part : parts) {
+            if (!part.parked || !part.live || !RwFrameGetParent(part.parked) ||
+                RwFrameGetParent(part.parked) == part.live) continue;
+            RwFrameRemoveChild(part.parked);
+            RwMatrixSetIdentity(RwFrameGetMatrix(part.parked));
+            RwFrameAddChild(part.live, part.parked);
+            RwFrameUpdateObjects(part.parked);
+        }
+    }
+
     static void CollectVehicleLightData(CVehicle* v, VehicleLightData& d) {
         const bool preserveControls=d.lightsInitialized && d.initializedRwClump==v->m_pRwClump &&
             d.initializedModelIndex==v->m_nModelIndex;
@@ -638,6 +674,7 @@ static void Exhaust1_AttachPlate(CVehicle* v, VehicleLightData& d,
         d.privateLightGeometry.clear();
         vehmaterial::Scope materialScope(d.privateLightGeometry);
         mvlclient::Prepare(v);
+        AttachAuthoredLampParts(v->m_pRwClump);
         d.lightsInitialized = false;
         d.initializedRwClump = nullptr;
         d.initializedModelIndex = -1;
@@ -915,6 +952,7 @@ static void Exhaust1_AttachPlate(CVehicle* v, VehicleLightData& d,
         d.userFrontOn = false;
         d.userFrontOff = false;
         d.userFogOn = false;
+        d.userFogOff = false;
         d.blinkMode = VehicleLightData::BlinkMode::Off;
         }
 
@@ -1589,8 +1627,7 @@ static void PublishWetnessNoRainZones() {
         char message[128];
         sprintf_s(message, "[VehLightsRTX] Published %u wetness no-rain zones\n", included);
         OutputDebugStringA(message);
-        FILE* log = nullptr;
-        if (fopen_s(&log, GameLogPath("WetnessZones.log"), "a") == 0 && log) {
+        if (FILE* log = modulelog::open<modulelog::Environment>("WetnessZones.log", "a")) {
             fputs(message, log);
             fclose(log);
         }
@@ -2028,20 +2065,15 @@ static void Explosion_Render() {
 // 优点：不 patch 任何函数头，与 RTXLights.asi 对 0x542490/0x5427A0 的 MinHook 不冲突。
 static void Explosion_PurgeVanillaCoronas() {
     if (!g_explosionEnabled || g_activeExplosions.empty()) return;
-    struct VC_RegCorona {
-        CVector coors;      // 0x00
-        uint32_t id;        // 0x0C
-        uint32_t lastLOS;   // 0x10
-        RwTexture* texture; // 0x14
-    };
-    VC_RegCorona* arr = (VC_RegCorona*)0x815128;
+    // The native entries are 0x68 bytes, not the 0x18-byte prefix.
+    auto* arr = reinterpret_cast<VCRegisteredCoronaView*>(0x815128);
     for (int i = 0; i < 56; i++) {
-        VC_RegCorona& c = arr[i];
+        VCRegisteredCoronaView& c = arr[i];
         if (c.id == 0) continue;
         if (c.texture != gpCoronaTexture[0] && c.texture != gpCoronaTexture[7]) continue;
         if (!Explosion_NearActive(c.coors, 16.0f)) continue;
         c.id = 0;                                    // Render 跳过该条目
-        *(volatile uint8_t*)((uintptr_t)&c + 0x30) = 0; // fadeAlpha 归零
+        c.fadeAlpha = 0;                             // Native offset 0x30
     }
 }
 
@@ -2112,6 +2144,7 @@ static CParticle* __cdecl HookedAddParticle(
     int type, const CVector* posn, const CVector* dir, CEntity* entity, float size,
     const RwRGBA* color, int rs, int rot, int sf, int life)
 {
+    const uintptr_t particleCaller = reinterpret_cast<uintptr_t>(_ReturnAddress());
     if (posn && Explosion_IsVehParticleType(type) && Explosion_NearActive(*posn, 10.0f))
         return nullptr;   // 屏蔽原版爆炸火球/烟雾粒子
 
@@ -2119,7 +2152,7 @@ static CParticle* __cdecl HookedAddParticle(
     // GPU emission has its own distance and capacity limits; a full native pool
     // must not suppress the replacement effect. Preserve the original return.
     contactfx::ObserveNative(type, posn);
-    engineparticles::Observe(type, posn, dir);
+    engineparticles::Observe(type, posn, dir, reinterpret_cast<uintptr_t>(_ReturnAddress()));
     if (posn && type == 69 && engineparticles::wheelContext) engineparticles::RememberBurnout(*posn);
     if(engineparticles::fountainSitesVerified) {
         const int fountain=engineparticles::fountainType(type,reinterpret_cast<uintptr_t>(_ReturnAddress()));
@@ -2131,6 +2164,7 @@ static CParticle* __cdecl HookedAddParticle(
     // MinHook 路径：直接调跳板原函数，零额外开销
     if (fpAddParticleOrig) {
         CParticle* result = fpAddParticleOrig(type, posn, dir, entity, size, color, rs, rot, sf, life);
+        boatdrops::Observe(type, particleCaller, posn, size, result);
         return result;
     }
 
@@ -2143,6 +2177,7 @@ static CParticle* __cdecl HookedAddParticle(
         VirtualProtect((void*)ADDR_ADDPARTICLE, 5, oldProt, &oldProt);
     }
     CParticle* ret = ((AddParticle_t)ADDR_ADDPARTICLE)(type, posn, dir, entity, size, color, rs, rot, sf, life);
+    boatdrops::Observe(type, particleCaller, posn, size, ret);
     {
         DWORD oldProt;
         if (!VirtualProtect((void*)ADDR_ADDPARTICLE, 5, PAGE_EXECUTE_READWRITE, &oldProt))
@@ -2321,12 +2356,16 @@ public:
             // Corona type filtering is dispatched by RTXLights
             // ★ 安装爆炸特效替换 hook（首帧或重试）
             InstallExplosionHooks();
+            screenlens::Poll();
             if (engineparticles::LoadEnabled()) {
                 // Require the existing real trampoline before suppressing native
                 // particle rendering. Do not add a second AddParticle detour.
                 InstallParticleHook();
                 if (fpAddParticleOrig) { engineparticles::Install(); tiresparks::Install(); }
                 engineparticles::ProbeNativeEvents();
+            } else if (screenlens::Requested()) {
+                // Screen snapshots only need the verified Render hook, not a second spawn hook.
+                engineparticles::Install();
             }
             // ★ 兜底清理爆炸 corona（不冲突、不依赖 hook 顺序）
             Explosion_PurgeVanillaCoronas();
@@ -2578,8 +2617,12 @@ public:
             ApplyPartStateVisibility(v, d);
             mvlclient::Visibility(v);
             const bool isBike = vehflags::IsBikeLightVehicleSafe(v);   // ★ lambda 顶层, 前后都可用
+            // Flyable helicopters may share CAutomobile. They keep the manual
+            // headlight control but have no road-vehicle rear lights or indicators.
+            const bool roadLamps = !(VehicleHandlingFlagsSafe(v) & VEHICLE_FLAGS_IS_HELI);
             bool isBlownUp = vehflags::IsVehicleBlownUp(v);
             bool autoFrontOnRaw = ShouldFrontLightsBeOn(*v);
+            const bool isFoggy = vehflags::IsFoggyWeather();
 
             CPed* playerPed = FindPlayerPed();
             if (v->m_pDriver && v->m_pDriver == playerPed
@@ -2601,23 +2644,26 @@ public:
                     }
                 }
 
-                if (KeyPressedOnce('Z')) {
+                if (KeyPressedOnce('Z') && roadLamps) {
                     d.blinkMode = (d.blinkMode == VehicleLightData::BlinkMode::Left)
                         ? VehicleLightData::BlinkMode::Off
                         : VehicleLightData::BlinkMode::Left;
                 }
-                if (KeyPressedOnce('C')) {
+                if (KeyPressedOnce('C') && roadLamps) {
                     d.blinkMode = (d.blinkMode == VehicleLightData::BlinkMode::Right)
                         ? VehicleLightData::BlinkMode::Off
                         : VehicleLightData::BlinkMode::Right;
                 }
-                if (KeyPressedOnce('X')) {
+                if (KeyPressedOnce('X') && roadLamps) {
                     d.blinkMode = (d.blinkMode == VehicleLightData::BlinkMode::Hazard)
                         ? VehicleLightData::BlinkMode::Off
                         : VehicleLightData::BlinkMode::Hazard;
                 }
-                if (KeyPressedOnce('G')) {
-                    d.userFogOn = !d.userFogOn;
+                // Consume the key edge even while the engine is off; keep the last manual choice.
+                if (KeyPressedOnce('G') && v->bEngineOn && !isBlownUp) {
+                    const bool fogOn = (isFoggy && !d.userFogOff) || d.userFogOn;
+                    d.userFogOn = !fogOn;
+                    d.userFogOff = fogOn;
                 }
 
                 // ★ 逗号键(,): 一键开关警笛 —— 双击喇叭在部分帧率下很难触发
@@ -2630,8 +2676,8 @@ public:
             bool autoFrontOn = autoFrontOnRaw;
             bool baseFrontOn = ((autoFrontOn && !d.userFrontOff) || d.userFrontOn) && !isBlownUp;
 
-            bool isFoggy = vehflags::IsFoggyWeather();
-            bool baseFogOn = (isFoggy || d.userFogOn) && !isBlownUp;
+            bool baseFogOn = v->bEngineOn && !isBlownUp
+                && ((isFoggy && !d.userFogOff) || d.userFogOn);
 
             bool isNight = vehflags::IsCarplateLitTime();
             if (d.puplightsHas && isNight && !d.lastAutoFrontOnRaw && autoFrontOnRaw)
@@ -2674,17 +2720,17 @@ public:
 
             d.lastAutoFrontOnRaw = autoFrontOnRaw;
             d.lastBaseFrontOn = baseFrontOn;
-            bool baseTailOn = autoFrontOn && !isBlownUp;
+            bool baseTailOn = roadLamps && autoFrontOn && !isBlownUp;
 
             float spd = std::abs(v->m_vecMoveSpeed.x) + std::abs(v->m_vecMoveSpeed.y);
             bool  moving = (spd > 0.1f);
-            bool  brakeByPhysics = ShouldBrakeLightsBeOn(*v) && moving;
+            bool  brakeByPhysics = roadLamps && ShouldBrakeLightsBeOn(*v) && moving;
             bool  brakeOn = brakeByPhysics;
-            if (v->m_pDriver && v->m_pDriver == FindPlayerPed()
+            if (roadLamps && v->m_pDriver && v->m_pDriver == FindPlayerPed()
                 && FindPlayerPed()->m_ePedState == PEDSTATE_DRIVING) {
                 if (IsPlayerSWPressed()) brakeOn = true;
             }
-            bool  revOn = ShouldReversingLightsBeOn(*v);
+            bool  revOn = roadLamps && ShouldReversingLightsBeOn(*v);
             float cameraLOD = TheCamera.m_fLODDistMultiplier;
 
             const CRGBA white{ 255,255,255,128 };
@@ -2693,7 +2739,7 @@ public:
             const CRGBA amber{ 255,200,20,128 };
 
 
-            const bool alarmActive = vehflags::IsVehicleAlarmActive(*v); // ���������� m_nAlarmState @ 0x1A4
+            const bool alarmActive = roadLamps && vehflags::IsVehicleAlarmActive(*v); // ���������� m_nAlarmState @ 0x1A4
             const bool alarmBlinkOn = alarmActive && vehflags::AlarmBlinkGateOn();
             // Unlike an additive OR, the alarm dark phase must override normal
             // head/tail lights exactly as headTexOn/tailTexOn do below.
@@ -2711,7 +2757,7 @@ public:
             }
 
             bool indicL = false, indicR = false, indicLR = false, indicRR = false;
-            const bool blinkGate = (CTimer::m_snTimeInMilliseconds % 1000) < 500;
+            const bool blinkGate = roadLamps && (CTimer::m_snTimeInMilliseconds % 1000) < 500;
 
             if (!isBlownUp && blinkGate) {
                 if (d.blinkMode == VehicleLightData::BlinkMode::Left) {
@@ -2729,6 +2775,19 @@ public:
                 }
                 if (d.dIndicatorsR && (indicLR || indicRR)) {
                     DrawIndicatorsFromDummy(v, d.dIndicatorsR, 3810, 3812, indicLR, indicRR, cameraLOD, LightDummyType::RearIndicator);
+                }
+            }
+
+            if (!roadLamps) {
+                // Record the first manual beam activation for diagnostics.
+                static bool loggedHeliHeadlamp = false;
+                if (baseFrontOn && d.userFrontOn && !loggedHeliHeadlamp) {
+                    if (FILE* log = PluginLogFopen(GameLogPath("VehLightsDebug.txt"), "a")) {
+                        fprintf(log, "[VehLights] Helicopter %d manual front lamp on (headlight position=%d, rear roles disabled)\n",
+                            v->m_nModelIndex, int(d.hasVanillaHeadlightPos || !d.headlightPositions.empty()));
+                        fclose(log);
+                    }
+                    loggedHeliHeadlamp = true;
                 }
             }
 
@@ -2762,11 +2821,11 @@ public:
                 };
 
             if (d.texSwitchEnabled) {
-                const bool brakeTexOn = brakeOn || ShouldBrakeLightsBeOn(*v);
+                const bool brakeTexOn = brakeOn || (roadLamps && ShouldBrakeLightsBeOn(*v));
                 // ★ 白天刹车灯兜底: 无刹车灯 dummy 且无刹车灯网格, 但有尾灯网格时,
                 //   用尾灯网格代替刹车灯做贴图切换(夜晚尾灯已亮, 不启用)
                 const bool brakeTexFallback = !isNight
-                    && !d.dBrakelights && !d.dBrakelightsM
+                    && (v->m_nModelIndex == 219 || (!d.dBrakelights && !d.dBrakelightsM))
                     && d.brakesL.empty() && d.brakesM.empty() && d.brakesR.empty()
                     && (!d.taillightsL.empty() || !d.taillightsR.empty()
                         || !d.taillights2L.empty() || !d.taillights2M.empty()
@@ -2949,15 +3008,27 @@ public:
             // ★ engineon 节点(engineon / engineon<数字>):
             //   引擎开 && 未爆炸 && (未绑定部件 或 部件未掉落) → 常亮 lightson
             //   否则 → lights(引擎关闭/损毁/部件掉落)
-            // The TAXI mission thread, not the manual taxi-light switch, owns this light.
+            // Resolve the selected extra on first render, after native vehicle construction.
+            if (!d.taxiExtrasResolved && (v->m_nModelIndex == 168 || v->m_nModelIndex == 188)) {
+                RpClumpForAllAtomics(cl, vehlight::CollectNativeTaxiExtra, &d);
+                d.taxiExtrasResolved = true;
+            }
+            // The lights follow the native taxi mission script.
             if(!d.taxiLightFrames.empty()){
                 const bool lit=!isBlownUp && vehtaxi::ActiveFor(v);
                 unsigned taxiIndex=0;
-                for(auto f:d.taxiLightFrames){
-                    const bool active=NodeDamageAllows(v,f) && CarplateFrameAllowsLight(v,f);
-                    vehlight::ApplyTex(v,f,lit && active);
+                for(const auto& node:d.taxiLightFrames){
+                    auto* f = node.frame;
+                    const bool rendered=node.sign ? (RpAtomicGetFlags(node.sign)&rpATOMICRENDER)!=0
+                                                   : CarplateFrameAllowsLight(v,f);
+                    const bool active=rendered && NodeDamageAllows(v,f);
+                    vehlight::ApplyTaxiTex(v,node,lit && active);
                     if(f && lit && active){
                         CVector p=lightSpace.FramePosition(f);
+                        if (node.sign) {
+                            const auto* sphere = RpAtomicGetWorldBoundingSphere(node.sign);
+                            if (sphere) p = CVector(sphere->center.x, sphere->center.y, sphere->center.z);
+                        }
                         vehremix::DrawSphereLight(v,57000u+taxiIndex,p.x,p.y,p.z,
                             255.f,255.f,128.f,255.f,vehremix::s_taxiRadiance,
                             vehremix::s_taxiRadius,vehremix::s_taxiVolumetric);
@@ -3322,7 +3393,7 @@ public:
             }
 
             // Brakelight sphere lights
-            if (!isBlownUp) {
+            if (roadLamps && !isBlownUp) {
                 if (d.dBrakelights)
                     DrawSphereMirrored(d.dBrakelights, 5120u,
                         (brakeOn?255.f:0.f), (brakeOn?40.f:0.f), (brakeOn?40.f:0.f),
@@ -3359,7 +3430,7 @@ public:
             }
 
             // Reversing light sphere lights
-            if (!isBlownUp && !isBike) {
+            if (roadLamps && !isBlownUp && !isBike) {
                 if (d.dReversing) {
                     DrawSphereMirrored(d.dReversing, 5130u,
                         (revOn?255.f:0.f), (revOn?255.f:0.f), (revOn?255.f:0.f),

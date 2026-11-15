@@ -1,10 +1,11 @@
-#include "nocull/GameLogPath.h"
-#include "CoreIni.h"
+#include "GameLogPath.h"
 #include "CPools.h"
+#include "CClock.h"
 #include "CMenuManager.h"
 #include "CStreaming.h"
 #include "CTimer.h"
 #include "CWorld.h"
+#include "plugin.h"
 #ifdef REMIXCORE_EMBEDDED
 #include "NoCullModule.h"
 #endif
@@ -18,6 +19,7 @@
 #include <math.h>
 #include <float.h>
 #include <algorithm>
+#include "ConfigIni.h"
 
 static HANDLE logFile = INVALID_HANDLE_VALUE;
 static float radiusSq = 300.0f * 300.0f, scanRadius = 300.0f;
@@ -44,6 +46,20 @@ static unsigned scanFrames, scanCandidates, forcedVisibility, bypassedOcclusion;
 static unsigned verdicts[4];
 static float maxVisibleSq, maxRequestSq;
 static float nearScanRadius = 350.0f;
+static bool airborneTrimSupplemental;
+static constexpr float kAirborneEnterHeight = 75.0f, kAirborneExitHeight = 60.0f;
+static constexpr float kNearSurfaceHeight = 12.0f, kLowerGroundProbeDrop = 60.0f;
+static constexpr float kLateralGroundProbeDistance = 72.0f, kLateralGroundTolerance = 12.0f;
+struct AerialView {
+    float sampleX, sampleY, sampleZ, groundZ, height;
+    DWORD sampleTime;
+    const char* groundSource;
+    bool sampled, active;
+};
+static AerialView aerialView{};
+static unsigned aerialProbeCount, aerialProbeMisses, aerialTrimmedScans, supplementalVisible;
+static LONGLONG aerialLongestProbe;
+static float effectiveSupplementalScanRadius;
 static unsigned budgetDenied;
 static unsigned bigVerdicts[4], seabedSeen, seabedVisible, seabedReady;
 static float maxBigVisibleSq;
@@ -222,7 +238,7 @@ static std::string configPath() {
 }
 static float readRadius(const char* ini, const char* key, float fallback) {
     char b[64], *end;
-    coreini::readStringA("Culling", key, "", b, sizeof(b), ini);
+    nocull_ini::readStringA("Culling", key, "", b, sizeof(b), ini);
     if (!b[0]) return fallback;
     double v = strtod(b, &end);
     while (*end == ' ' || *end == '\t') ++end;
@@ -248,36 +264,226 @@ static bool cutsceneHdEntity(void* ent) {
 }
 #include "NativeFront.h"
 #include "WideFrustum.h"
+
+static bool airborneSupplementalTrimmed() {
+    return aerialView.active && *(const int*)0x978810 == 0 && !*(const unsigned char*)0xA10B63;
+}
+
+static bool queryAerialGround(float x, float y, float z, float& groundZ) {
+    bool found = false;
+    groundZ = CWorld::FindGroundZFor3DCoord(x, y, z, &found);
+    return found && _finite(groundZ) && groundZ <= z;
+}
+
+static bool aerialWorldBounds(float x, float y) {
+    return x > -2399.0f && x < 1599.0f && y > -1999.0f && y < 1999.0f;
+}
+
+static bool queryAerialWater(float x, float y, float z, float& waterZ) {
+    // Same VC no-waves water query used by the stock traffic bridge.
+    const auto queryWater = (bool(__cdecl*)(float,float,float,float*))0x5C2BE0;
+    waterZ = FLT_MAX;
+    return queryWater(x, y, z, &waterZ) && _finite(waterZ) && waterZ <= z;
+}
+
+static bool queryGroundAroundRoof(float x, float y, float z, float maxGroundZ, float& groundZ) {
+    constexpr float d = kLateralGroundProbeDistance;
+    constexpr float offsets[4][2] = {{d, 0}, {-d, 0}, {0, d}, {0, -d}};
+    float nearby[4];
+    unsigned count = 0;
+    bool matched = false;
+    for (const auto& offset : offsets) {
+        const float probeX = x + offset[0], probeY = y + offset[1];
+        if (!aerialWorldBounds(probeX, probeY)) continue;
+        float probeZ;
+        if ((!queryAerialGround(probeX, probeY, z, probeZ) &&
+             !queryAerialWater(probeX, probeY, z, probeZ)) || probeZ > maxGroundZ) continue;
+        for (unsigned i = 0; i < count; ++i) {
+            if (fabsf(probeZ - nearby[i]) > kLateralGroundTolerance) continue;
+            const float higherGroundZ = (std::max)(probeZ, nearby[i]);
+            if (!matched || higherGroundZ > groundZ) groundZ = higherGroundZ;
+            matched = true;
+        }
+        nearby[count++] = probeZ;
+    }
+    return matched;
+}
+
+// Run between native game processing and rendering. Ground collision queries
+// use world scan codes, so they cannot run inside the renderer's sector scan.
+static void sampleAerialView() {
+    if (!masterEnabled || !nativeFrontEnabled || !airborneTrimSupplemental ||
+        *(const int*)0x978810 != 0 || *(const unsigned char*)0xA10B63 ||
+        FrontEndMenuManager.m_bGameNotLoaded || CTimer::m_UserPause || CTimer::m_CodePause ||
+        !CWorld::Players || !CWorld::Players[0].m_pPed || CStreaming::ms_bLoadingBigModel) {
+        aerialView = {};
+        return;
+    }
+    const float* camera = (const float*)0x7E46B8;
+    const float x = camera[0], y = camera[1], z = camera[2];
+    if (!aerialWorldBounds(x, y) || !_finite(z)) {
+        aerialView = {};
+        return;
+    }
+    const DWORD now = GetTickCount();
+    const float dx = x - aerialView.sampleX, dy = y - aerialView.sampleY;
+    if (!aerialView.sampled || now - aerialView.sampleTime >= 200 ||
+        dx * dx + dy * dy >= 16.0f * 16.0f || fabsf(z - aerialView.sampleZ) >= 24.0f) {
+        LARGE_INTEGER start{}, end{};
+        const bool measure = diagnostics && logFile != INVALID_HANDLE_VALUE;
+        if (measure) QueryPerformanceCounter(&start);
+        float groundZ;
+        const char* source = queryAerialGround(x, y, z, groundZ) ? "surface" : nullptr;
+        // The first hit may be a nearby roof. Accept a lower reference only
+        // when Vice City confirms a real surface below the probe origin.
+        if (z >= kLowerGroundProbeDrop && (!source || z - groundZ <= kNearSurfaceHeight)) {
+            const float lowerOrigin = z - kLowerGroundProbeDrop;
+            float lowerZ;
+            if (source && queryAerialGround(x, y, lowerOrigin, lowerZ)) {
+                groundZ = lowerZ;
+                source = "lower";
+            } else if (queryAerialWater(x, y, z, lowerZ) && lowerZ <= lowerOrigin) {
+                groundZ = lowerZ;
+                source = "water";
+            } else if (source && queryGroundAroundRoof(x, y, z, lowerOrigin, lowerZ)) {
+                groundZ = lowerZ;
+                source = "lateral";
+            }
+        }
+        if (measure) {
+            QueryPerformanceCounter(&end);
+            aerialLongestProbe = (std::max)(aerialLongestProbe, end.QuadPart - start.QuadPart);
+            ++aerialProbeCount;
+        }
+        aerialView.sampleX = x;
+        aerialView.sampleY = y;
+        aerialView.sampleZ = z;
+        aerialView.sampleTime = now;
+        aerialView.sampled = true;
+        aerialView.groundSource = source;
+        aerialView.groundZ = source ? groundZ : 0.0f;
+        if (measure && !source) ++aerialProbeMisses;
+    }
+    aerialView.height = aerialView.groundSource ? z - aerialView.groundZ : 0.0f;
+    aerialView.active = aerialView.groundSource &&
+        aerialView.height >= (aerialView.active ? kAirborneExitHeight : kAirborneEnterHeight);
+}
+
+static bool supplementalBuildingFrustum(void* ent) {
+    return !airborneSupplementalTrimmed() && widerBuildingFrustum(ent);
+}
+// Startup LOD recovery is consulted by the visibility wrappers below, which
+// are the final gate before a draw call. Defined together with its state.
+static bool startupLodFailOpen(void* ent);
+static void recoveryLog(const char* event,unsigned id,int txd,unsigned state,unsigned flags,DWORD elapsed);
 static float reflectionRadius=1000.0f;
-static bool reflectionKeep(void* ent) {
-    if(!nativeFrontEnabled || nativeFrontDepth)return false;
+static constexpr float maxSkylineLodRadius=3000.0f;
+static float skylineLodRadius=0.0f;
+
+static const char* skylineLodName(unsigned id) {
+    // Tall exterior meshes checked against the installed IDEs and stock DFFs.
+    // Check the name as well as the ID so a reused model slot stays native.
+    switch(id) {
+    case 982:  return "LODtower";
+    case 1328: return "LODoastsky2";
+    case 1751: return "LODntoon_top07";
+    case 1772: return "LODntoon23";
+    case 1898: return "LODntoon39";
+    case 1922: return "LODntoon55";
+    case 1933: return "LODntoon22";
+    case 1934: return "LODntoon56";
+    case 1946: return "LODntoon_top10";
+    case 1947: return "LODbuild01";
+    case 2863: return "LODbuildws06";
+    case 2867: return "LODbuildws17";
+    case 2905: return "LODbuildws14";
+    case 3386: return "LODhnewsky2";
+    case 3388: return "LODhnewsky1";
+    case 3430: return "LODbuildws19";
+    case 3479: return "LODhnewsky3";
+    case 3589: return "LODbighotel_nt";
+    case 3733: return "LODchariot";
+    case 3784: return "LODbighotel_dy";
+    case 3880: return "LODldingsite2";
+    case 4053: return "LOD_hotel02";
+    case 4056: return "LOD_hotel03";
+    case 4066: return "LOD_hotel05";
+    case 4222: return "LODotel01";
+    case 4223: return "LODotel02";
+    case 4228: return "LODavehotel";
+    default: return nullptr;
+    }
+}
+
+static const unsigned char* exteriorBigLodModel(void* ent, unsigned id) {
     unsigned type=*((unsigned char*)ent+0x50)&7;
-    if(type!=1 && type!=5)return false;
-    unsigned id=*(unsigned short*)((char*)ent+0x5C);
+    if(type!=1 && type!=5)return nullptr;
     void** table=*(void***)0x40B824;int count=*(int*)0x40B818;
-    if(!table || count<=0 || count>65536 || id>=(unsigned)count)return false;
-    unsigned char* mi=(unsigned char*)table[id];if(!mi)return false;
+    if(!table || count<=0 || count>65536 || id>=(unsigned)count)return nullptr;
+    const auto* mi=static_cast<const unsigned char*>(table[id]);
+    if(!mi)return nullptr;
     unsigned mt=mi[0x19];
-    return (mt==1 || mt==3) && (*(unsigned short*)(mi+0x42)&0x10)
-        && entityDistanceSq(ent)<=reflectionRadius*reflectionRadius;
+    return (mt==1 || mt==3) && (*reinterpret_cast<const unsigned short*>(mi+0x42)&0x10) ? mi : nullptr;
+}
+
+static bool skylineLodMatches(const unsigned char* mi, const char* name) {
+    // CBaseModelInfo::m_szName has 21 bytes at offset 0x04 in VC 1.0 EN.
+    return mi && name && _strnicmp(reinterpret_cast<const char*>(mi+0x04),name,21)==0;
+}
+
+static bool skylineShadowCanReachView(void* ent, float distanceSq) {
+    if(skylineLodRadius<=0.0f || distanceSq>skylineLodRadius*skylineLodRadius)return false;
+    const unsigned minute=CClock::ms_nGameClockHours*60u+CClock::ms_nGameClockMinutes;
+    static unsigned lastMinute=~0u;
+    static float east, horizontalSq;
+    static bool lowSun;
+    if(minute!=lastMinute) {
+        lastMinute=minute;
+        // Same native time-cycle orbit as the VC sun bridge.
+        const float angle=minute*(6.28318530718f/1440.0f);
+        east=sinf(angle);
+        horizontalSq=1.0f+east*east;
+        const float height=0.2f-cosf(angle);
+        lowSun=height>0.0f && height*height<0.0935f*horizontalSq;
+    }
+    if(!lowSun)return false;
+    const auto* p=reinterpret_cast<const float*>(static_cast<const char*>(ent)+0x34);
+    const float dx=p[0]-*reinterpret_cast<const float*>(0x7E46B8);
+    const float dy=p[1]-*reinterpret_cast<const float*>(0x7E46BC);
+    // Keep casters toward the low sun whose shadow corridor intersects the nearby scene.
+    const float lateral=dx-east*dy;
+    constexpr float receiverRadius=450.0f;
+    return dx*east+dy>0.0f && lateral*lateral<receiverRadius*receiverRadius*horizontalSq;
+}
+
+static bool keepBigLod(void* ent) {
+    if(!nativeFrontEnabled || nativeFrontDepth)return false;
+    const unsigned type=*((const unsigned char*)ent+0x50)&7;
+    if(type!=1 && type!=5)return false;
+    const float distanceSq=entityDistanceSq(ent);
+    const bool reflection=distanceSq<=reflectionRadius*reflectionRadius;
+    const unsigned id=*(unsigned short*)((char*)ent+0x5C);
+    if(reflection)return exteriorBigLodModel(ent,id)!=nullptr;
+    const char* name=skylineLodName(id);
+    return name && skylineShadowCanReachView(ent,distanceSq) && skylineLodMatches(exteriorBigLodModel(ent,id),name);
 }
 static bool nativeFrontEntity(void* ent) {
     if(!nativeFrontEnabled)return false;
     // Use the original sphere/frustum query without modifying the camera.
-    return ((bool(__thiscall*)(void*))originalSimple)(ent) || widerBuildingFrustum(ent);
+    return ((bool(__thiscall*)(void*))originalSimple)(ent) || supplementalBuildingFrustum(ent);
 }
 static bool ringMarkedVegetationEntity(void* ent);
 namespace buildingocc { static bool allow(void* ent); }
 static int __cdecl forceVisible(void* ent) {
-    if(nativeFrontDepth)return widerBuildingFrustum(ent);
+    if(nativeFrontDepth)return supplementalBuildingFrustum(ent);
     if(nativeFrontEnabled) {
         // Preserve the native result first. The wide frustum only adds rear /
         // side candidates; it must not hide a native-visible object while the
         // custom camera matrices are still initialising after a save load.
         const bool nativeVisible=nativeFrontEntity(ent);
-        const bool reflection=reflectionKeep(ent);
-        bool visible=nativeVisible || reflection ||
-            (ringEnabled && entityDistanceSq(ent)<=ringRadiusSq) || cutsceneHdEntity(ent);
+        bool visible=nativeVisible || keepBigLod(ent) ||
+            (ringEnabled && entityDistanceSq(ent)<=ringRadiusSq) || cutsceneHdEntity(ent) ||
+            startupLodFailOpen(ent);
         // Apply the fail-open building ray gate to every eligible static building
         // and dummy. The gate itself rejects vehicles, peds, and non-building
         // model types; limiting the call to VegetationIPL markers left ordinary
@@ -292,14 +498,164 @@ static int __cdecl forceVisible(void* ent) {
 }
 static int __cdecl bypassOcclusion(void* ent) {
     if(nativeFrontDepth)return 0;
-    if(reflectionKeep(ent)){++bypassedOcclusion;return 1;}
-    int bypass = skipOcclusion && entityDistanceSq(ent) < radiusSq;
+    if(keepBigLod(ent)){++bypassedOcclusion;return 1;}
+    int bypass = (skipOcclusion && entityDistanceSq(ent) < radiusSq) || startupLodFailOpen(ent);
     if (bypass) ++bypassedOcclusion;
     return bypass;
 }
 #include "ring_model_policy.h"
 #include "FadingLodGuard.h"
 #include "BuildingOcclusion.h"
+
+// ---- Startup LOD visibility recovery -------------------------------------
+// CStreaming finishes the boosted models asynchronously: CreateRwObject runs
+// in the CStreaming::Update hook, often AFTER this frame's sector scan already
+// rejected the entity. CRenderer rebuilds ms_aVisibleEntityPtrs from the
+// CURRENT +0x4C state every frame and de-duplicates with the per-frame scan
+// code (+0x58); the big-building list only re-evaluates on its 4-frame
+// rotation (+0x55 bit2). A freshly instantiated far LOD therefore stays out
+// of the render list until a later frame happens to re-evaluate it -- which is
+// why one attack key (one more gameProcess frame) makes it appear.
+// Remember the entities we just instantiated for a short window and let the
+// two existing renderer wrappers accept them in the scan that follows. No new
+// model request, load, instance or LoadScene call is made here.
+struct FreshInstance { void* entity; DWORD at; unsigned short id; };
+static const unsigned kFreshCapacity = 128;
+static const DWORD kFreshWindowMs = 3000;
+static const unsigned kFreshFrameLimit = 900;  // startup-only guard (~15-30 s)
+static FreshInstance s_fresh[kFreshCapacity] = {};
+static unsigned s_freshCount = 0;
+static unsigned s_freshCursor = 0;
+static unsigned s_freshPromotions = 0;
+static unsigned s_freshDiagnostics = 0;
+
+static void noteInstantiated(void* ent) {
+    const unsigned short id = *(unsigned short*)((char*)ent + 0x5C);
+    s_fresh[s_freshCursor] = { ent, GetTickCount(), id };
+    s_freshCursor = (s_freshCursor + 1) % kFreshCapacity;
+    if (s_freshCount < kFreshCapacity) ++s_freshCount;
+}
+static bool freshlyInstantiated(void* ent, unsigned short id) {
+    if (!s_freshCount || scanFrames > kFreshFrameLimit) return false;
+    const DWORD now = GetTickCount();
+    for (unsigned i = 0; i < s_freshCount; ++i) {
+        const FreshInstance& f = s_fresh[i];
+        if (f.entity == ent && f.id == id && now - f.at <= kFreshWindowMs) return true;
+    }
+    return false;
+}
+// Only promote when the RwObject really exists and the visible list still has
+// room: ScanSectorList appends to ms_aVisibleEntityPtrs without a bounds check.
+static bool recoverFreshInstance(void* ent, int verdict) {
+    if (verdict == 1 || scanFrames > kFreshFrameLimit || !s_freshCount) return false;
+    if (!freshlyInstantiated(ent, *(unsigned short*)((char*)ent + 0x5C))) return false;
+    if (!*(void**)((char*)ent + 0x4C)) return false;
+    if (*(unsigned*)0xA0D1E4 >= visibleBudget) return false;
+    ++s_freshPromotions;
+    return true;
+}
+
+// ---- Startup far-LOD visibility (second attempt) -------------------------
+// The boosted queue only ever held the 50 near-field HD models (ids 340..860,
+// 6011). The LOD entities actually missing after a save load are big buildings
+// at ids 3900..4400 / 6100..6200, 1200..3000m away; they never enter
+// pendingBuildings because frame 0 gives them verdict 0 rather than 3. The
+// first fix therefore promoted the wrong set entirely (1732 promotions, zero
+// far LODs). Gate recovery on the entity's own state instead.
+static const unsigned kLodStartupFrames = 180;
+static unsigned s_lodGateForced = 0, s_lodGatePromoted = 0;
+static unsigned s_lodGateCandidates = 0, s_lodGateRwReady = 0;
+static unsigned s_lodGateInstantiated = 0;
+static bool ensureStartupLodRwObject(void* ent) {
+    const unsigned char* e = (const unsigned char*)ent;
+    if (*(void* const*)(e + 0x4C)) return true;
+    const unsigned id = *(const unsigned short*)(e + 0x5C);
+    void** models = *(void***)0x40B824;
+    const int modelCount = *(const int*)0x40B818;
+    UINT_PTR streaming = 0;
+    unsigned char state = 0;
+    if (!models || modelCount <= 0 || modelCount > 65536 ||
+        id >= (unsigned)modelCount || !models[id] ||
+        !readBytes(0x40B6E3, &streaming, sizeof(streaming)) || !streaming ||
+        !readBytes(streaming + id * 20 + 8, &state, 1) || state != 1) return false;
+    void* mi = models[id];
+    const unsigned modelType = *(const unsigned char*)((char*)mi + 0x19);
+    if ((modelType != 1 && modelType != 3) ||
+        !*(void**)((char*)mi + 0x28)) return false;
+    __try {
+        void** vtable = *(void***)ent;
+        if (!vtable || !vtable[5]) return false;
+        ((void(__thiscall*)(void*))vtable[5])(ent);
+        if (!*(void**)(e + 0x4C)) return false;
+        noteInstantiated(ent);
+        ++s_lodGateInstantiated;
+        recoveryLog("instantiated-startup-lod", id, -1, 1, 0, 0);
+        return true;
+    } __except(EXCEPTION_EXECUTE_HANDLER) {
+        recoveryLog("instantiate-startup-lod-failed", id, -1, 0, 0, 0);
+        return false;
+    }
+}
+static bool startupLodEntity(void* ent) {
+    if (!masterEnabled || scanFrames > kLodStartupFrames) return false;
+    const unsigned char* e = (const unsigned char*)ent;
+    if (!(e[0x52] & 0x80)) return false;                  // bIsBigBuilding
+    const float d2 = entityDistanceSq(ent);
+    if (d2 <= 300.0f * 300.0f) return false; // far LOD only
+    const float recoveryRadius = scanRadius > reflectionRadius ? scanRadius : reflectionRadius;
+    if (d2 > recoveryRadius * recoveryRadius) return false;
+    ++s_lodGateCandidates;
+    if (!ensureStartupLodRwObject(ent)) return false;
+    ++s_lodGateRwReady;
+    return true;
+}
+static bool startupLodFailOpen(void* ent) {
+    if (!startupLodEntity(ent)) return false;
+    ++s_lodGateForced;
+    return true;
+}
+static bool recoverStartupLod(void* ent, int verdict) {
+    if (verdict == 1 || !startupLodEntity(ent)) return false;
+    if (*(unsigned*)0xA0D1E4 >= visibleBudget) return false;
+    ++s_lodGatePromoted;
+    ++s_freshPromotions;
+    return true;
+}
+// Per-entity evidence for the handover checklist: id, distance, RwObject,
+// entity flags, LOD model info and the wrapper's verdict.
+static void diagnoseLodCandidate(void* ent, int verdict, int rawVerdict, float distanceSq, bool fresh, bool promoted) {
+    if (distanceSq < 300.0f * 300.0f) return;
+    // frame 0 used to consume the whole 48-line budget, so nothing was ever
+    // recorded about the state after the native instance sweep. Spread it out.
+    const unsigned quota = scanFrames <= 3 ? 24u
+        : (scanFrames <= 123 ? 24u + ((scanFrames - 3) / 30 + 1) * 8u : 96u);
+    if (s_freshDiagnostics >= quota || s_freshDiagnostics >= 96) return;
+    if (verdict == 1 && !fresh && !promoted) return;
+    const unsigned char* e = (const unsigned char*)ent;
+    const unsigned short id = *(const unsigned short*)(e + 0x5C);
+    UINT_PTR models = 0, mi = 0;
+    unsigned char info[0x44] = {};
+    if (!readBytes(0x40B824, &models, 4) || !models ||
+        !readBytes(models + id * 4, &mi, 4) || !mi ||
+        !readBytes(mi, info, sizeof(info))) return;
+    ++s_freshDiagnostics;
+    char b[416];
+    sprintf_s(b,
+        "LOD1ST frame=%u ent=%08lX id=%u d=%.1f v=%d raw=%d promoted=%d fresh=%d rw=%d "
+        "f52=%02X f53=%02X f55=%02X f58=%u f5A=%u "
+        "lod=%08lX lodD=%.1f lodModelDist=%.1f atomics=%u vis=%u mflags=%02X\r\n",
+        scanFrames, (unsigned long)ent, (unsigned)id, sqrt(distanceSq), verdict, rawVerdict,
+        promoted ? 1 : 0, fresh ? 1 : 0,
+        *(void**)(e + 0x4C) ? 1 : 0,
+        (unsigned)e[0x52], (unsigned)e[0x53], (unsigned)e[0x55],
+        (unsigned)*(const unsigned short*)(e + 0x58),
+        (unsigned)*(const unsigned short*)(e + 0x5A),
+        (unsigned long)*(const unsigned*)(info + 0x30),
+        *(const float*)(info + 0x34),
+        *(const float*)(info + 0x3C),
+        (unsigned)info[0x40], (unsigned)info[0x41], (unsigned)info[0x42]);
+    logText(b);
+}
 
 static int __cdecl setupWrapper(void* ent) {
     if(!masterEnabled)return ringNativeNormal(ent);
@@ -313,20 +669,58 @@ static int __cdecl setupWrapper(void* ent) {
     rememberPendingBuilding(ent,v,d);
     if (v == 1 && d > maxVisibleSq) maxVisibleSq = d;
     if (v == 3 && d > maxRequestSq) maxRequestSq = d;
+    const int raw = v;
+    const bool fresh = freshlyInstantiated(ent, *(unsigned short*)((char*)ent + 0x5C));
+    if (v != 1 && (recoverFreshInstance(ent, v) || recoverStartupLod(ent, v))) v = 1;
+    diagnoseLodCandidate(ent, v, raw, d, fresh, v != raw);
     return v;
 }
+static void diagnoseSkylineLod(void* ent,unsigned id,int setupVerdict,int finalVerdict) {
+    if(!diagnostics || logFile==INVALID_HANDLE_VALUE || scanFrames<=kLodStartupFrames)return;
+    static unsigned lastSample[7]{};
+    unsigned slot;
+    switch(id) {
+    case 1772: slot=0; break;
+    case 1898: slot=1; break;
+    case 1922: slot=2; break;
+    case 1933: slot=3; break;
+    case 1934: slot=4; break;
+    case 1946: slot=5; break;
+    case 1947: slot=6; break;
+    default: return;
+    }
+    if(scanFrames-lastSample[slot]<120)return;
+    const auto* mi=exteriorBigLodModel(ent,id);
+    const char* name=skylineLodName(id);
+    if(!skylineLodMatches(mi,name))return;
+    lastSample[slot]=scanFrames;
+    const float distanceSq=entityDistanceSq(ent);
+    const bool nativeFront=((bool(__thiscall*)(void*))originalSimple)(ent);
+    const bool reflection=nativeFrontEnabled && distanceSq<=reflectionRadius*reflectionRadius;
+    const bool skyline=nativeFrontEnabled && skylineShadowCanReachView(ent,distanceSq);
+    char b[240];
+    sprintf_s(b,"SKYLINE_LOD frame=%u id=%u name=%s d=%.1f radius=%.1f nativeFront=%d reflection=%d skyline=%d setup=%d final=%d rw=%d\r\n",
+        scanFrames,id,name,sqrtf(distanceSq),skylineLodRadius,nativeFront,reflection,skyline,setupVerdict,finalVerdict,
+        *(void**)((char*)ent+0x4C)!=nullptr);
+    logText(b);
+}
+
 static int __cdecl bigSetupWrapper(void* ent) {
     if(!masterEnabled)return ringNativeBig(ent);
-    int v = ringSetupBig(ent);
+    const int setupVerdict = ringSetupBig(ent);
+    int v = setupVerdict;
     if(v==3 && streamRecovery && streamRecoveryCutscenes && cutsceneLodRadius>0 && *(unsigned char*)0xA10B63 && *(int*)0x978810==0) {
         ringUpdateMap();
         unsigned char* mi=ringEntityModel(ent);
         if(mi && (*(unsigned short*)(mi+0x42)&0x10))rememberPendingBuilding(ent,v,entityDistanceSq(ent),true);
     }
-    // BuildingOcclusion is fail-open and filters to static buildings/dummies.
-    // Only an outer paired LOD may be rejected by building occlusion.
-    if(v==1 && ringPairedLodEntity(ent) && entityDistanceSq(ent)>currentHdRadiusSq() &&
-       !reflectionKeep(ent) && !buildingocc::allow(ent))v=0;
+    // The big-building setup returns 0 for the frustum/occlusion rejection.
+    // A resident verdict 0 can prewarm the camera-position cache without
+    // entering the render or streaming list. Only verdict 1 can be suppressed.
+    if(buildingocc::enabled && (v==1 || (v==0 && *(void**)((char*)ent+0x4C))) &&
+       ringPairedLodEntity(ent) && entityDistanceSq(ent)>currentHdRadiusSq() && !keepBigLod(ent)) {
+        if(!buildingocc::observe(ent,v==1))v=0;
+    }
     if (v == 1 && *(unsigned*)0xA0D1E4 >= visibleBudget) { ++budgetDenied; v=0; }
     if ((unsigned)v<4)++bigVerdicts[v];
     if(v==1) { float d=entityDistanceSq(ent);if(d>maxBigVisibleSq)maxBigVisibleSq=d; }
@@ -336,6 +730,11 @@ static int __cdecl bigSetupWrapper(void* ent) {
         if(*(void**)((char*)ent+0x4C))++seabedReady;
         if(v==1)++seabedVisible;
     }
+    const int raw = v;
+    const bool fresh = freshlyInstantiated(ent, (unsigned short)id);
+    if (v != 1 && (recoverFreshInstance(ent, v) || recoverStartupLod(ent, v))) v = 1;
+    diagnoseSkylineLod(ent,id,setupVerdict,v);
+    diagnoseLodCandidate(ent, v, raw, entityDistanceSq(ent), fresh, v != raw);
     return v;
 }
 // ECX is the entity. Local stack storage avoids the original global saved-this.
@@ -436,7 +835,13 @@ static bool scanOneSector(int sx, int sy, unsigned short code) {
 }
 static void __cdecl scanExtra() {
     ++scanFrames;
+    effectiveSupplementalScanRadius = 0.0f;
     if (!masterEnabled || !extraScan || scanRadius <= 0) { reportScan(); return; }
+    if (airborneSupplementalTrimmed()) {
+        ++aerialTrimmedScans;
+        reportScan();
+        return;
+    }
     // Reuse the CURRENT scan code: entities already processed stay processed.
     const float x = *(float*)0x7E46B8, y = *(float*)0x7E46BC;
     const float scale = *(float*)0x690230;
@@ -449,6 +854,8 @@ static void __cdecl scanExtra() {
         const float hdRadius=cutsceneHdRadius>ringRadius?cutsceneHdRadius:ringRadius;
         if(effectiveRadius<hdRadius+50.0f)effectiveRadius=hdRadius+50.0f;
     }
+    effectiveSupplementalScanRadius = effectiveRadius;
+    const unsigned visibleBefore = diagnostics ? *(const unsigned*)0xA0D1E4 : 0;
     int x0 = sectorIndex((x - effectiveRadius) * scale + *(float*)0x690234);
     int x1 = sectorIndex((x + effectiveRadius) * scale + *(float*)0x690234);
     int y0 = sectorIndex((y - effectiveRadius) * scale + *(float*)0x690238);
@@ -465,11 +872,13 @@ static void __cdecl scanExtra() {
             int step=(ring && sy!=cy-ring && sy!=cy+ring)?2*ring:1;
             for(int sx=cx-ring;sx<=cx+ring;sx+=step) {
                 if(sx<x0 || sx>x1)continue;
-                if(!scanOneSector(sx,sy,code)){reportScan();return;}
+                if(!scanOneSector(sx,sy,code))goto finishScan;
             }
         }
         if(cx-ring<=x0 && cx+ring>=x1 && cy-ring<=y0 && cy+ring>=y1)break;
     }
+finishScan:
+    if (diagnostics) supplementalVisible += *(const unsigned*)0xA0D1E4 - visibleBefore;
     reportScan();
 }
 static __declspec(naked) void scanWrapper() {
@@ -534,6 +943,28 @@ static void reportScan() {
         verdicts[0],verdicts[1],verdicts[2],verdicts[3],sqrt(maxVisibleSq),sqrt(maxRequestSq),*(unsigned*)0xA0D1E4,cappedFrames);
     logText(b);
     sprintf_s(b,"NearScanRadius=%.1f visibleBudget=%u budgetDenied=%u LOD[hidden,visible,offscreen,stream]=%u,%u,%u,%u maxLOD=%.1f seabed[seen,rwReady,visible]=%u,%u,%u\r\n",nearScanRadius,visibleBudget,budgetDenied,bigVerdicts[0],bigVerdicts[1],bigVerdicts[2],bigVerdicts[3],sqrt(maxBigVisibleSq),seabedSeen,seabedReady,seabedVisible);logText(b);
+    LARGE_INTEGER frequency{};
+    QueryPerformanceFrequency(&frequency);
+    const double probeUs = frequency.QuadPart > 0 ? 1000000.0 * aerialLongestProbe / frequency.QuadPart : 0.0;
+    sprintf_s(b,"SUPPLEMENTAL_SCAN frame=%u addedVisible=%u radius=%.1f airborneTrim=%d trimmed=%d trimmedScans=%u groundFound=%d groundZ=%.2f height=%.2f probes=%u misses=%u longestProbeUs=%.1f groundSource=%s\r\n",
+        scanFrames,supplementalVisible,effectiveSupplementalScanRadius,airborneTrimSupplemental,
+        airborneSupplementalTrimmed(),aerialTrimmedScans,aerialView.groundSource!=nullptr,aerialView.groundZ,aerialView.height,
+        aerialProbeCount,aerialProbeMisses,probeUs,aerialView.groundSource?aerialView.groundSource:"none");
+    logText(b);
+    supplementalVisible=aerialTrimmedScans=aerialProbeCount=aerialProbeMisses=0;
+    aerialLongestProbe=0;
+    sprintf_s(b,"FRESH_INSTANCE promotions=%u diagnostics=%u tracked=%u frame=%u\r\n",s_freshPromotions,s_freshDiagnostics,s_freshCount,scanFrames);logText(b);
+    sprintf_s(b,"LOD_GATE forced=%u promoted=%u candidates=%u rwReady=%u instantiated=%u frame=%u\r\n",s_lodGateForced,s_lodGatePromoted,s_lodGateCandidates,s_lodGateRwReady,s_lodGateInstantiated,scanFrames);logText(b);
+    {
+        // Evidence for the "camera/frustum matrices not ready after a save
+        // load" hypothesis: widerBuildingFrustum() rejects everything when the
+        // basis vectors are not unit length or farZ <= nearZ.
+        const float* m=(const float*)0x7E4EA8;
+        const float len2=m[0]*m[0]+m[4]*m[4]+m[8]*m[8];
+        sprintf_s(b,"LOD_CAM nearZ=%.2f farZ=%.2f m0len=%.3f wideAvail=%d accepted=%u frame=%u\r\n",
+            *(float*)0x978534,*(float*)0xA10678,sqrt((double)len2),
+            wideFrustumAvailable?1:0,wideFrustumAccepted,scanFrames);logText(b);
+    }
     sprintf_s(b,"OFFSCREEN_ANIM calls=%u forcedNearbyPed=%u patchedSites=%u radius=%.1f\r\n",offscreenAnimCalls,offscreenAnimForced,offscreenAnimCallSites,offscreenPedAnimationRadius);logText(b);
     if(scanFrames==1 || scanFrames==60) {
         reportEntry();
@@ -615,6 +1046,10 @@ static bool instantiatePendingEntity(PendingBuilding& pending) {
         // This is the same vtable call CStreaming::InstanceLoadedModels (40E4E0)
         // uses after noticing a loaded model with a null RwObject.
         ((void(__thiscall*)(void*))vtable[5])(ent);
+        // The renderer may have already visited this entity's sector this
+        // frame. Record it so the visibility wrappers can accept it in the
+        // scan that follows instead of waiting for another gameProcess frame.
+        noteInstantiated(ent);
         recoveryLog("instantiated-after-boost",pending.id,-1,1,0,0);
         return true;
     } __except(EXCEPTION_EXECUTE_HANDLER) {
@@ -804,17 +1239,18 @@ static void installRuntime(HMODULE module) {
     const auto iniPath=configPath();
     const char* ini=iniPath.c_str();
     runtimeLogEnabled=PluginLogEnabled();
-    logConfigured=coreini::readIntA("GTAVC_NoCull_MVL","EnableLog",1,ini)!=0;
-    masterEnabled=coreini::readIntA("Culling","Enabled",1,ini)!=0;
+    logConfigured=nocull_ini::readIntA("GTAVC_NoCull_MVL","EnableLog",1,ini)!=0;
+    masterEnabled=nocull_ini::readIntA("Culling","Enabled",1,ini)!=0;
     float r=readRadius(ini,"RearRadius",300.0f);
     scanRadius=readRadius(ini,"ScanRadius",r);
     if(scanRadius<r) scanRadius=r;
     radiusSq=r*r;
     nearScanRadius=readRadius(ini,"NearScanRadius",350.0f);
-    extraScan=coreini::readIntA("Culling","ExtraSectorScan",1,ini)!=0;
-    skipOcclusion=coreini::readIntA("Culling","DisableOcclusionInRadius",1,ini)!=0;
-    diagnostics=coreini::readIntA("Culling","Diagnostics",1,ini)!=0;
-    offscreenPedAnimation=coreini::readIntA("Culling","AnimateOffscreenPeds",1,ini)!=0;
+    airborneTrimSupplemental=nocull_ini::readIntA("Culling","AirborneTrimSupplemental",0,ini)!=0;
+    extraScan=nocull_ini::readIntA("Culling","ExtraSectorScan",1,ini)!=0;
+    skipOcclusion=nocull_ini::readIntA("Culling","DisableOcclusionInRadius",1,ini)!=0;
+    diagnostics=nocull_ini::readIntA("Culling","Diagnostics",1,ini)!=0;
+    offscreenPedAnimation=nocull_ini::readIntA("Culling","AnimateOffscreenPeds",1,ini)!=0;
     offscreenPedAnimationRadius=readRadius(ini,"OffscreenPedAnimRadius",200.0f);
     offscreenPedAnimationRadiusSq=offscreenPedAnimationRadius*offscreenPedAnimationRadius;
     sprintf_s(msg,"RearRadius=%.1f ScanRadius=%.1f ExtraSectorScan=%d; no draw-distance writes.\r\n",r,scanRadius,extraScan);
@@ -823,15 +1259,18 @@ static void installRuntime(HMODULE module) {
     if(buildingFrustumDegrees>0 && (buildingFrustumDegrees<30 || buildingFrustumDegrees>170))buildingFrustumDegrees=120;
     wideFrustumAvailable=*(unsigned char*)0x4885FA==0x68 && *(unsigned*)0x4885FB==0x7E4EA8 && *(unsigned short*)0x488682==0x0DD8 && *(unsigned*)0x488684==0x7E4F44;
     sprintf_s(msg,"WIDE_FRUSTUM available=%d horizontal=%.1f vertical=native cameraFov=unchanged\r\n",wideFrustumAvailable,buildingFrustumDegrees);logText(msg);
-    nativeFrontEnabled=coreini::readIntA("Culling","NativeFrontVisibility",1,ini)!=0;
+    nativeFrontEnabled=nocull_ini::readIntA("Culling","NativeFrontVisibility",1,ini)!=0;
     reflectionRadius=readRadius(ini,"ReflectionLodRadius",1000.0f);
     sprintf_s(msg,"NATIVE_FRONT enabled=%d reflectionLOD=%.1f; camera FOV unchanged\r\n",nativeFrontEnabled,reflectionRadius);logText(msg);
+    skylineLodRadius=(std::min)(readRadius(ini,"SkylineLodRadius",0.0f),maxSkylineLodRadius);
+    sprintf_s(msg,"SKYLINE_LOD radius=%.1f; retain selected exterior LODs within native model distances.\r\n",skylineLodRadius);logText(msg);
     reportEntry();
     installOffscreenAnimationFix();
     buildingocc::load(ini);
     rendererInstalled=installAll();
+    if(rendererInstalled)plugin::Events::gameProcessEvent.after += sampleAerialView;
     logText(rendererInstalled?"Installed 19 renderer CALL hooks; original/MVL entry preserved.\r\n":"NOT INSTALLED.\r\n");
-    ringConfiguredEnabled=coreini::readIntA("Culling","DistanceRing",1,ini)!=0;
+    ringConfiguredEnabled=nocull_ini::readIntA("Culling","DistanceRing",1,ini)!=0;
     if(rendererInstalled && installFadeGuard()) {
         ringRadius=readRadius(ini,"InnerModelRadius",300.0f);
         ringRadiusSq=ringRadius*ringRadius;
@@ -842,11 +1281,11 @@ static void installRuntime(HMODULE module) {
         }
         installRingPolicy();
     }
-    flatWaterConfigured=coreini::readIntA("Culling","FlatWater360",1,ini)!=0;
+    flatWaterConfigured=nocull_ini::readIntA("Culling","FlatWater360",1,ini)!=0;
     if(masterEnabled && flatWaterConfigured) installFlatWater();
     else logText(masterEnabled?"FlatWater360 disabled.\r\n":"FlatWater360 deferred because the NoCull master switch is off.\r\n");
-    streamRecovery=coreini::readIntA("Culling","StreamingRecovery",1,ini)!=0;
-    streamRecoveryCutscenes=coreini::readIntA("Culling","StreamingRecoveryCutscenes",1,ini)!=0;
+    streamRecovery=nocull_ini::readIntA("Culling","StreamingRecovery",1,ini)!=0;
+    streamRecoveryCutscenes=nocull_ini::readIntA("Culling","StreamingRecoveryCutscenes",1,ini)!=0;
     cutsceneLodRadius=readRadius(ini,"CutsceneLodRadius",1500.0f);
     cutsceneHdRadius=readRadius(ini,"CutsceneHdRadius",600.0f);
     sprintf_s(msg,"STREAM CutsceneHdRadius=%.1f; temporary HD selection + scan + request radius; normal radius=%.1f.\r\n",cutsceneHdRadius,ringRadius);logText(msg);
@@ -894,6 +1333,9 @@ void applySettings(const RuntimeSettings& settings) {
     scanRadius=clampRadiusValue(static_cast<float>(settings.scanRadius));
     if(scanRadius<rear)scanRadius=rear;
     nearScanRadius=clampRadiusValue(static_cast<float>(settings.nearScanRadius));
+    if(airborneTrimSupplemental!=settings.airborneTrimSupplemental || !masterEnabled || !settings.nativeFrontVisibility)
+        aerialView={};
+    airborneTrimSupplemental=settings.airborneTrimSupplemental;
     extraScan=settings.extraSectorScan;
     skipOcclusion=settings.disableOcclusionInRadius;
     diagnostics=settings.diagnostics;
@@ -907,6 +1349,7 @@ void applySettings(const RuntimeSettings& settings) {
     buildingFrustumDegrees=static_cast<float>(degrees);
     nativeFrontEnabled=settings.nativeFrontVisibility;
     reflectionRadius=clampRadiusValue(static_cast<float>(settings.reflectionLodRadius));
+    skylineLodRadius=std::clamp(static_cast<float>(settings.skylineLodRadius),0.0f,maxSkylineLodRadius);
 
     ringConfiguredEnabled=settings.distanceRing;
     ringRadius=clampRadiusValue(static_cast<float>(settings.innerModelRadius));
@@ -945,6 +1388,7 @@ RuntimeSettings currentSettings() {
     settings.rearRadius=static_cast<int>(sqrtf(radiusSq)+0.5f);
     settings.scanRadius=static_cast<int>(scanRadius+0.5f);
     settings.nearScanRadius=static_cast<int>(nearScanRadius+0.5f);
+    settings.airborneTrimSupplemental=airborneTrimSupplemental;
     settings.extraSectorScan=extraScan;
     settings.disableOcclusionInRadius=skipOcclusion;
     settings.diagnostics=diagnostics;
@@ -953,6 +1397,7 @@ RuntimeSettings currentSettings() {
     settings.buildingFrustumHorizontalDegrees=static_cast<int>(buildingFrustumDegrees+0.5f);
     settings.nativeFrontVisibility=nativeFrontEnabled;
     settings.reflectionLodRadius=static_cast<int>(reflectionRadius+0.5f);
+    settings.skylineLodRadius=static_cast<int>(skylineLodRadius+0.5f);
     settings.distanceRing=ringConfiguredEnabled;
     settings.innerModelRadius=static_cast<int>(ringRadius+0.5f);
     settings.streamingRecovery=streamRecovery;
@@ -971,30 +1416,32 @@ void reloadSettings() {
     const auto iniPath=configPath();
     const char* ini=iniPath.c_str();
     RuntimeSettings settings;
-    settings.enabled=coreini::readIntA("Culling","Enabled",1,ini)!=0;
+    settings.enabled=nocull_ini::readIntA("Culling","Enabled",1,ini)!=0;
     settings.rearRadius=readRadiusAsInt(ini,"RearRadius",300);
     settings.scanRadius=readRadiusAsInt(ini,"ScanRadius",static_cast<float>(settings.rearRadius));
     settings.nearScanRadius=readRadiusAsInt(ini,"NearScanRadius",350);
-    settings.extraSectorScan=coreini::readIntA("Culling","ExtraSectorScan",1,ini)!=0;
-    settings.disableOcclusionInRadius=coreini::readIntA("Culling","DisableOcclusionInRadius",1,ini)!=0;
-    settings.diagnostics=coreini::readIntA("Culling","Diagnostics",1,ini)!=0;
-    settings.animateOffscreenPeds=coreini::readIntA("Culling","AnimateOffscreenPeds",1,ini)!=0;
+    settings.airborneTrimSupplemental=nocull_ini::readIntA("Culling","AirborneTrimSupplemental",0,ini)!=0;
+    settings.extraSectorScan=nocull_ini::readIntA("Culling","ExtraSectorScan",1,ini)!=0;
+    settings.disableOcclusionInRadius=nocull_ini::readIntA("Culling","DisableOcclusionInRadius",1,ini)!=0;
+    settings.diagnostics=nocull_ini::readIntA("Culling","Diagnostics",1,ini)!=0;
+    settings.animateOffscreenPeds=nocull_ini::readIntA("Culling","AnimateOffscreenPeds",1,ini)!=0;
     settings.offscreenPedAnimRadius=readRadiusAsInt(ini,"OffscreenPedAnimRadius",200);
     settings.buildingFrustumHorizontalDegrees=readRadiusAsInt(ini,"BuildingFrustumHorizontalDegrees",120);
-    settings.nativeFrontVisibility=coreini::readIntA("Culling","NativeFrontVisibility",1,ini)!=0;
+    settings.nativeFrontVisibility=nocull_ini::readIntA("Culling","NativeFrontVisibility",1,ini)!=0;
     settings.reflectionLodRadius=readRadiusAsInt(ini,"ReflectionLodRadius",1000);
-    settings.distanceRing=coreini::readIntA("Culling","DistanceRing",1,ini)!=0;
+    settings.skylineLodRadius=readRadiusAsInt(ini,"SkylineLodRadius",0);
+    settings.distanceRing=nocull_ini::readIntA("Culling","DistanceRing",1,ini)!=0;
     settings.innerModelRadius=readRadiusAsInt(ini,"InnerModelRadius",300);
-    settings.streamingRecovery=coreini::readIntA("Culling","StreamingRecovery",1,ini)!=0;
-    settings.streamingRecoveryCutscenes=coreini::readIntA("Culling","StreamingRecoveryCutscenes",1,ini)!=0;
+    settings.streamingRecovery=nocull_ini::readIntA("Culling","StreamingRecovery",1,ini)!=0;
+    settings.streamingRecoveryCutscenes=nocull_ini::readIntA("Culling","StreamingRecoveryCutscenes",1,ini)!=0;
     settings.cutsceneLodRadius=readRadiusAsInt(ini,"CutsceneLodRadius",1500);
     settings.cutsceneHdRadius=readRadiusAsInt(ini,"CutsceneHdRadius",600);
-    settings.buildingRayOcclusion=coreini::readIntA("Culling","BuildingRayOcclusion",1,ini)!=0;
+    settings.buildingRayOcclusion=nocull_ini::readIntA("Culling","BuildingRayOcclusion",1,ini)!=0;
     settings.buildingRayBudget=readRadiusAsInt(ini,"BuildingRayBudget",64);
     settings.buildingRayBudgetMs=readRadius(ini,"BuildingRayBudgetMs",2);
     settings.buildingNearKeepRadius=readRadiusAsInt(ini,"BuildingNearKeepRadius",60);
-    settings.flatWater360=coreini::readIntA("Culling","FlatWater360",1,ini)!=0;
-    settings.enableLog=coreini::readIntA("GTAVC_NoCull_MVL","EnableLog",1,ini)!=0;
+    settings.flatWater360=nocull_ini::readIntA("Culling","FlatWater360",1,ini)!=0;
+    settings.enableLog=nocull_ini::readIntA("GTAVC_NoCull_MVL","EnableLog",1,ini)!=0;
     flatWaterConfigured=settings.flatWater360;
     logConfigured=settings.enableLog;
     applySettings(settings);

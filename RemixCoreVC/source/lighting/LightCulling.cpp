@@ -1,6 +1,7 @@
 ﻿#include "CoreIni.h"
 #include "CoreBisection.h"
 #include "GameLogPath.h"
+#include "ModuleLogSwitch.h"
 #include "LightPerformance.h"
 #include "LightCulling.h"
 #include "LightRayOcclusion.h"
@@ -17,6 +18,9 @@ citycull::Settings settings;
 citycull::Camera camera{};
 std::unordered_map<uint64_t, citycull::State> states;
 bool valid = false;
+const char* decisionReason="unavailable";
+const char* cameraSource="unavailable";
+bool decision(bool allow,const char* reason) { decisionReason=reason; return allow; }
 citycull::Camera lastGood{};
 bool haveLastGood=false,haveFallbackPosition=false;
 uint32_t poseFallbacks=0,rwFallbacks=0,nearFallbacks=0;
@@ -42,8 +46,6 @@ bool nativeOccluded(float x,float y,float z,float radius) {
         return COcclusion::IsPositionOccluded(CVector(x,y,z),2.f*radius);
     } __except (EXCEPTION_EXECUTE_HANDLER) { ++occlusionErrors; return false; }
 }
-char logPath[MAX_PATH] = "LightCulling.log";
-
 float readFloat(const char* path, const char* key, float fallback, float lo, float hi) {
     char text[64], def[32];
     sprintf_s(def, "%g", fallback);
@@ -96,12 +98,9 @@ bool copyRenderWareCamera() {
         const float wx=rw->viewWindow.x,wy=rw->viewWindow.y;
         if (!std::isfinite(wx) || !std::isfinite(wy) || wx<.01f || wy<.01f || wx>20.f || wy>20.f
             || fabsf(rw->viewOffset.x)>.001f || fabsf(rw->viewOffset.y)>.001f) return false;
-        memcpy(camera.matrix,&rw->viewMatrix,sizeof(camera.matrix));
-        // RenderWare uses forward Z; our light selector uses GTA's forward Y.
-        for (int row=0;row<4;++row) {
-            const float t=camera.matrix[row*4+1];
-            camera.matrix[row*4+1]=camera.matrix[row*4+2]; camera.matrix[row*4+2]=t;
-        }
+        float rasterView[16];
+        memcpy(rasterView,&rw->viewMatrix,sizeof(rasterView));
+        citycull::decodeRenderWareView(rasterView,wx,wy,camera.matrix);
         camera.normals[0]={1,-wx,0}; camera.normals[1]={-1,-wx,0};
         camera.normals[2]={0,-wy,1}; camera.normals[3]={0,-wy,-1};
         return true;
@@ -109,13 +108,16 @@ bool copyRenderWareCamera() {
 }
 bool readCamera() {
     cameraFailure=0;
-    if (copyPrimary() && validateCamera()) return true;
+    if (copyPrimary() && validateCamera()) { cameraSource="primary"; return true; }
     const unsigned primaryFailure=cameraFailure;
     ++failureCounts[primaryFailure];
     if (primaryFailure!=1) {
-        if (copyPose() && validateCamera()) { ++poseFallbacks; return true; }
-        if (copyRenderWareCamera() && validateCamera()) { ++rwFallbacks; return true; }
+        // The render camera owns the view and FOV used for the current image.
+        // During camera transitions the inherited CCamera pose can still be stale.
+        if (copyRenderWareCamera() && validateCamera()) { ++rwFallbacks; cameraSource="renderware"; return true; }
+        if (copyPose() && validateCamera()) { ++poseFallbacks; cameraSource="pose"; return true; }
     }
+    cameraSource="invalid";
     cameraFailure=primaryFailure;
     return false;
 }
@@ -147,10 +149,8 @@ void LightCulling_LoadConfig(const char* path) {
     invalidCameraRadius=readFloat(path,"InvalidCameraRadius",600.f,settings.exitRadius,10000.f);
     LightRay_LoadConfig(path);
     states.clear();
-    strcpy_s(logPath, GameLogPath("LightCulling.log"));
     if (settings.diagnostics) {
-        FILE* f=nullptr; PluginLogFopenS(&f,logPath,"a");
-        if (f) {
+        if (FILE* f = modulelog::open<modulelog::RtxLights>("LightCulling.log", "a")) {
             fprintf(f,"[v3 config] enabled=%d near=%.1f exit=%.1f marginDeg=%.1f exitMargin=%.1f influence=%.1f/%.1f/%.1f graceMs=%u\n",
                 settings.enabled,settings.nearRadius,settings.exitRadius,settings.marginDegrees,
                 settings.exitMargin,settings.sphereInfluence,settings.diskInfluence,settings.rectInfluence,settings.graceMs);
@@ -175,44 +175,44 @@ bool LightCulling_CameraPosition(float& x,float& y,float& z) {
 }
 
 bool LightCulling_Allow(uint64_t hash,float x,float y,float z,CityLightKind kind,bool moving) {
-    if (!corebench::enabled(corebench::Culling) || !CityLightParticipatesInCulling(kind)) return true;
-    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) return false;
-    if (!settings.enabled) { ++bypassCount; return true; }
+    if (!corebench::enabled(corebench::Culling) || !CityLightParticipatesInCulling(kind)) return decision(true,"bypass-kind");
+    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) return decision(false,"invalid-light");
+    if (!settings.enabled) { ++bypassCount; return decision(true,"disabled"); }
     if (!valid) {
         // Invalid matrices must not reactivate every city light.
         if (haveFallbackPosition) {
             const float dx=x-camera.origin.x,dy=y-camera.origin.y;
-            if (dx*dx+dy*dy<=invalidCameraRadius*invalidCameraRadius) { ++nearFallbacks; return true; }
-            ++rejectedCount; return false;
+            if (dx*dx+dy*dy<=invalidCameraRadius*invalidCameraRadius) { ++nearFallbacks; return decision(true,"invalid-camera-near"); }
+            ++rejectedCount; return decision(false,"invalid-camera-far");
         }
         const auto it=states.find(hash);
-        return it!=states.end() && it->second.active;
+        return decision(it!=states.end() && it->second.active,"invalid-camera-last-state");
     }
     const float radius=kind==CityLightKind::Rect ? settings.rectInfluence
         : (kind==CityLightKind::Disk ? settings.diskInfluence : settings.sphereInfluence);
     auto& state=states[hash];
     switch (citycull::select(camera,{x,y,z},radius,settings,now,state)) {
     case citycull::Decision::Near:
-        state.occlusionPending=false; ++nearCount; return true;
+        state.occlusionPending=false; ++nearCount; return decision(true,"near");
     case citycull::Decision::Frustum: {
         ++frontCount;
         const bool nativeBlocked=occlusionEnabled && nativeOccluded(x,y,z,radius);
         const bool rayBlocked=!nativeBlocked && LightRay_Blocked(hash,camera.origin,{x,y,z},radius,moving);
-        if (!nativeBlocked && LightRay_DeferUnverified(hash)) { ++rejectedCount; return false; }
+        if (!nativeBlocked && LightRay_DeferUnverified(hash)) { ++rejectedCount; return decision(false,"ray-pending"); }
         // Five blocked collision probes are already confirmation; don't illuminate during another hold.
-        if (rayBlocked) { state.occlusionPending=true; state.firstBlocked=now-occlusionHoldMs; ++occludedCount; return false; }
+        if (rayBlocked) { state.occlusionPending=true; state.firstBlocked=now-occlusionHoldMs; ++occludedCount; return decision(false,"ray-blocked"); }
         if (citycull::heldOcclusion(state,nativeBlocked,now,occlusionHoldMs)) {
-            ++occludedCount; return false;
+            ++occludedCount; return decision(false,"native-occluded");
         }
-        return true;
+        return decision(true,"frustum");
     }
     case citycull::Decision::Grace:
         ++graceCount;
         // Frustum exit grace must not resurrect a confirmed occluded light.
-        if (LightRay_DeferUnverified(hash)) { ++rejectedCount; return false; }
-        if (citycull::confirmedOcclusion(state,now,occlusionHoldMs)) { ++occludedCount; return false; }
-        return true;
-    default: ++rejectedCount; return false;
+        if (LightRay_DeferUnverified(hash)) { ++rejectedCount; return decision(false,"grace-ray-pending"); }
+        if (citycull::confirmedOcclusion(state,now,occlusionHoldMs)) { ++occludedCount; return decision(false,"grace-occluded"); }
+        return decision(true,"exit-grace");
+    default: ++rejectedCount; return decision(false,"frustum-out");
     }
 }
 
@@ -231,8 +231,7 @@ void LightCulling_EndFrame() {
         if (uint32_t(now-it->second.lastSeen)>10000) it=states.erase(it); else ++it;
     }
     if (settings.diagnostics && frames) {
-        FILE* f=nullptr; PluginLogFopenS(&f,logPath,"a");
-        if (f) {
+        if (FILE* f = modulelog::open<modulelog::RtxLights>("LightCulling.log", "a")) {
             fprintf(f,"[v3] frames=%u invalidCamera=%u perFrame near=%.1f front=%.1f grace=%.1f rejected=%.1f bypass=%.1f submitted=%.1f states=%zu cam=%.1f,%.1f,%.1f\n",
                 frames,invalidFrames,double(nearCount)/frames,double(frontCount)/frames,double(graceCount)/frames,
                 double(rejectedCount)/frames,double(bypassCount)/frames,double(submittedCount)/frames,
@@ -261,3 +260,6 @@ void LightCulling_EndFrame() {
 }
 
 void LightCulling_Submitted() { ++submittedCount; }
+
+const char* LightCulling_LastReason() { return decisionReason; }
+const char* LightCulling_CameraSource() { return cameraSource; }

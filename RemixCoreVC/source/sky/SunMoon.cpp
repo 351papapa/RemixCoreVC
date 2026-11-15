@@ -2,6 +2,7 @@
 #include "CoreBisection.h"
 #include "CClock.h"
 #include "GameLogPath.h"
+#include "ModuleLogSwitch.h"
 #include "sun_clock_snap.h"
 #include "plugin.h"
 #include <algorithm>
@@ -441,8 +442,7 @@ static RwV3d GetSmoothedSunDir() {
                 "[SunMoon] clock jump minutes=%.2f: sun direction snapped; numos_snap_status=%d",
                 minutes, static_cast<int>(snapStatus));
             OutputDebugStringA(message);
-            FILE* file = nullptr;
-            if (fopen_s(&file, GameLogPath("RemixCoreVC_Time.log"), "a") == 0 && file) {
+            if (FILE* file = modulelog::open<modulelog::Environment>("RemixCoreVC_Time.log", "a")) {
                 std::fprintf(file, "[%llu] %s\n",
                     static_cast<unsigned long long>(GetTickCount64()), message);
                 std::fclose(file);

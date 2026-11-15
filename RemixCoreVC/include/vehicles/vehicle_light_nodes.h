@@ -68,6 +68,11 @@ struct PartStateGroup {
 
 /// �������ƹ����ݽṹ��ÿ������һ�ݣ�
 struct VehicleMirrorBinding { RwFrame* source; RwFrame* target; RwMatrix local; };
+struct TaxiLightNode {
+    RwFrame* frame{};
+    unsigned extra{};
+    RpAtomic* sign{};
+};
 struct VehicleLightData {
     std::vector<VehicleMirrorBinding> mirrorBindings;
     std::vector<RwFrame*> indicatorPositionsLF, indicatorPositionsRF, indicatorPositionsLR, indicatorPositionsRR;
@@ -94,7 +99,8 @@ struct VehicleLightData {
 
     // === engineon 节点 (engineon / engineon<数字>): 引擎开时常亮 lightson ===
     std::vector<RwFrame*> engineOnFrames;
-    std::vector<RwFrame*> taxiLightFrames;
+    std::vector<TaxiLightNode> taxiLightFrames;
+    bool taxiExtrasResolved{};
     std::vector<RwFrame*> headlightPositions, headlight1Positions, headlight2Positions;
 
     // === 转向灯位置 dummy 列表(支持多个 indicators_f / indicators_r) ===
@@ -129,6 +135,7 @@ struct VehicleLightData {
     bool userFrontOn{ false };
     enum class BlinkMode : uint8_t { Off, Left, Right, Hazard } blinkMode{ BlinkMode::Off };
     bool userFogOn{ false };
+    bool userFogOff{ false }; // Manual choice overrides weather until vehicle light state resets.
 
     // === �������״̬ ===
 
@@ -674,11 +681,39 @@ namespace vehlight {
     // ============================================================
     struct EngineOnCtx { VehicleLightData* d; };
 
+    inline constexpr const char* kTaxiExtraOff[] = {
+        "taxilight_extra1", "taxilight_extra2", "taxilight_extra3",
+        "taxilight_extra4", "taxilight_extra5", "taxilight_extra6"
+    };
+    inline constexpr const char* kTaxiExtraOn[] = {
+        "taxilight_signon1", "taxilight_signon2", "taxilight_signon3",
+        "taxilight_signon4", "taxilight_signon5", "taxilight_signon6"
+    };
+
+    inline RpAtomic* CollectNativeTaxiExtra(RpAtomic* atomic, void* context) {
+        auto* geometry = RpAtomicGetGeometry(atomic);
+        if (!geometry || RpGeometryGetNumMaterials(geometry) != 1) return atomic;
+        auto* texture = RpMaterialGetTexture(RpGeometryGetMaterial(geometry, 0));
+        if (!texture) return atomic;
+        const char* name = RwTextureGetName(texture);
+        for (unsigned i = 0; i < std::size(kTaxiExtraOff); ++i) {
+            if (std::strcmp(name, kTaxiExtraOff[i]) == 0 || std::strcmp(name, kTaxiExtraOn[i]) == 0) {
+                auto& data = *static_cast<VehicleLightData*>(context);
+                data.taxiLightFrames.push_back({RpAtomicGetFrame(atomic), i + 1, atomic});
+                break;
+            }
+        }
+        return atomic;
+    }
+
     /// 递归回调: 收集 engineon / engineon<数字> 帧
     inline RwFrame* EngineOnCollectCB(RwFrame* frame, void* data) {
         auto* ctx = reinterpret_cast<EngineOnCtx*>(data);
         const char* nm = GetFrameNodeName(frame);
-        if(nm && std::strlen(nm)==16 && !std::strncmp(nm,"taxilight_extra",15) && nm[15]>='1' && nm[15]<='6')ctx->d->taxiLightFrames.push_back(frame);
+        if (nm && std::strlen(nm) == 16 && !std::strncmp(nm, "taxilight_extra", 15) &&
+            nm[15] >= '1' && nm[15] <= '6') {
+            ctx->d->taxiLightFrames.push_back({frame, 0});
+        }
         if (nm) {
             constexpr const char* kPrefix = "engineon";
             constexpr size_t kLen = 8;
@@ -701,6 +736,7 @@ namespace vehlight {
     inline void CollectEngineOnNodes(CVehicle* v, VehicleLightData& d) {
         d.engineOnFrames.clear();
         d.taxiLightFrames.clear();
+        d.taxiExtrasResolved = false;
         if (!v || !v->m_pRwClump) return;
         RpClump* cl = reinterpret_cast<RpClump*>(v->m_pRwClump);
         RwFrame* root = CClumpModelInfo::GetFrameFromName(cl, "root");
@@ -1576,6 +1612,32 @@ namespace vehlight {
         }
 
         // No global current-TXD state was changed.
+    }
+
+    inline void ApplyTaxiTex(CVehicle* v, const TaxiLightNode& node, bool on) {
+        if (!node.sign) {
+            ApplyTex(v, node.frame, on);
+            return;
+        }
+        auto& data = gData.Get(v);
+        if (!data.texSwitchEnabled) return;
+        auto* geometry = RpAtomicGetGeometry(node.sign);
+        if (!geometry || RpGeometryGetNumMaterials(geometry) != 1) return;
+        auto* current = RpMaterialGetTexture(RpGeometryGetMaterial(geometry, 0));
+        if (!current) return;
+        const char* offName = kTaxiExtraOff[node.extra - 1];
+        const char* onName = kTaxiExtraOn[node.extra - 1];
+        const char* name = RwTextureGetName(current);
+        const char* desired = on ? onName : offName;
+        if (std::strcmp(name, desired) == 0) return;
+        if (std::strcmp(name, on ? offName : onName) != 0) return;
+        if (RwTexture* texture = AcquireVehicleLightTexture(v->m_nModelIndex, desired, data.mvlTxdSlot)) {
+            // These two extra meshes retain native extra names. The exact paired
+            // texture alias above identifies their materials after MVL cloning.
+            if (auto* privateGeometry = vehmaterial::PrivateGeometry(node.sign, true))
+                RpMaterialSetTexture(RpGeometryGetMaterial(privateGeometry, 0), texture);
+            RwTextureDestroy(texture);
+        }
     }
 
     /**

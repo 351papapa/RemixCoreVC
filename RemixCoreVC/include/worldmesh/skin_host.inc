@@ -49,6 +49,7 @@
         skinBytes-=it->second.bytes;releaseGroup(it->second.group);it=skinResources.erase(it);
       } else { ++it; }
     }
+    if (!diagnostics) return;
     log("gpu_skin attempts="+std::to_string(skinAttempts)+" draws="+std::to_string(skinDraws)+
       " builds="+std::to_string(skinBuilds)+" rejected="+std::to_string(skinRejected)+
       " geometries="+std::to_string(skinGeometries.size())+" resources="+std::to_string(skinResources.size())+
@@ -261,7 +262,10 @@
   }
   static bool __cdecl skinDispatch(void* pointer,uintptr_t) {
     auto& self=get();std::lock_guard<std::recursive_mutex> lock(self.mutex);
-    try { return self.trySkin(static_cast<RpAtomic*>(pointer)); }
+    auto atomic=static_cast<RpAtomic*>(pointer);
+    try {
+      return self.trySkin(atomic);
+    }
     catch(...) { ++self.failures;self.skinPalette.cancel();return false; }
   }
   static void __cdecl skinBeforeNative(void*) {

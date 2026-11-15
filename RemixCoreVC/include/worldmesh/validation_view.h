@@ -1,5 +1,5 @@
 #pragma once
-#include "CoreIni.h"
+#include "config_ini.h"
 #include "CCamera.h"
 #include "CClock.h"
 #include "CWeather.h"
@@ -21,13 +21,13 @@ public:
     active=false;id=0;
   }
   void poll(const std::filesystem::path& ini) {
-    testWeather=std::clamp(int(coreini::readIntW(L"Validation",L"Weather",0,ini.c_str())),0,6);
-    testHour=std::clamp(int(coreini::readIntW(L"Validation",L"Hour",12,ini.c_str())),0,23);
-    const int next=int(coreini::readIntW(L"Validation",L"View",0,ini.c_str()));
+    testWeather=std::clamp(int(worldmesh_ini::readIntW(L"Validation",L"Weather",0,ini.c_str())),0,6);
+    testHour=std::clamp(int(worldmesh_ini::readIntW(L"Validation",L"Hour",12,ini.c_str())),0,23);
+    const int next=int(worldmesh_ini::readIntW(L"Validation",L"View",0,ini.c_str()));
     if(next<=0){restore();return;}
     if(next==id)return;
     wchar_t value[256]{};float sx,sy,sz,tx,ty,tz;
-    coreini::readStringW(L"Validation",L"Camera",L"",value,256,ini.c_str());
+    worldmesh_ini::readStringW(L"Validation",L"Camera",L"",value,256,ini.c_str());
     if(swscanf_s(value,L"%f,%f,%f,%f,%f,%f",&sx,&sy,&sz,&tx,&ty,&tz)!=6)return;
     for(float v:{sx,sy,sz,tx,ty,tz})if(!std::isfinite(v) || std::abs(v)>100000)return;
     if(!active){hour=CClock::ms_nGameClockHours;minute=CClock::ms_nGameClockMinutes;second=CClock::ms_nGameClockSeconds;

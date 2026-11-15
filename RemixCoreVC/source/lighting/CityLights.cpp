@@ -8,7 +8,9 @@
 #include "CoronaBoard.h"
 #include "LocalStarburst.h"
 #include "GameLogPath.h"
+#include "ModuleLogSwitch.h"
 #include "LightSourceLog.h"
+#include "NativeIplLive.h"
 
 #include "CGame.h"
 #include "CClock.h"
@@ -31,6 +33,7 @@
 #include <cmath>
 #include <cstring>
 #include <cstdlib>
+#include <cerrno>
 #include <algorithm>
 #include <cstdarg>
 #include <unordered_map>
@@ -81,6 +84,7 @@ struct CityLampDef {
 };
 
 struct CityLamp {
+    uint64_t nativeIplRecord = 0;
     bool sourceIsProvider = false;
     bool fromBridge = false;
     float rawCorona = 0.0f, rawPoint = 0.0f;
@@ -120,6 +124,10 @@ struct CityAddCorona {
     // (see CityMetaTokens). 0 = use legacy [CityLights] RadianceScale path.
     bool hasRad = false;
     float rad = 0.f;
+    // Optional canonical-row comment tag. Absent/invalid keeps the shape's
+    // existing default; explicit zero disables only this light's volumetrics.
+    bool hasVolumetric = false;
+    float volumetric = 0.f;
     char section[48] = { 0 };
     bool streetFixture = false;
 };
@@ -225,6 +233,7 @@ static void BridgeNativeTakeover(int area, bool outdoor) {
     for (size_t i = 0; i < g_bridgeLamps.size(); ++i) {
         if (g_bridgeClaimed.count(i)) continue;
         auto& lamp = g_bridgeLamps[i];
+        if (nativeipl::live::isRecordSuppressed(lamp.nativeIplRecord)) continue;
         auto dit = g_cityDefs.find(lamp.modelIndex);
         if (dit == g_cityDefs.end() || lamp.defIndex < 0 ||
             static_cast<size_t>(lamp.defIndex) >= dit->second.size()) continue;
@@ -290,7 +299,7 @@ static void CityLog(const char* fmt, ...) {
     }
     va_list ap;
     va_start(ap, fmt);
-    FILE* f = fopen(GameLogPath("CityLights.log"), "a");
+    FILE* f = modulelog::open<modulelog::RtxLights>("CityLights.log", "a");
     if (f) {
         vfprintf(f, fmt, ap);
         fputc('\n', f);
@@ -414,7 +423,48 @@ static CityMetaTokens CityStripMetaTokens(char* line) {
 // RAD: radiance of the brightest channel (max-channel = RAD * radScale).
 //      Corona-derived rows: (maxC/255)*CoronaRadianceScale (40); pointlight-
 //      derived rows: (maxC/255)*AddLightRadianceScale (10).
+// Optional comment metadata: @volumetric=<decimal> overrides the emitted
+// sphere/disk/rect volumetric scale. Runtime accepts [0, FLOAT16_MAX), not
+// FLOAT16_MAX itself. Invalid or duplicate tags inherit the existing default.
 // ============================================================
+static bool CityParseVolumetricTag(const char* tag, float& result) {
+    static const char prefix[] = "@volumetric=";
+    if (strncmp(tag, prefix, sizeof(prefix) - 1) != 0) return false;
+    const char* value = tag + sizeof(prefix) - 1;
+    const char* p = value;
+    if (*p == '+') ++p;
+    bool digit = false;
+    while (*p >= '0' && *p <= '9') { digit = true; ++p; }
+    if (*p == '.') {
+        ++p;
+        while (*p >= '0' && *p <= '9') { digit = true; ++p; }
+    }
+    if (!digit) return false;
+    if (*p == 'e' || *p == 'E') {
+        ++p;
+        if (*p == '+' || *p == '-') ++p;
+        const char* exponent = p;
+        while (*p >= '0' && *p <= '9') ++p;
+        if (p == exponent) return false;
+    }
+    if (*p) return false; // No suffix, hex, NaN/Inf, locale comma or partial parse.
+    char* end = nullptr;
+    errno = 0;
+    const double parsed = std::strtod(value, &end);
+    if (errno == ERANGE || end == value || *end || !std::isfinite(parsed) ||
+        parsed < 0.0 || parsed >= 65504.0) return false;
+    const float scale = static_cast<float>(parsed);
+    // Reject overflow-to-boundary and underflow-to-zero during float conversion.
+    if (!std::isfinite(scale) || scale >= 65504.f || (parsed > 0.0 && scale == 0.f)) return false;
+    result = scale;
+    return true;
+}
+
+static float CityAdditionalVolumetric(const CityAddCorona& c, float inherited) {
+    const float requested = c.hasVolumetric ? c.volumetric : inherited;
+    return RemixLights_AreaVolumetricScale(c.areaId, CGame::currArea, requested);
+}
+
 static bool CityParseCanonicalRow(char* ln, CityAddCorona& c, bool usdGroup) {
     // A provider-owned row is tagged by the generator with "# @2dfx".  Keep
     // the marker out of the numeric parser but retain the ownership bit for
@@ -422,6 +472,10 @@ static bool CityParseCanonicalRow(char* ln, CityAddCorona& c, bool usdGroup) {
     c.bridgeDuplicate = strstr(ln, "# @2dfx") != nullptr;
     bool fromUsd = usdGroup;
     bool explicitCorona = false;
+    c.hasVolumetric = false;
+    c.volumetric = 0.f;
+    unsigned volumetricTags = 0;
+    bool validVolumetric = false;
     if (char* comment = strchr(ln, '#')) {
         *comment = 0;
         // Explicit per-light provenance survives moving a row out of a generated block.
@@ -430,8 +484,13 @@ static bool CityParseCanonicalRow(char* ln, CityAddCorona& c, bool usdGroup) {
              tag = strtok_s(nullptr, " \t\r\n", &context)) {
             if (strcmp(tag, "@usd") == 0) fromUsd = true;
             if (strcmp(tag, "@corona") == 0) explicitCorona = true;
+            if (strncmp(tag, "@volumetric=", 12) == 0) {
+                ++volumetricTags;
+                validVolumetric = CityParseVolumetricTag(tag, c.volumetric);
+            }
         }
     }
+    c.hasVolumetric = volumetricTags == 1 && validVolumetric;
     char* tok[17];
     int n = 0;
     char* p = ln;
@@ -740,6 +799,7 @@ int CityLights_Count() {
 // Pool scan: attach lamp defs to matching entities
 // ============================================================
 static void CityProcessEntity(CEntity* e, int stamp) {
+    if (nativeipl::live::isSuppressed(e)) return;
     short m = e->m_nModelIndex;
     if (m < 0) return;
     if ((size_t)(m >> 3) >= g_cityModelBits.size()) return;
@@ -773,6 +833,7 @@ static void CityProcessEntity(CEntity* e, int stamp) {
         if (w.z < -100.f || w.z > kCityMaxWorldZ) continue;
 
         CityLamp& lamp = lamps[k];
+        lamp.nativeIplRecord = nativeipl::live::recordId(e);
         lamp.entity = (uintptr_t)e;
         lamp.modelIndex = (uint16_t)m;
         lamp.defIndex = (int)k;
@@ -822,6 +883,7 @@ static void CityPruneLamps(int stamp) {
 static void CityEmitLamp(const CityLamp& lamp, const CityLampDef& def,
     const RwV3d& cam, float camDist, float farClip, float timeAlpha, unsigned int ms)
 {
+    if (nativeipl::live::isRecordSuppressed(lamp.nativeIplRecord)) return;
     // Whole-city takeover: no distance-band skip. Every lamp within farClip is
     // emitted; doubles with native coronas/pointlights are handled by the 3m
     // dedup in the caller. Alpha only fades out near farClip to avoid pop-in.
@@ -917,7 +979,8 @@ static void CityEmitLamp(const CityLamp& lamp, const CityLampDef& def,
             eb = rp->emitB / 255.f * intensity * rp->radScale * radScale;
         }
         // 位置匹配的 RectLight 按配置的输出坐标 (posX1/Y1/Z1) 重新输出
-        SubmitCityRectLight(hash, rp->outX, rp->outY, rp->outZ, er, eg, eb, *rp, rp->volScale);
+        SubmitCityRectLight(hash, rp->outX, rp->outY, rp->outZ, er, eg, eb, *rp,
+            RemixLights_AreaVolumetricScale(def.areaId, CGame::currArea, rp->volScale));
     }
     else if (dp) {
         float er, eg, eb;
@@ -939,14 +1002,15 @@ static void CityEmitLamp(const CityLamp& lamp, const CityLampDef& def,
             grown.xRadius *= scale;
             grown.yRadius *= scale;
         }
-        SubmitCityDiskLight(hash, lamp.x, lamp.y, lamp.z, er, eg, eb, grown, grown.volScale);
+        SubmitCityDiskLight(hash, lamp.x, lamp.y, lamp.z, er, eg, eb, grown,
+            RemixLights_AreaVolumetricScale(def.areaId, CGame::currArea, grown.volScale));
     }
     else {
         SubmitCityLight(hash, lamp.x, lamp.y, lamp.z,
             normR * intensity * cityRadiance * radScale,
             normG * intensity * cityRadiance * radScale,
             normB * intensity * cityRadiance * radScale,
-            sr, cityVolumetric);
+            sr, RemixLights_AreaVolumetricScale(def.areaId, CGame::currArea, cityVolumetric));
     }
 }
 
@@ -1001,6 +1065,7 @@ static void CityBuildOricoorState() {
             }
         }
         for (const auto& lamp : g_bridgeLamps) {
+            if (nativeipl::live::isRecordSuppressed(lamp.nativeIplRecord)) continue;
             const float dx = lamp.x - c.oriX, dy = lamp.y - c.oriY, dz = lamp.z - c.oriZ;
             if (dx * dx + dy * dy + dz * dz <= r2) {
                 hit = true;
@@ -1207,7 +1272,7 @@ static void CitySubmitAdditional(const RwV3d& cam, float farClip, float timeAlph
                 eb = rp->emitB / 255.f * intensity * rp->radScale * radScale;
             }
             // 位置匹配的 RectLight 按配置的输出坐标 (posX1/Y1/Z1) 重新输出
-            SubmitCityRectLight(hash, rp->outX, rp->outY, rp->outZ, er, eg, eb, *rp, rp->volScale);
+            SubmitCityRectLight(hash, rp->outX, rp->outY, rp->outZ, er, eg, eb, *rp, CityAdditionalVolumetric(c, rp->volScale));
             s_cityEmitted++;
         }
         else if (dp) {
@@ -1222,7 +1287,7 @@ static void CitySubmitAdditional(const RwV3d& cam, float farClip, float timeAlph
                 eg = dp->emitG / 255.f * intensity * dp->radScale * radScale;
                 eb = dp->emitB / 255.f * intensity * dp->radScale * radScale;
             }
-            SubmitCityDiskLight(hash, c.x, c.y, c.z, er, eg, eb, *dp, dp->volScale);
+            SubmitCityDiskLight(hash, c.x, c.y, c.z, er, eg, eb, *dp, CityAdditionalVolumetric(c, dp->volScale));
             s_cityEmitted++;
         }
         else {
@@ -1230,7 +1295,7 @@ static void CitySubmitAdditional(const RwV3d& cam, float farClip, float timeAlph
                 normR * lumScale * radScale,
                 normG * lumScale * radScale,
                 normB * lumScale * radScale,
-                sr, g_cityVolumetric);
+                sr, CityAdditionalVolumetric(c, g_cityVolumetric));
             s_cityEmitted++;
         }
     }
@@ -1341,6 +1406,7 @@ void CityLights_Submit() {
         for (auto& kv : g_cityLamps) {
             auto& lamps = kv.second;
             for (auto& lamp : lamps) {
+                if (nativeipl::live::isRecordSuppressed(lamp.nativeIplRecord)) { cStale++; continue; }
                 // frameSeen is the pool-scan generation, not a per-frame
                 // emission stamp.  Pool scans are intentionally throttled
                 // while the camera is stationary; treating an unchanged
@@ -1413,6 +1479,7 @@ void CityLights_Submit() {
             if (index < g_bridgeLamps.size()) g_bridgeLamps[index].frameSeen = -1;
         for (auto& lamp : g_bridgeLamps) {
             if (lamp.frameSeen != stamp) { cStale++; continue; }
+            if (nativeipl::live::isRecordSuppressed(lamp.nativeIplRecord)) { cStale++; continue; }
 
             const float dx = lamp.x - cam.x, dy = lamp.y - cam.y, dz = lamp.z - cam.z;
             const float dist = sqrtf(dx * dx + dy * dy + dz * dz);

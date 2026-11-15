@@ -15,6 +15,7 @@
 #include <cstdarg>
 #include <cmath>
 #include <new>          // std::nothrow
+#include "ModuleLogSwitch.h"
 
 // =============================================================================
 // 1. 配置
@@ -97,6 +98,7 @@ static const char* ModPath(const char* name, char* out, size_t n)
 
 static void LogToFile(const char* fmt, ...)
 {
+    if (!modulelog::enabled<modulelog::RtxLights>()) return;
     if (g_logCSReady) EnterCriticalSection(&g_logCS);
 
     char path[MAX_PATH];

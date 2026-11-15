@@ -16,6 +16,15 @@ inline Vec probeTarget(Vec origin,Vec light,float radius,unsigned step) {
     if (step==4) offset={-up.x,-up.y,-up.z};
     return {light.x+radius*offset.x,light.y+radius*offset.y,light.z+radius*offset.z};
 }
+inline bool clearRefreshGrace(bool hasResult,bool blocked,bool moving,bool pending,
+    uint32_t age,uint32_t maxAgeMs,uint32_t refreshMs,float cameraDeltaSq,float lightDeltaSq,float tolerance) {
+    return hasResult && !blocked && !moving && pending && age<=uint64_t(maxAgeMs)+refreshMs
+        && cameraDeltaSq<=tolerance*tolerance && lightDeltaSq<=.01f;
+}
+inline bool prioritizeClearRefresh(bool hasResult,bool blocked,uint32_t age,uint32_t maxAgeMs,uint32_t refreshMs) {
+    const uint32_t deadline=maxAgeMs>refreshMs?maxAgeMs-refreshMs:0;
+    return hasResult && !blocked && age>=deadline;
+}
 struct ProbeProgress {
     unsigned step=0;
     bool blocked=false;

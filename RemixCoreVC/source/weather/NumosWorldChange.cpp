@@ -2,6 +2,7 @@
 
 #include "CGame.h"
 #include "GameLogPath.h"
+#include "ModuleLogSwitch.h"
 #include "plugin.h"
 
 #include <bridge_remix_api.h>
@@ -40,7 +41,7 @@ void Log(const char* format, ...) {
     va_end(args);
 
     if (!s_logFile) {
-        fopen_s(&s_logFile, GameLogPath("RemixCoreVC_NumosWorld.log"), "w");
+        s_logFile = modulelog::open<modulelog::Environment>("RemixCoreVC_NumosWorld.log", "w");
     }
     if (s_logFile) {
         const ULONGLONG now = GetTickCount64();

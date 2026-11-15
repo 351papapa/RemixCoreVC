@@ -1,5 +1,6 @@
 ﻿#pragma once
 #include "CoreIni.h"
+#include "ModuleLogSwitch.h"
 #include "effect_migration_policy.h"
 #include "authored_particle_profiles.h"
 #include "particle_effect_settings.h"
@@ -30,8 +31,10 @@ inline std::wstring Path(const wchar_t* name){
     slash[1]=0;return std::wstring(path)+name;
 }
 inline void Log(const char* message){
-    FILE* f=nullptr;
-    if(PluginLogFopenS(&f,GameLogPath("ParticleMigration.log"),"a")==0 && f){fprintf(f,"%s\n",message);fclose(f);}
+    if (FILE* f = modulelog::open<modulelog::ParticleAnchors>("ParticleMigration.log", "a")) {
+        fprintf(f, "%s\n", message);
+        fclose(f);
+    }
 }
 inline void Load(){
     if(loaded)return;loaded=true;vehremix::LoadConfig();

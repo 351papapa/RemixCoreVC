@@ -1,10 +1,6 @@
 // Included inside CityLights.cpp after its structures and state.
 static std::vector<CityLamp> g_bridgeLamps;
 
-// See the note above. This must come after g_bridgeLamps exists.
-static bool BridgeFiltersAdditional(size_t i){
- return !g_bridgeLamps.empty() && i<g_cityAddCoronas.size() && g_cityAddCoronas[i].bridgeDuplicate;
-}
 static std::unordered_set<uint64_t> g_bridgeOwned;
 static bool g_bridgeLive=false;
 // 1 = legacy provider (effect index), 2 = provider supplies the traffic-light
@@ -12,6 +8,18 @@ static bool g_bridgeLive=false;
 static uint32_t g_bridgeAbiVersion=0;
 static std::vector<int> g_bridgeAdditionalSource;
 static std::unordered_set<size_t> g_bridgeClaimed;
+static bool BridgeFiltersAdditional(size_t i){
+    if(!g_bridgeLamps.empty() && i<g_cityAddCoronas.size() && g_cityAddCoronas[i].bridgeDuplicate) return true;
+    // Both takeover classification and final emission must ignore a row whose
+    // explicitly mapped provider source has been removed. Otherwise a hidden
+    // row could suppress an unrelated source without supplying its replacement.
+    if(i<g_bridgeAdditionalSource.size()) {
+        const int source=g_bridgeAdditionalSource[i];
+        if(source>=0 && size_t(source)<g_bridgeLamps.size() &&
+           nativeipl::live::isRecordSuppressed(g_bridgeLamps[size_t(source)].nativeIplRecord)) return true;
+    }
+    return false;
+}
 static uint64_t BridgeCell(int x,int y){return (uint64_t(uint32_t(x))<<32)|uint32_t(y);}
 static void BridgeMapAdditional(){
     g_bridgeAdditionalSource.assign(g_cityAddCoronas.size(),-1);g_bridgeClaimed.clear();
@@ -41,7 +49,8 @@ static void BridgeMapAdditional(){
 // stays empty, nothing replaces the rows, and every one of the 3591 "@2dfx" rows
 // (including 1071 street lamps and all the purple bridge lights) was dropped by
 // both paths. The condition is therefore "the provider is really giving us lamps",
-// not "its module is present". The definition sits above, right after g_bridgeLamps.
+// not "its module is present". NoIPL additionally gates a row explicitly mapped
+// to a removed provider lamp; unassociated world-anchored rows stay independent.
 
 static bool g_bridgeEnabled=true,g_bridgeGrow=true;
 static float g_bridgeGrowStart=260.0f,g_bridgeGrowEnd=1000.0f,g_bridgeGrowMax=4.0f;
@@ -94,6 +103,8 @@ static void BridgeRefresh(int stamp) {
         g_bridgeOwned.insert(BridgeKey(src.entity,src.model,index));
         if(!src.active)continue;
         CityLamp lamp{};lamp.entity=src.entity;lamp.modelIndex=uint16_t(src.model);lamp.defIndex=index;
+        lamp.nativeIplRecord=nativeipl::live::stableSourceRecordId(src.entity,int(src.model),
+            src.localX,src.localY,src.localZ,src.x,src.y,src.z);
         lamp.x=src.x;lamp.y=src.y;lamp.z=src.z;lamp.frameSeen=stamp;
         lamp.rawCorona=src.coronaSize;lamp.rawPoint=src.pointRange;lamp.fromBridge=true;lamp.sourceIsProvider=true;
         lamp.facingEW=fabsf(src.localX)>fabsf(src.localY);

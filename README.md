@@ -22,7 +22,7 @@ Remix 提供灯光和材质数据，并通过 F10 面板提供运行时配置。
 
 提供游戏内 ImGui 菜单，分为场景灯光、灯晕与灯芯、车辆与灯光、水面交互、天空与日月、
 天气、粒子特效、渲染方式、视锥与 LOD、Vegetation IPL、DFF Capture 和 Texture Hash
-等页面。所有页面共享保存、还原和未保存状态提示。
+等页面。原生 IPL 和日志也有独立页面。所有页面共享保存、还原和未保存状态提示。
 
 ### 灯光系统
 
@@ -70,6 +70,11 @@ MVL 自定义模型兼容，以及排气火焰、尾气、胎烟和车辆相关�
 一致的可见性决策，植被关闭时不会继续创建对应实例。该模块拥有独立设置页面，同时支持
 `F5` 快速开关。
 
+### 原生 IPL
+
+按 IPL 文件控制原版地图放置项。F10 原生 IPL 页面可检索并切换可管理的条目。
+保存后，菜单显示需要重新加载世界或重启游戏的设置。
+
 ### WorldMesh
 
 把游戏世界建筑和蒙皮网格提交给 Remix，支持原生/保留实例等渲染模式、材质缓存、绘制
@@ -90,7 +95,11 @@ MVL 自定义模型兼容，以及排气火焰、尾气、胎烟和车辆相关�
 ### Texture Hash
 
 通过 Remix 运行时的纹理接口记录 TXD、纹理名称、尺寸和实际 Hash。支持手动请求和自动
-扫描，使用有界任务队列避免阻塞游戏线程，结果写入可分卷的 CSV 日志。
+扫描，使用有界任务队列避免阻塞游戏线程。记录器按纹理标识检查已有 CSV 并合并重复的成功结果。
+
+### 日志
+
+F10 日志页面集中控制各模块的诊断输出。页面会标出保存后即时读取和重启游戏后生效的设置。
 
 ### Remix API 与兼容层
 
@@ -99,7 +108,8 @@ MVL 自定义模型兼容，以及排气火焰、尾气、胎烟和车辆相关�
 
 ## 构建
 
-需要兼容的 x86 Visual Studio 工具链和 Plugin SDK。先设置 Plugin SDK 路径：
+需要支持 v145 的 Visual Studio MSVC 工具链、Windows SDK 和已构建 x86 `plugin_vc.lib` 的
+Plugin SDK。先设置 Plugin SDK 路径：
 
 ```powershell
 $env:PLUGIN_SDK_DIR = '<plugin-sdk 完整路径>'
@@ -120,9 +130,8 @@ $env:PLUGIN_SDK_DIR = '<plugin-sdk 完整路径>'
 <游戏目录>\VCRTXRemix\RemixCore.ini
 ```
 
-如果该文件已经存在，不要覆盖；新版首次启动只会补齐缺失键。
-如果是从旧版模块升级、还没有 `RemixCore.ini`，应先启动一次让旧文件完成迁移，
-再对照模板补充新选项；不要在迁移前复制模板，否则模板中的默认值会被视为已有值。
+如果该文件已经存在，请保留现有设置并对照模板补充需要的选项。
+从旧版独立模块升级时，请把其设置合并到下文对应的统一配置分区。
 
 3. 将仓库中的 `RemixCoreVC/assets/VCRTXRemix/Textures` 内容复制到：
 
@@ -139,13 +148,16 @@ $env:PLUGIN_SDK_DIR = '<plugin-sdk 完整路径>'
 <游戏目录>\rtx-remix\mods\RTXLights_StadiumLED
 ```
 
+使用光晕卡片或拾取物自定义星形的安装还需配套提供 `lens_flare_identity.dds`、
+`rtx_pickup_star.txd` 和相关 Remix 材质。插件从游戏的 `VCRTXRemix\Textures` 目录加载这些资源。
+
 源码位于 `RemixCoreVC/source`，头文件位于 `RemixCoreVC/include`，模块说明位于
 `RemixCoreVC/docs`。
 
 ## 配置
 
 RemixCoreVC 自己管理的灯光、车辆灯、天空亮度、粒子、水体、DFF Capture、
-WorldMesh、Vegetation IPL、NoCull/LOD 和日志设置全部位于同一份
+WorldMesh、Vegetation IPL、原生 IPL、NoCull/LOD 和日志设置位于同一份
 `VCRTXRemix\RemixCore.ini`。分区名保留原模块前缀，例如：
 
 ```ini
@@ -154,17 +166,20 @@ WorldMesh、Vegetation IPL、NoCull/LOD 和日志设置全部位于同一份
 [DffCapture.Capture]
 [WorldMeshVC.WorldMesh]
 [VegetationIPL.Settings]
-[NoCull.Culling]
-[Logging.DffCapture]
+[NoIPL.Settings]
+[GTAVC_NoCull_MVL.Culling]
+[PluginLogging.DffCapture]
 ```
 
 旧版 `RTXLights.ini`、`VehLightsRTX.ini`、`VehLights.ini`、`SkyBrightness.ini`、
 `ParticleEffects.ini`、`ParticleAnchors.ini`、`WaterLab.ini`、
 `WaterWaves.ini`、`DffCapture.ini`、`WorldMeshVC.ini`、
-`VegetationIPL.ini`、`GTAVC_NoCull_MVL.ini` 和 `PluginLogging.ini`
-会在首次启动时迁移到统一文件。统一文件中已有的值优先，只补充缺失键。
-确认迁移结果并可删除不再被其他插件读取的旧文件。`PluginLogging.ini`
-可能仍被外部插件共用，删除前请先检查这些插件。`imgui.ini` 不再生成。
+`VegetationIPL.ini`、`NoIPL.ini`、`GTAVC_NoCull_MVL.ini` 和 `PluginLogging.ini`
+的配置项会补入统一文件。旧版统一文件中的 `NoCull.*` 和 `Logging.*` 也会迁移到
+`GTAVC_NoCull_MVL.*` 和 `PluginLogging.*`，已有的新版键优先。独立插件仍可读取自己的配置。
+
+F10 面板的「日志」页可管理各模块诊断。WorldMesh 帧测量由
+`[WorldMeshVC.Validation]` 的 `Measure` 控制，最多保留最近三份帧测量 CSV。
 
 `WeatherConfig.ini`、`VCBenchmark.ini`、`StreamingToggle.ini`、代理 INI 和
 其他独立插件自己的配置不属于 RemixCoreVC，不会被合并。

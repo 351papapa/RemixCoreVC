@@ -1,5 +1,6 @@
 #pragma once
 
+#include "AreaVolumetric.h"
 #include "Config.h"
 
 bool InitRemixApi();

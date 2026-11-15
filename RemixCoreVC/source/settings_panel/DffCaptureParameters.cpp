@@ -1,5 +1,5 @@
 #include "DffCaptureParameters.h"
-#include "dffcapture/DffCaptureModule.h"
+#include "../../include/dffcapture/DffCaptureModule.h"
 #include "PanelLanguage.h"
 #include "imgui.h"
 #include <cstdio>
@@ -26,7 +26,7 @@ void reset() { state = {}; }
 const char* glyphs() {
   return "单个模型范围模型起始结束名称名称可省略后缀大小写不限捕捉只在点击按钮后开始人物和载具均可捕捉稳定皮肤"
          "请输入有效的模型范围需满足已注册上限正在查询尚未注册模块游戏尚未就绪正在捕捉已排队当前网格输出"
-         "状态绘制调用收到哈希尚未连接真实哈希反馈仅可记录几何与材质清单停止捕捉开始捕捉暂停继续下一网格请先修正选择保存配置不会开始捕捉…";
+         "状态绘制调用收到哈希尚未连接真实哈希反馈仅可记录几何与材质清单停止捕捉开始捕捉请先修正选择保存配置不会开始捕捉…";
 }
 void draw(const wchar_t*) {
   auto info = vc_dff_capture::snapshot();
@@ -76,10 +76,6 @@ void draw(const wchar_t*) {
   if (info.running) {
     ImGui::Text("ID %d: %s", info.currentId, info.currentName.c_str());
     ImGui::Text("%s: %d / %d", text("当前网格", "Current mesh"), info.meshIndex, info.meshCount);
-    if (ImGui::Button(info.paused ? text("继续", "Resume") : text("暂停", "Pause")))
-      vc_dff_capture::requestPaused(!info.paused);
-    ImGui::SameLine();
-    if (ImGui::Button(text("下一网格", "Next mesh"))) vc_dff_capture::requestNextMesh();
   }
   ImGui::Text("%s: %u | %s: %u | %s: %u", text("绘制调用", "Draw calls"), info.drawCalls,
               text("收到哈希", "Runtime hash records"), info.observedHashes,

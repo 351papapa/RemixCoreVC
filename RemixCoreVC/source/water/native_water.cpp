@@ -4,8 +4,10 @@
 #endif
 #include "NativeWater.h"
 #include "CoreIni.h"
+#include "../../include/core/VcPluginConfigPath.h"
 #include "plugin.h"
 #include "Patch.h"
+#include "settings_panel/Panel.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
@@ -15,6 +17,7 @@ namespace vc_native_water {
 namespace {
 bool installed = false;
 bool reduced = false;
+bool keyHeld = false;
 ULONGLONG nextRead = 0;
 std::string ini;
 float walk = 70.f, boat = 120.f;
@@ -57,7 +60,7 @@ void install() {
     wchar_t executable[MAX_PATH]{};
     const DWORD size = GetModuleFileNameW(nullptr, executable, MAX_PATH);
     if (!size || size >= MAX_PATH) return;
-    ini = (std::filesystem::path(executable).parent_path() / L"VCRTXRemix" / L"WaterWaves.ini").string();
+    ini = vcconfig::path(std::filesystem::path(executable).parent_path(), L"WaterWaves.ini").string();
     installed = true;
     reload();
     nextRead = GetTickCount64() + 500;
@@ -70,12 +73,15 @@ void poll() {
         reload();
         nextRead = now + 500;
     }
+    const bool down = (GetAsyncKeyState('N') & 0x8000) != 0;
+    DWORD foreground = 0;
+    GetWindowThreadProcessId(GetForegroundWindow(), &foreground);
+    if (down && !keyHeld && foreground == GetCurrentProcessId() && !vc_settings::isOpen() &&
+        !(GetAsyncKeyState(VK_CONTROL) & 0x8000) && !(GetAsyncKeyState(VK_MENU) & 0x8000)) {
+        reduced = !reduced;
+        distances();
+    }
+    keyHeld = down;
 }
 bool available() { return installed; }
-bool reducedDistance() { return reduced; }
-void setReducedDistance(bool value) {
-    if (!installed || reduced == value) return;
-    reduced = value;
-    distances();
-}
 }

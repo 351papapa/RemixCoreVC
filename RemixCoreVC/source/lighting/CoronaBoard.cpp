@@ -1,5 +1,7 @@
+#include <atomic>
 #include "CoreIni.h"
 #include "CoronaBoard.h"
+#include <remix_local_coronas.h>
 #include "CoronaBoardMath.h"
 #include "LensFlareProfile.h"
 #include "LocalStarburst.h"
@@ -12,6 +14,7 @@
 #include "CScene.h"
 #include "RemixLights.h"
 #include "GameLogPath.h"
+#include "ModuleLogSwitch.h"
 
 #include "rw/rwcore.h"
 #include "remix/remix_c.h"
@@ -30,6 +33,15 @@
 
 namespace coronaboard {
 
+
+// The VC SDK declares this getter but its library has no implementation.
+// Read RW's pending cache rather than IDirect3DDevice8's stale, unflushed state.
+// Verified in the shipped 1.0 executable: RwD3D8SetTextureStageState at 0x658310
+// writes value at 0x7876F8 + ((stage * 32 + type) * 8), then marks it dirty.
+static void FlareGetTextureStageState(RwUInt32 stage, RwUInt32 type, RwUInt32* value)
+{
+    *value = *reinterpret_cast<const RwUInt32*>(0x7876F8 + ((stage * 32 + type) * 8));
+}
 
 // Upper bound on boards submitted in one frame. The list is filled first-come-
 // first-served, so an undersized cap does not drop a few: it drops whatever
@@ -187,7 +199,7 @@ void DiagProducerFrame()
         g_diagGated - prevGated, g_diagSection - prevSection, g_diagDuplicate - prevDuplicate,
         g_lampCount, g_diagDropped);
     OutputDebugStringA(dbg);
-    FILE* cbLog = fopen(GameLogPath("CoronaBoard.log"), "a");
+    FILE* cbLog = modulelog::open<modulelog::RtxLights>("CoronaBoard.log", "a");
     if (cbLog) { fprintf(cbLog, "%s\n", dbg); fclose(cbLog); }
     prevBegin = g_diagBeginCalls;
     prevPushed = g_diagPushed;
@@ -244,7 +256,7 @@ void DiagRenderPath()
         g_lampCount,
         Scene.m_pCamera ? 1 : 0);
     OutputDebugStringA(dbg);
-    FILE* cbLog = fopen(GameLogPath("CoronaBoard.log"), "a");
+    FILE* cbLog = modulelog::open<modulelog::RtxLights>("CoronaBoard.log", "a");
     if (cbLog) { fprintf(cbLog, "%s\n", dbg); fclose(cbLog); }
 
     prevEnter = g_diagEnter;
@@ -261,6 +273,9 @@ void DiagSpriteCall(bool pendingCapture)
 // Config: [CoronaBoard] in VCRTXRemix\RTXLights.ini
 // ============================================================
 struct BoardConfig {
+    float renderBackend = 0; // 0 IM3D, 1 Remix mesh, 2 RTX filter.
+    bool coreFallback = true;
+    float coreFalloff = 6.0f;
     bool  enabled = false;
     float dIn0 = 40.0f;     // <= this distance: fully invisible
     float dIn1 = 80.0f;     // >= this distance: fade-in complete (full)
@@ -310,7 +325,6 @@ struct BoardConfig {
 
     // Backend: 0 = im3d raster only (stock-like look, proven path),
     //          1 = Remix API mesh + emissive material (ray-traced, reflections).
-    int   backend = 0;
     // Emissive strength for Backend=1, multiplied by Brightness.
     //
     // The chain is emissive = emissiveColorConstant * emissiveTexture.rgb * intensity,
@@ -362,6 +376,13 @@ static void LoadConfig()
     };
 
     g_cfg.enabled   = coreini::readIntA("CoronaBoard", "Enable", 0, iniPath) != 0;
+    const bool legacyPostFx = coreini::readIntA("CoronaBoard", "CorePostFx", 0, iniPath) != 0;
+    const int legacyBackend = coreini::readIntA("CoronaBoard", "Backend", 0, iniPath);
+    g_cfg.renderBackend = float(std::clamp(int(coreini::readIntA("CoronaBoard", "RenderBackend",
+        legacyPostFx ? 2 : legacyBackend == 1 ? 1 : 0, iniPath)), 0, 2));
+    g_cfg.coreFallback = coreini::readIntA("CoronaBoard", "CorePostFxFallback", 1, iniPath) != 0;
+    g_cfg.coreFalloff = readCfg("CorePostFxFalloff", 6.0f);
+    if (!std::isfinite(g_cfg.coreFalloff) || g_cfg.coreFalloff < 1.f || g_cfg.coreFalloff > 32.f) g_cfg.coreFalloff = 6.f;
     g_cfg.dIn0      = readCfg("NearFadeEnd", g_cfg.dIn0);
     g_cfg.dIn1      = readCfg("NearFadeStart", g_cfg.dIn1);
     g_cfg.dOut0     = readCfg("FarFadeStart", g_cfg.dOut0);
@@ -397,7 +418,6 @@ static void LoadConfig()
     coreini::readStringA("CoronaBoard", "Sections",
         "MTraffic,BillBd",
         g_cfg.sections, sizeof(g_cfg.sections), iniPath);
-    g_cfg.backend   = coreini::readIntA("CoronaBoard", "Backend", 0, iniPath);
 
     {
         char tex[64] = { 0 };
@@ -410,7 +430,6 @@ static void LoadConfig()
         }
         g_cfg.emissiveIntensity = readCfg("EmissiveIntensity", g_cfg.emissiveIntensity);
         if (g_cfg.emissiveIntensity < 0.f) g_cfg.emissiveIntensity = 0.f;
-        if (g_cfg.backend != 1) g_cfg.backend = 0;
     }
 
     // Sanity: dIn0 <= dIn1 <= dOut0 < dOut1. Shared with the offline test so the
@@ -433,16 +452,15 @@ static void LoadConfig()
     if (g_cfg.growMax > 16.f) g_cfg.growMax = 16.f;
     if (!(g_cfg.growEnd > g_cfg.growStart)) g_cfg.growEnd = g_cfg.growStart + 1.f;
     if (g_cfg.emissiveIntensity < 0.f) g_cfg.emissiveIntensity = 0.f;
-    if (g_cfg.backend != 1) g_cfg.backend = 0;
 
     char dbg[256];
     _snprintf_s(dbg, sizeof(dbg), _TRUNCATE,
         "[CoronaBoard] cfg enable=%d fadeIn=%.1f..%.1f fadeOut=%.1f..%.1f dMax=%.1f sizeScale=%.3f angSize=%.4f backend=%d",
         (int)g_cfg.enabled, g_cfg.dIn0, g_cfg.dIn1,
         g_cfg.dOut0, g_cfg.dOut1, g_cfg.dMax, g_cfg.szScale,
-        g_cfg.angSize, g_cfg.backend);
+        g_cfg.angSize, int(g_cfg.renderBackend));
     OutputDebugStringA(dbg);
-    FILE* cbLog = fopen(GameLogPath("CoronaBoard.log"), "a");
+    FILE* cbLog = modulelog::open<modulelog::RtxLights>("CoronaBoard.log", "a");
     if (cbLog) { fprintf(cbLog, "%s\n", dbg); fclose(cbLog); }
 }
 
@@ -724,7 +742,7 @@ static void DumpCoronaRasterOnce()
         "[CoronaBoard] dump: wrote corona_vanilla.dds %dx%d d=%d stride=%d dxt1=%d kind=%d score=%d",
         w, h, depth, stride, (int)isDxt1, bestKind, bestScore);
     OutputDebugStringA(dbg);
-    FILE* cbLog = fopen(GameLogPath("CoronaBoard.log"), "a");
+    FILE* cbLog = modulelog::open<modulelog::RtxLights>("CoronaBoard.log", "a");
     if (cbLog) { fprintf(cbLog, "%s\n", dbg); fclose(cbLog); }
 }
 
@@ -841,6 +859,29 @@ static RwTexture* BuildCoronaTextureFromDds(const char* path)
     return texture;
 }
 
+// The runtime hashes this same independent DDS for the flare material profile.
+// RwRasterGetStride is an SDK struct macro, not a runtime accessor on this build.
+static RwTexture* LensFlareTexture()
+{
+    static RwTexture* texture = nullptr;
+    static bool tried = false;
+    if (tried) return texture;
+    tried = true;
+    char path[MAX_PATH] = { 0 };
+    GetModuleFileNameA(nullptr, path, MAX_PATH);
+    char* slash = strrchr(path, '\\');
+    if (slash) *(slash + 1) = '\0'; else path[0] = '\0';
+    strcat_s(path, "VCRTXRemix\\Textures\\lens_flare_identity.dds");
+    texture = BuildCoronaTextureFromDds(path);
+    FILE* log = modulelog::open<modulelog::RtxLights>("CoronaBoard.log", "a");
+    if (log) {
+        fprintf(log, "[LensFlare] identity=%s texture=%s format=BGRA8 alpha=255 blend=ONE/ONE\n",
+            path, texture ? "ready" : "FAILED");
+        fclose(log);
+    }
+    return texture;
+}
+
 // Resolves the configured texture across the same bases the mesh backend tries, then builds
 // the runtime texture once. A missing or unreadable file returns null so the caller keeps the
 // game's own artwork instead of drawing untextured quads.
@@ -876,7 +917,7 @@ static RwTexture* CoronaTextureFromDds()
         }
     }
 
-    FILE* log = fopen(GameLogPath("CoronaBoard.log"), "a");
+    FILE* log = modulelog::open<modulelog::RtxLights>("CoronaBoard.log", "a");
     if (log) {
         fprintf(log, "[CoronaBoard] im3d texture from DDS \"%s\": %s\n",
             narrow, s_texture ? "ok" : "FAILED, keeping the game's own corona");
@@ -1316,12 +1357,66 @@ static bool SubmitStars(const remixapi_LocalStarburstSource* stars, uint32_t cou
     return submit && submit(REMIXAPI_LOCAL_STARBURST_VERSION, sizeof(*stars), count, stars) == REMIXAPI_ERROR_CODE_SUCCESS;
 }
 
+static std::atomic<const char*> g_coreReason{"no frame submitted"};
+static std::atomic<int> g_coreRequested{0}, g_coreActual{0}, g_coreCandidates{0}, g_coreAccepted{0};
+static std::atomic<uint64_t> g_coreRuntimeStatus{0};
+
+void CoreStatus(char* buffer, size_t capacity) {
+    const char* backends[] = { "hidden", "IM3D", "Remix mesh", "RTX filter" };
+    const uint64_t runtime = g_coreRuntimeStatus.load();
+    snprintf(buffer, capacity, "Requested: %s | actual: %s | candidates: %d | accepted: %d\n%s\nRuntime frame %u: %s (count %u)",
+        backends[std::clamp(g_coreRequested.load(), 0, 3)], backends[std::clamp(g_coreActual.load(), 0, 3)], g_coreCandidates.load(), g_coreAccepted.load(),
+        g_coreReason.load(), uint32_t(runtime >> 32),
+        remixapi::local_coronas::stateName(static_cast<remixapi::local_coronas::State>(runtime & 255)), uint32_t(runtime >> 8) & 0xffffffu);
+}
+
+// The capability handshake is essential: old runtimes accept arbitrary game
+// keys as ordinary strings, which must never suppress a real raster draw.
+static bool SubmitCores(const remixapi::local_coronas::Source* cores, uint32_t count)
+{
+    if (!g_remixInitialized || !g_remixInterface.GetGameValue || !g_remixInterface.SetGameValue) { g_coreReason = "runtime bridge unavailable"; return false; }
+    static HMODULE checkedModule = nullptr;
+    static DWORD lastProbe = 0;
+    static bool supported = false;
+    const HMODULE module = GetModuleHandleA("d3d9.dll");
+    const DWORD now = GetTickCount();
+    if (module != checkedModule) { checkedModule = module; supported = false; lastProbe = 0; }
+    if (!supported) {
+        if (lastProbe && DWORD(now - lastProbe) < 1000) return false;
+        lastProbe = now;
+        char version[8]{}; uint32_t actual = 0;
+        supported = g_remixInterface.GetGameValue(remixapi::local_coronas::capabilityKeyV2,
+            version, sizeof(version), &actual) == REMIXAPI_ERROR_CODE_SUCCESS && actual == 2 && version[0] == '2' && version[1] == 0;
+        if (!supported) { g_coreReason = "runtime does not support corona filter v2"; return false; }
+    }
+    std::string packet;
+    if (!remixapi::local_coronas::encode(cores, count, packet, true)) { g_coreReason = "invalid core record or duplicate source ID"; return false; }
+    // The explicit fallback policy decides whether a rejected batch is drawn.
+    static DWORD lastStatus = 0;
+    if (DWORD(now - lastStatus) >= 500) {
+        lastStatus = now;
+        char status[80]{}; uint32_t length = 0;
+        unsigned state = 0, frame = 0, countRead = 0;
+        if (g_remixInterface.GetGameValue(remixapi::local_coronas::statusKey, status, sizeof(status), &length) == REMIXAPI_ERROR_CODE_SUCCESS
+            && sscanf_s(status, "%u %u %u", &state, &frame, &countRead) == 3)
+            g_coreRuntimeStatus = (uint64_t(frame) << 32) | (uint64_t(countRead) << 8) | state;
+    }
+    const bool accepted = g_remixInterface.SetGameValue(remixapi::local_coronas::submitKeyV2, packet.c_str()) == REMIXAPI_ERROR_CODE_SUCCESS;
+    g_coreReason = accepted ? "runtime owns the batch; filter switch controls display" : "runtime rejected: RTX/shaders unavailable, late or duplicate frame";
+    return accepted;
+}
+
 // Return false until a snapshot (possibly empty) was processed for this draw.
 static bool RenderBoards()
 {
     ++g_diagEnter;
 
     LoadConfig();
+    // Explicit settings reload can supply an arbitrary finite float.
+    g_cfg.renderBackend = std::isfinite(g_cfg.renderBackend) ? std::clamp(g_cfg.renderBackend, 0.f, 2.f) : 0.f;
+    g_coreRequested = g_cfg.enabled ? int(g_cfg.renderBackend) + 1 : 0;
+    g_coreActual = 0; g_coreCandidates = 0; g_coreAccepted = 0;
+    g_coreReason = g_cfg.enabled ? "no eligible cores or camera unavailable" : "host display disabled";
     if (!g_cfg.enabled) { ++g_diagExit[kExitDisabled]; return false; }
 
     // VehicleRender submits before the 2D drawing callback. City BeginLamps must
@@ -1383,7 +1478,11 @@ static bool RenderBoards()
     RwRenderStateGet(rwRENDERSTATEDESTBLEND, &oDst);
     RwRenderStateGet(rwRENDERSTATECULLMODE, &oCull);
 
-    const bool useMesh = (g_cfg.backend == 1) && RemixReady();
+    const bool corePostFx = int(g_cfg.renderBackend) == 2;
+    const bool useMesh = int(g_cfg.renderBackend) == 1 && RemixReady();
+    static remixapi::local_coronas::Source cores[remixapi::local_coronas::limit];
+    uint32_t coreCount = 0;
+    bool coreOverflow = false;
 
     RwRenderStateSet(rwRENDERSTATETEXTUREADDRESS, (void*)rwTEXTUREADDRESSCLAMP);
     RwRenderStateSet(rwRENDERSTATEZWRITEENABLE, (void*)FALSE);
@@ -1480,6 +1579,22 @@ static bool RenderBoards()
         const unsigned char g = (unsigned char)(L.g * f + 0.5f);
         const unsigned char b = (unsigned char)(L.b * f + 0.5f);
 
+        if (corePostFx) {
+            if (coreCount < remixapi::local_coronas::limit) {
+                auto& core = cores[coreCount++];
+                core = {};
+                core.position[0] = L.x; core.position[1] = L.y; core.position[2] = L.z;
+                core.halfWorldSize = hs;
+                core.color[0] = r / 255.f; core.color[1] = g / 255.f; core.color[2] = b / 255.f;
+                core.opacity = 1.f; // Existing ONE/ONE core ignores alphaBase.
+                core.falloff = g_cfg.coreFalloff;
+                const uint32_t kind = static_cast<uint32_t>(L.starKind);
+                core.kind = kind <= 3 ? kind : 0;
+                core.sourceId = L.starId;
+            } else {
+                coreOverflow = true;
+            }
+        }
         const int bi = boards++;
         ++g_srcDrawn[L.source < kSrcCount ? L.source : 0];
 
@@ -1527,7 +1642,14 @@ static bool RenderBoards()
     }
 
     // ---- submit (im3d backend only; the mesh backend already drew above) ----
-    if (!useMesh && boards > 0) {
+    const bool coreAccepted = corePostFx && !coreOverflow && coreCount == uint32_t(boards)
+        && SubmitCores(cores, coreCount);
+    const bool drawIm3d = !useMesh && boards > 0 && !coreAccepted && (!corePostFx || g_cfg.coreFallback);
+    g_coreCandidates = boards; g_coreAccepted = coreAccepted ? int(coreCount) : 0;
+    g_coreActual = coreAccepted ? 3 : useMesh ? 2 : drawIm3d ? 1 : 0;
+    if (coreOverflow) g_coreReason = "whole batch exceeds protocol capacity";
+    if (!corePostFx) g_coreReason = useMesh ? "mesh backend selected" : "IM3D backend selected or mesh unavailable";
+    if (drawIm3d) {
         // Lamp-database boards carry no texture, so they all share the fallback
         // corona; the legacy sprite path supplies its own per-record texture.
         // All boards share one image: VCLodLights.dat carries no per-lamp texture,
@@ -1584,9 +1706,10 @@ static bool RenderBoards()
     }
 
     StarBatch<REMIXAPI_LOCAL_STARBURST_LIMIT> batch;
-    int flareEligible = 0;
+    int flareEligible = 0, flareSubmitted = 0, flareTransform = 0;
     unsigned rejectedRect = 0, rejectedSpot = 0;
     unsigned flareTinted = 0;
+    RwUInt32 flareColorOp = 0, flareColorArg1 = 0, flareColorArg2 = 0, flareLighting = 0;
     unsigned flareBySource[kSrcCount] = {};
     if (g_cfg.lensFlare) {
         // Extend only the flare distance band; the corona band and close fade stay unchanged.
@@ -1640,6 +1763,57 @@ static bool RenderBoards()
     }
     const int flares = static_cast<int>(batch.count);
     const bool runtimeStars = SubmitStars(batch.records, static_cast<uint32_t>(batch.count));
+    RwTexture* flareTex = !runtimeStars && flares ? LensFlareTexture() : nullptr;
+    if (flareTex) {
+        for (int i = 0; i < flares; ++i) {
+            const auto& star = batch.records[i];
+            const float x = star.position[0], y = star.position[1], z = star.position[2];
+            const float fwd = (x-cx)*fx + (y-cy)*fy + (z-cz)*fz;
+            const float halfW = fwd * viewHalf * star.halfScreenHeight;
+            const float halfH = halfW / star.aspect;
+            const int vb = i*4;
+            const auto byte = [](float v) { return static_cast<unsigned char>(v*255.f + 0.5f); };
+            for (int q = 0; q < 4; ++q) {
+                RwIm3DVertex* v = &g_verts[vb+q];
+                const float ox = su[q]*halfW, oy = sv[q]*halfH;
+                RwIm3DVertexSetPos(v, x+rx*ox+ux*oy, y+ry*ox+uy*oy, z+rz*ox+uz*oy);
+                RwIm3DVertexSetRGBA(v, byte(star.color[0]), byte(star.color[1]), byte(star.color[2]), byte(star.opacity));
+                RwIm3DVertexSetU(v, tu[q]); RwIm3DVertexSetV(v, tv[q]);
+            }
+            RwImVertexIndex* ix = &g_idx[i*6];
+            ix[0]=vb; ix[1]=vb+1; ix[2]=vb+2; ix[3]=vb+2; ix[4]=vb+1; ix[5]=vb+3;
+        }
+        if (flares > 0) {
+            RwRenderStateSet(rwRENDERSTATETEXTURERASTER, RwTextureGetRaster(flareTex));
+            // D3D8 constants: LIGHTING=137, COLORVERTEX=141,
+            // DIFFUSEMATERIALSOURCE=145; COLOROP/ARG1/ARG2=1/2/3.
+            // Do not inherit the preceding vehicle material's diffuse source.
+            const RwUInt32 renderKeys[] = {137, 141, 145};
+            const RwUInt32 renderValues[] = {FALSE, TRUE, 1}; // COLOR1
+            RwUInt32 savedRender[3], savedStage[6];
+            for (int s=0; s<3; ++s) RwD3D8GetRenderState(renderKeys[s], &savedRender[s]);
+            for (int s=0; s<6; ++s) FlareGetTextureStageState(0, s+1, &savedStage[s]);
+            if (RwIm3DTransform(g_verts, flares*4, nullptr, rwIM3D_VERTEXRGBA | rwIM3D_VERTEXXYZ | rwIM3D_VERTEXUV)) {
+                flareTransform = 1;
+                for (int s=0; s<3; ++s) RwD3D8SetRenderState(renderKeys[s], renderValues[s]);
+                RwD3D8SetTextureStageState(0, 1, 4); // MODULATE
+                RwD3D8SetTextureStageState(0, 2, 2); // TEXTURE
+                RwD3D8SetTextureStageState(0, 3, 0); // DIFFUSE (vertex COLOR1)
+                RwD3D8SetTextureStageState(0, 4, 2); // ALPHAOP = SELECTARG1
+                RwD3D8SetTextureStageState(0, 5, 0); // ALPHAARG1 = DIFFUSE
+                RwRenderStateSet(rwRENDERSTATESRCBLEND, (void*)rwBLENDSRCALPHA);
+                RwRenderStateSet(rwRENDERSTATEDESTBLEND, (void*)rwBLENDONE);
+                if (RwIm3DRenderIndexedPrimitive(rwPRIMTYPETRILIST, g_idx, flares*6)) flareSubmitted = flares;
+                RwD3D8GetRenderState(137, &flareLighting);
+                FlareGetTextureStageState(0, 1, &flareColorOp);
+                FlareGetTextureStageState(0, 2, &flareColorArg1);
+                FlareGetTextureStageState(0, 3, &flareColorArg2);
+                RwIm3DEnd();
+            }
+            for (int s=0; s<3; ++s) RwD3D8SetRenderState(renderKeys[s], savedRender[s]);
+            for (int s=0; s<6; ++s) RwD3D8SetTextureStageState(0, s+1, savedStage[s]);
+        }
+    }
 
     // ---- restore ----
     RwRenderStateSet(rwRENDERSTATECULLMODE, oCull);
@@ -1657,19 +1831,21 @@ static bool RenderBoards()
     const unsigned int now = GetTickCount();
     if (now - s_lastLog > 4000) {
         s_lastLog = now;
-        FILE* flareLog = fopen(GameLogPath("CoronaBoard.log"), "a");
+        FILE* flareLog = modulelog::open<modulelog::RtxLights>("CoronaBoard.log", "a");
         if (flareLog) {
+            fprintf(flareLog, "[LocalCores] requested=%d accepted=%d candidates=%u boards=%d overflow=%d frame=%u\n",
+                int(corePostFx), int(coreAccepted), coreCount, boards, int(coreOverflow), CTimer::m_FrameCounter);
             unsigned types[4] = {};
             for (size_t i=0; i<batch.count; ++i) ++types[batch.records[i].kind];
-            fprintf(flareLog, "[LocalStars] owner=%s submitted=%d point=%u streetSpot=%u head=%u tail=%u rejectedRect=%u rejectedSpot=%u duplicates=%u overflow=%u frame=%u\n",
-                runtimeStars ? "postfx" : "unavailable", runtimeStars ? flares : 0,
+            fprintf(flareLog, "[LocalStars] owner=%s submitted=%d legacyDrawn=%d point=%u streetSpot=%u head=%u tail=%u rejectedRect=%u rejectedSpot=%u duplicates=%u overflow=%u frame=%u\n",
+                runtimeStars ? "postfx" : "legacy", runtimeStars ? flares : 0, flareSubmitted,
                 types[0], types[1], types[2], types[3], rejectedRect, rejectedSpot, batch.duplicates, batch.overflow, CTimer::m_FrameCounter);
-            fprintf(flareLog, "[LensFlare] enabled=%d eligible=%d queued=%d lamps=%d src(map=%u entity=%u distantBridgeVehicle=%u distantStockVehicle=%u realHead=%u realTail=%u) vehicleFrame=%u renderFrame=%u vehicleQueued=%d\n",
-                (int)g_cfg.lensFlare, flareEligible, flares, g_lampCount,
+            fprintf(flareLog, "[LensFlare] enabled=%d texture=%d eligible=%d queued=%d transform=%d submitted=%d lamps=%d src(map=%u entity=%u distantBridgeVehicle=%u distantStockVehicle=%u realHead=%u realTail=%u) vehicleFrame=%u renderFrame=%u vehicleQueued=%d\n",
+                (int)g_cfg.lensFlare, flareTex != nullptr, flareEligible, flares, flareTransform, flareSubmitted, g_lampCount,
                 flareBySource[kSrcDatLamp], flareBySource[kSrcDatEntity], flareBySource[kSrcBridgeTraffic], flareBySource[kSrcStockTraffic],
                 flareBySource[kSrcVehicleHead], flareBySource[kSrcVehicleTail], g_vehicleFlareFrame, CTimer::m_FrameCounter, g_vehicleFlareCount);
-            fprintf(flareLog, "[LensFlareState] tinted=%u angular=%.3f aspect=%.2f camera=rwLTM switches=resolvedBulbState direction=vehicleForward\n",
-                flareTinted, g_cfg.flareAngular, g_cfg.flareAspect);
+            fprintf(flareLog, "[LensFlareState] tinted=%u angular=%.3f aspect=%.2f lighting=%u colorOp=%u arg1=%u arg2=%u camera=rwLTM switches=resolvedBulbState direction=vehicleForward profile=star8-square\n",
+                flareTinted, g_cfg.flareAngular, g_cfg.flareAspect, flareLighting, flareColorOp, flareColorArg1, flareColorArg2);
             fclose(flareLog);
         }
 
@@ -1693,7 +1869,7 @@ static bool RenderBoards()
             boards, g_lampCount,
             g_srcDrawn[kSrcDatLamp], g_srcDrawn[kSrcDatEntity],
             g_srcDrawn[kSrcBridgeTraffic], g_srcDrawn[kSrcStockTraffic],
-            useMesh ? "mesh" : "im3d", g_meshColorMiss,
+            coreAccepted ? "postfx-core" : useMesh ? "mesh" : drawIm3d ? "im3d" : "hidden", g_meshColorMiss,
             culledBehind, culledFrustum, culledDist, culledFade, culledDim, culledDark, culledBad, culledInside, g_pointSkipped,
             // The im3d parts of this string describe the raster the im3d path binds.
             // That path never runs under Backend=1, so reporting it there produced a
@@ -1703,7 +1879,7 @@ static bool RenderBoards()
                     : (g_texOk ? "tex ok" : "tex MISSING"),
             dPending, dFrom);
         OutputDebugStringA(dbg);
-    FILE* cbLog = fopen(GameLogPath("CoronaBoard.log"), "a");
+    FILE* cbLog = modulelog::open<modulelog::RtxLights>("CoronaBoard.log", "a");
     if (cbLog) { fprintf(cbLog, "%s\n", dbg); fclose(cbLog); }
         for (int s = 0; s < kSrcCount; s++) g_srcDrawn[s] = 0;
     }
@@ -1712,7 +1888,11 @@ static bool RenderBoards()
 
 void Render(bool drawBoards)
 {
-    if (!drawBoards || !RenderBoards()) SubmitStars(nullptr, 0);
+    if (!drawBoards) {
+        g_coreActual = 0; g_coreCandidates = 0; g_coreAccepted = 0;
+        g_coreReason = "host render phase suppressed";
+        SubmitStars(nullptr, 0);
+    } else if (!RenderBoards()) SubmitStars(nullptr, 0);
 }
 
 } // namespace coronaboard
@@ -1722,6 +1902,9 @@ void Render(bool drawBoards)
 vc_lighting::List vc_lighting::coronas() {
     static const Control items[] = {
         {"CoronaBoard", "Enable", "启用灯芯光晕", "Enable corona boards", 0, 0, 1, &coronaboard::g_cfg.enabled},
+        {"CoronaBoard", "RenderBackend", "灯芯绘制后端", "Core rendering backend", coronaboard::g_cfg.renderBackend, 0, 2, &coronaboard::g_cfg.renderBackend},
+        {"CoronaBoard", "CorePostFxFallback", "RTX不可用时回退IM3D", "Allow IM3D fallback when RTX is unavailable", 1, 0, 1, &coronaboard::g_cfg.coreFallback},
+        {"CoronaBoard", "CorePostFxFalloff", "后处理灯芯径向衰减", "PostFX core radial falloff", 6, 1, 32, &coronaboard::g_cfg.coreFalloff},
         {"CoronaBoard", "SizeScale", "灯芯尺寸倍率", "Corona core size scale", 1, .001f, 16, &coronaboard::g_cfg.szScale},
         {"CoronaBoard", "OriginalHalfHeight", "近处灯芯半高（零为自动）", "Close core half-height (zero = automatic)", 0, 0, 12, &coronaboard::g_cfg.originalHalf},
         {"CoronaBoard", "AngularSize", "灯芯角尺寸", "Corona core angular size", .02f, .0001f, 1, &coronaboard::g_cfg.angSize},

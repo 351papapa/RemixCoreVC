@@ -82,6 +82,7 @@ struct Emitter {
     float nx{}, ny{}, nz{1};
     uint8_t variant{};
     float launchSpeed{};
+    bool hullLocalAzimuth{}; // Verified left/right hull event; do not add slot-random yaw.
     // Per-source width/height multiplier.  This is intentionally kept on the
     // short-lived emitter entry instead of mutating the shared particle
     // descriptor, so ordinary traffic and the other wheels remain unchanged.
@@ -99,7 +100,7 @@ struct Pool {
         return uint8_t(randomState & 15);
     }
     void clear() { for (auto& e : entries) e.kind = -1; }
-    void observe(int kind, float x, float y, float z, uint32_t now, uint32_t frame = 0, float vx = 0, float vy = 0, float vz = 1) {
+    void observe(int kind, float x, float y, float z, uint32_t now, uint32_t frame = 0, float vx = 0, float vy = 0, float vz = 1, bool hullLocalAzimuth = false) {
         if (kind < 0 || kind >= presetCount) return;
         if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) return;
         Emitter* free = nullptr;
@@ -113,7 +114,7 @@ struct Pool {
             }
             const float dx = x-e.x, dy = y-e.y, dz = z-e.z;
             const float d = dx*dx + dy*dy + dz*dz;
-            if (e.kind == kind && d < nearestSq) { nearest = &e; nearestSq = d; }
+            if (e.kind == kind && e.hullLocalAzimuth == hullLocalAzimuth && d < nearestSq) { nearest = &e; nearestSq = d; }
         }
         auto* e = nearest ? nearest : free;
         if (e) {
@@ -121,6 +122,7 @@ struct Pool {
                 (nearest && nearest->frame == frame ? nearest->variant : nextVariant()) : 0;
             *e = {x, y, z, now, kind, frame};
             e->variant = variant;
+            e->hullLocalAzimuth = hullLocalAzimuth;
             const float len = std::sqrt(vx*vx + vy*vy + vz*vz);
             if(isFountain(specs[kind].type)) e->launchSpeed=fountainSpeed(len);
             if (std::isfinite(len) && len > .00001f) {

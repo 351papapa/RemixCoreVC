@@ -1,6 +1,7 @@
 #include "CoreIni.h"
 #include "CoreBisection.h"
 #include "GameLogPath.h"
+#include "ModuleLogSwitch.h"
 #include "plugin.h"
 #include "CPointLights.h"
 #include "CGame.h"
@@ -27,6 +28,7 @@
 #include "PreloadLOD.h"
 #include "WetTagProbe.h"
 #include "LightCulling.h"
+#include "LightSourceLog.h"
 #include "colorfix.h"
 #include "CTimer.h"
 #include "StadiumLed.h"
@@ -94,6 +96,21 @@ typedef void(__cdecl* RegCoronaType_t)(unsigned int, unsigned char, unsigned cha
 static RegCoronaTex_t  fpRegCoronaTex = nullptr;
 static RegCoronaType_t fpRegCoronaType = nullptr;
 
+// Only native pickup effects may opt STAR coronas into the supplementary
+// billboard path. Sun, street lights and every other type-0 caller stay out.
+// Plugin-SDK CPickups::DoPickUpEffects: cdecl void(CEntity*), VC 1.0 0x43F050.
+static void (__cdecl* fpDoPickUpEffects)(CEntity*) = nullptr;
+static thread_local unsigned int g_cpPickupEffectDepth = 0;
+struct CPPickupEffectScope {
+    const unsigned int prior = g_cpPickupEffectDepth;
+    CPPickupEffectScope() { ++g_cpPickupEffectDepth; }
+    ~CPPickupEffectScope() { g_cpPickupEffectDepth = prior; }
+};
+static void __cdecl HookedDoPickUpEffects(CEntity* entity) {
+    CPPickupEffectScope scope;
+    fpDoPickUpEffects(entity); // Preserve the entire native update and registration.
+}
+
 // CTimeCycle::Update — 游戏每帧按天气重算 far clip，hook 它以便立即覆盖为固定值
 typedef void(__cdecl* CTimeCycleUpdate_t)();
 static CTimeCycleUpdate_t fpTimeCycleUpdate = nullptr;
@@ -114,7 +131,12 @@ static void __cdecl HookedTimeCycleUpdate() {
 //   类型: coronahex=5, coronacircle=6, coronaringa=7
 //   收集在 RegisterCorona hook 里完成; 每帧 drawingEvent 绘制。
 // ============================================================
-struct CPCorona { float x, y, z, radius; unsigned char r, g, b; };
+struct CPCorona {
+    float x, y, z, radius;
+    unsigned char r, g, b, a, type;
+    unsigned int id;
+    RwTexture* texture; // Borrowed only until this frame is rendered.
+};
 static std::vector<CPCorona> g_cpList;
 
 // Im3D does not perform RenderWare frustum clipping for manually submitted
@@ -153,8 +175,7 @@ static void Im3DCullingDiagnostics()
     sprintf_s(buf, "[RTXLights] Im3D culling tested=%u rejected=%u\n",
         g_im3dTested, g_im3dRejected);
     OutputDebugStringA(buf);
-    FILE* f = nullptr;
-    if (fopen_s(&f, GameLogPath("RTXLights_Im3D.log"), "a") == 0 && f) {
+    if (FILE* f = modulelog::open<modulelog::RtxLights>("RTXLights_Im3D.log", "a")) {
         fprintf(f, "frame=%u tested=%u rejected=%u\n",
             frame, g_im3dTested, g_im3dRejected);
         fclose(f);
@@ -166,6 +187,9 @@ static void Im3DCullingDiagnostics()
 static inline bool CP_IsCheckpointType(unsigned char ct) {
     return ct == 5 || ct == 6 || ct == 7;
 }
+static inline bool CP_IsCollectedType(unsigned char ct) {
+    return CP_IsCheckpointType(ct) || (ct == 0 && g_cpPickupEffectDepth != 0);
+}
 
 // gpCoronaTexture[9] @ 0x695538 (Plugin-SDK) —— 用于 _Tex hook 时反查类型
 static int CP_TexTypeIndex(void* tex) {
@@ -175,15 +199,35 @@ static int CP_TexTypeIndex(void* tex) {
     return -1;
 }
 
-static void CP_TryCollect(unsigned char r, unsigned char g, unsigned char b,
+static void CP_TryCollect(unsigned int id, unsigned char type, RwTexture* texture,
+    unsigned char r, unsigned char g, unsigned char b,
     unsigned char a, const CVector* p, float rd)
 {
-    if (!p || a == 0 || rd <= 0.001f) return;
-    if (g_cpList.size() >= 256) return;
-    CPCorona c;
+    if (!p || rd <= 0.001f || !CP_IsCollectedType(type)) return;
+    if (a == 0) {
+        // A second registration can hide an already collected source.
+        for (auto it = g_cpList.begin(); it != g_cpList.end(); ++it) {
+            if (it->id == id && it->type == type) { g_cpList.erase(it); break; }
+        }
+        return;
+    }
+    CPCorona c{};
     c.x = p->x; c.y = p->y; c.z = p->z;
-    c.radius = rd; c.r = r; c.g = g; c.b = b;
-    g_cpList.push_back(c);
+    c.radius = rd; c.r = r; c.g = g; c.b = b; c.a = a;
+    c.id = id; c.type = type; c.texture = texture;
+    // The native type overload forwards to the texture overload. Both are
+    // hooked, so update the same source rather than drawing it twice.
+    for (CPCorona& prior : g_cpList) {
+        if (prior.id == id && prior.type == type) { prior = c; return; }
+    }
+    if (g_cpList.size() < 256) g_cpList.push_back(c);
+}
+
+static unsigned char CP_FadedChannel(unsigned char color, unsigned char alpha)
+{
+    // ONE/ONE additive blending ignores vertex alpha. Premultiply once,
+    // keep alpha=255, and pass the same color through the forced-color path.
+    return static_cast<unsigned char>((unsigned(color) * alpha + 127u) / 255u);
 }
 
 // ---- checkpoint 贴图 ----
@@ -213,6 +257,39 @@ static bool CP_LoadTex()
     gCPTexLoaded = true;
     OutputDebugStringA(gCPTex ? "[CP] texture OK" : "[CP] texture NOT FOUND");
     return gCPTex != nullptr;
+}
+
+// A dedicated content identity avoids a global material override of coronastar.
+// The accompanying TXD preserves native STAR RGB; the replacement samples the
+// original native DDS. Neither gpCoronaTexture nor any native texture is changed.
+static RwTexDictionary* gCPPickupStarDictionary = nullptr;
+static RwTexture* gCPPickupStarTexture = nullptr;
+static bool gCPPickupStarAttempted = false;
+static RwRaster* CP_PickupStarRaster() {
+    if (!gCPPickupStarAttempted) {
+        gCPPickupStarAttempted = true;
+        RwStream* stream = RwStreamOpen(rwSTREAMFILENAME, rwSTREAMREAD,
+            "VCRTXRemix\\Textures\\rtx_pickup_star.txd");
+        if (stream) {
+            if (RwStreamFindChunk(stream, rwID_TEXDICTIONARY, nullptr, nullptr))
+                gCPPickupStarDictionary = RwTexDictionaryStreamRead(stream);
+            RwStreamClose(stream, nullptr);
+        }
+        if (gCPPickupStarDictionary)
+            gCPPickupStarTexture = RwTexDictionaryFindNamedTexture(
+                gCPPickupStarDictionary, "rtx_pickup_star");
+        OutputDebugStringA(gCPPickupStarTexture ?
+            "[CP] scoped pickup STAR texture ready" :
+            "[CP] scoped pickup STAR texture unavailable; native corona retained");
+    }
+    return gCPPickupStarTexture ? RwTextureGetRaster(gCPPickupStarTexture) : nullptr;
+}
+static void CP_ReleasePickupStar() {
+    g_cpList.clear();
+    gCPPickupStarTexture = nullptr;
+    if (gCPPickupStarDictionary) RwTexDictionaryDestroy(gCPPickupStarDictionary);
+    gCPPickupStarDictionary = nullptr;
+    gCPPickupStarAttempted = false;
 }
 
 static RwIm3DVertex    gCPVerts[4];
@@ -245,10 +322,6 @@ static void CP_Render()
     RwRenderStateGet(rwRENDERSTATECULLMODE, &oCull);
     RwRenderStateGet(rwRENDERSTATEFOGENABLE, &oFog);
 
-    if (gCPTex && RwTextureGetRaster(gCPTex))
-        RwRenderStateSet(rwRENDERSTATETEXTURERASTER, RwTextureGetRaster(gCPTex));
-    else
-        RwRenderStateSet(rwRENDERSTATETEXTURERASTER, nullptr);
     RwRenderStateSet(rwRENDERSTATETEXTUREADDRESS, (void*)rwTEXTUREADDRESSCLAMP);
     RwRenderStateSet(rwRENDERSTATEZWRITEENABLE, (void*)FALSE);
     RwRenderStateSet(rwRENDERSTATEZTESTENABLE, (void*)TRUE);
@@ -260,6 +333,17 @@ static void CP_Render()
 
     for (int i = 0; i < n; i++) {
         CPCorona& c = g_cpList[i];
+        // Keep the native hex/circle/ring texture. The authored shared image
+        // is only a fallback when the game has no usable native raster.
+        RwRaster* raster = c.type == 0 ? CP_PickupStarRaster() :
+            (c.texture ? RwTextureGetRaster(c.texture) : nullptr);
+        // A missing dedicated STAR asset must never fall back to a ring/glow.
+        if (c.type != 0 && !raster && gCPTex) raster = RwTextureGetRaster(gCPTex);
+        if (!raster) continue; // Never replace a missing sprite by a solid card.
+        RwRenderStateSet(rwRENDERSTATETEXTURERASTER, raster);
+        const unsigned char r = CP_FadedChannel(c.r, c.a);
+        const unsigned char g = CP_FadedChannel(c.g, c.a);
+        const unsigned char b = CP_FadedChannel(c.b, c.a);
         float h = c.radius * 0.5f * CP_SIZE_SCALE;
         if (!Im3DVisible(c.x, c.y, c.z, h * 1.4143f))
             continue;
@@ -276,14 +360,14 @@ static void CP_Render()
             RwIm3DVertex* v = &gCPVerts[k];
             RwIm3DVertexSetPos(v, px, py, pz);
             // 顶点色 = 2DFX corona 颜色（原版: color*fade>>8, alpha=255；RTX 下 DIFFUSE 直接生效）
-            RwIm3DVertexSetRGBA(v, c.r, c.g, c.b, 255);
+            RwIm3DVertexSetRGBA(v, r, g, b, 255);
             RwIm3DVertexSetU(v, vtx[k].u);
             RwIm3DVertexSetV(v, vtx[k].v);
         }
 
         // 2DFX corona 颜色桥接：colorfix 已合并到 RTXSphere.asi，
         // 这里动态调用其导出的 ColorFix_SetForcedColor。
-        ColorFix_SetForcedColorDyn(c.r, c.g, c.b, 255);
+        ColorFix_SetForcedColorDyn(r, g, b, 255);
         if (RwIm3DTransform(gCPVerts, 4, nullptr,
             rwIM3D_VERTEXRGBA | rwIM3D_VERTEXXYZ | rwIM3D_VERTEXUV))
         {
@@ -569,8 +653,7 @@ static void Fire_CacheHeadlights(CVehicle* v)
 
 static void Fire_Log(const char* s)
 {
-    FILE* f = nullptr;
-    fopen_s(&f, GameLogPath("fire_step.txt"), "a");
+    FILE* f = modulelog::open<modulelog::RtxLights>("fire_step.txt", "a");
     if (!f) return;
     fprintf(f, "%lu: %s\n", GetTickCount(), s);
     fclose(f);
@@ -1802,8 +1885,7 @@ static void MoonLink_Update()
             _snprintf_s(message, sizeof(message), _TRUNCATE,
                 "[MoonLink] clock jump minutes=%.2f: moon direction snapped", minuteOfDay);
             OutputDebugStringA(message);
-            FILE* file = nullptr;
-            if (fopen_s(&file, GameLogPath("RemixCoreVC_Time.log"), "a") == 0 && file) {
+            if (FILE* file = modulelog::open<modulelog::Environment>("RemixCoreVC_Time.log", "a")) {
                 std::fprintf(file, "[%llu] %s\n",
                     static_cast<unsigned long long>(GetTickCount64()), message);
                 std::fclose(file);
@@ -1919,6 +2001,7 @@ static bool IsFakeReflectionCorona(void* texture) {
 static void CollectCorona(unsigned int id, unsigned char r, unsigned char g,
     unsigned char b, unsigned char a, const CVector* p, float rad)
 {
+    if (p) LightTraceNativeInput(id,p->x,p->y,p->z,r,g,b,a);
     if (!p || a == 0 || (r == 0 && g == 0 && b == 0)) return;
     CollectedCorona cc;
     cc.x = p->x; cc.y = p->y; cc.z = p->z;
@@ -1952,10 +2035,34 @@ static bool SirenHaloNearActiveVehicle(float px, float py, float pz)
     return false;
 }
 
+// Retail VC 1.0 US call sites. Match the original CALL as well as its return
+// address so a different executable or a redirected site keeps its own effect.
+static bool IsOriginalNativeLightCall(uintptr_t caller, uintptr_t returnAddress, uintptr_t callee) {
+    if (caller != returnAddress) return false;
+    const auto* instruction = reinterpret_cast<const uint8_t*>(caller - 5);
+    if (instruction[0] != 0xE8) return false;
+    int32_t displacement;
+    std::memcpy(&displacement, instruction + 1, sizeof(displacement));
+    return caller + displacement == callee;
+}
+
 static void __cdecl HookedAddLight(uint8_t t, float px, float py, float pz,
     float dx, float dy, float dz, float rad,
     float r, float g, float b, uint8_t fg, bool cs)
 {
+    const auto caller = reinterpret_cast<uintptr_t>(_ReturnAddress());
+    // Native automobile brake and steady rear lights, then the bike rear light.
+    if (IsOriginalNativeLightCall(caller, 0x58E5A0, 0x567700) ||
+        IsOriginalNativeLightCall(caller, 0x58E616, 0x567700) ||
+        IsOriginalNativeLightCall(caller, 0x60BF82, 0x567700)) {
+        static bool logged = false;
+        if (!logged) {
+            Fire_Log("VehLights suppressed fixed native rear point-light call");
+            logged = true;
+        }
+        return;
+    }
+
     // ★ 警笛 halo：12m LIGHT_POINT 且靠近警笛开启的车 → 直接跳过
     //   （不收集、不注册；游戏侧点光源消费者已被 VehLightsRemixPlus stub）
     if (t == 0 && rad == 12.0f && SirenHaloNearActiveVehicle(px, py, pz))
@@ -2079,8 +2186,8 @@ static void __cdecl HookedRegCoronaTex(unsigned int id, unsigned char r, unsigne
     if (ti == 7 && ((r == 30 && g == 30 && b == 25 && fc == 120.0f) ||
                     (r == 30 && g == 15 && b == 0 && fc == 80.0f)))
         return;
-    if (ti >= 5 && ti <= 7) {
-        CP_TryCollect(r, g, b, a, p, rd);
+    if (ti >= 0 && CP_IsCollectedType(static_cast<unsigned char>(ti))) {
+        CP_TryCollect(id, static_cast<unsigned char>(ti), static_cast<RwTexture*>(tx), r, g, b, a, p, rd);
         static uint32_t last = 0; uint32_t now = GetTickCount();
         if (now - last > 1000) {
             last = now;
@@ -2097,14 +2204,24 @@ static void __cdecl HookedRegCoronaType(unsigned int id, unsigned char r, unsign
     unsigned char ct, unsigned char fl, unsigned char rf, unsigned char a11,
     unsigned char a12, float na, bool a14, float a15)
 {
+    // CVehicle::DoSunGlare registers fake daylight highlights from collision quads.
+    if (IsOriginalNativeLightCall(reinterpret_cast<uintptr_t>(_ReturnAddress()), 0x5B4459, 0x5427A0)) {
+        static bool logged = false;
+        if (!logged) {
+            Fire_Log("VehLights suppressed native DoSunGlare corona");
+            logged = true;
+        }
+        return;
+    }
+
     if (!VehLights_FilterCoronaType(id, r, g, b, a, p, rd, fc, ct, fl, rf, a11, a12, na, a14, a15))
         return;
     // 类型版：ct 是 gpCoronaTexture 的下标，反查贴图名后再判断。
     if (!IsFakeReflectionCorona(ct < 9 ? ((RwTexture**)0x695538)[ct] : nullptr)) CollectCorona(id, r, g, b, a, p, rd);
 
     // checkpoint (类型版): 直接用类型号 ct
-    if (CP_IsCheckpointType(ct)) {
-        CP_TryCollect(r, g, b, a, p, rd);
+    if (CP_IsCollectedType(ct)) {
+        CP_TryCollect(id, ct, reinterpret_cast<RwTexture**>(0x695538)[ct], r, g, b, a, p, rd);
         static uint32_t last = 0; uint32_t now = GetTickCount();
         if (now - last > 1000) {
             last = now;
@@ -2166,6 +2283,9 @@ public:
                     (void**)&fpRegCoronaTex, "RegisterCorona_Tex");
                 CreateAndEnableHook((void*)0x5427A0, (void*)&HookedRegCoronaType,
                     (void**)&fpRegCoronaType, "RegisterCorona_Type");
+                if (!CreateAndEnableHook((void*)0x43F050, (void*)&HookedDoPickUpEffects,
+                    (void**)&fpDoPickUpEffects, "DoPickUpEffects_scope"))
+                    OutputDebugStringA("[CP] pickup scope hook unavailable; STAR remains native only");
                 CreateAndEnableHook((void*)0x48E690, (void*)&HookedProcessFire,
                     (void**)&fpProcessFire, "ProcessFire");
                 CreateAndEnableHook((void*)0x4CEA40, (void*)&HookedTimeCycleUpdate,
@@ -2189,6 +2309,8 @@ public:
                 (int)g_additionalCoronas.size());
             OutputDebugStringA(buf);
             };
+
+        Events::shutdownRwEvent += []() { CP_ReleasePickupStar(); };
 
         Events::restartGameEvent += []() {
             WeatherBridge_ResetForLoad();

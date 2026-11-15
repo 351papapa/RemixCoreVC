@@ -1,10 +1,12 @@
 #include "CoreBisection.h"
-#include "CoreIni.h"
+#include "CoreIniMigration.h"
 #include "WorldMeshModule.h"
 #include "DffCaptureModule.h"
 #include "NativeWater.h"
 #include "NoCullModule.h"
 #include "NumosWorldChange.h"
+#include "NativeIplFilter.h"
+#include "NativeIplLive.h"
 #include "TextureHashModule.h"
 #include "plugin.h"
 #include "RenderWare.h"
@@ -20,12 +22,14 @@ public:
         worldmesh::registerEvents();
         texturehash::registerEvents();
         plugin::Events::initRwEvent += [] {
+            nativeipl::install();
             vegetation_ipl::install();
             vc_dff_capture::install();
             vc_native_water::install();
             if (RsGlobal.ps) vc_settings::start(RsGlobal.ps->window);
         };
         plugin::Events::shutdownRwEvent += [] { vc_settings::stop(); };
+        plugin::Events::gameProcessEvent.before += [] { nativeipl::live::pump(); };
         plugin::Events::gameProcessEvent += [] { vc_settings::pollInput(); vc_native_water::poll(); };
         plugin::Events::drawHudEvent.after += [] { vc_settings::drawHud(); };
         plugin::Events::d3dLostEvent.before += [] { vc_settings::invalidateDevice(); };
@@ -57,9 +61,9 @@ BOOL WINAPI DllMain(HINSTANCE module, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(module);
         wchar_t executable[MAX_PATH]{};
-        const DWORD length = GetModuleFileNameW(module, executable, MAX_PATH);
+        const DWORD length = GetModuleFileNameW(nullptr, executable, MAX_PATH);
         if (length && length < MAX_PATH &&
-            !coreini::migrateAll(std::filesystem::path(executable).parent_path()))
+            !coreini::migrateLegacyConfiguration(std::filesystem::path(executable).parent_path()))
             OutputDebugStringA("RemixCoreVC: legacy INI migration was incomplete.\n");
         nocull::install();
     }

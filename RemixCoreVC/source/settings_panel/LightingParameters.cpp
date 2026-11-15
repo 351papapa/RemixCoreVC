@@ -3,6 +3,7 @@
 #include "HostIni.h"
 #include "PanelLanguage.h"
 #include "LightCulling.h"
+#include "CoronaBoard.h"
 #include <imgui.h>
 #include <algorithm>
 #include <array>
@@ -18,12 +19,15 @@ constexpr const char* conflictZh = "保存失败。请检查文件权限，或�
 constexpr const char* reloadZh = "重读配置";
 constexpr const char* hintZh = "点击开关或拖动数值，释放后预览。按住 Ctrl 点击数值可直接输入。";
 constexpr const char* worldZh = "启用城市灯接管后，额外二维灯源由城市数据库提供。灯表中逐灯指定的参数优先。";
-constexpr const char* coronaZh = "这些参数调整游戏生成的光晕灯芯。启用排重前，请确认其他插件也绘制了对应灯组。";
+constexpr const char* backendZh = "IM3D光栅\0Remix网格\0RTX后处理滤镜\0";
+constexpr const char* coronaZh = "显示总开关控制本模块灯芯。选择RTX后处理后，在Remix后处理列表中启用Local Corona Cores；关闭该滤镜会隐藏灯芯。失败时是否回退IM3D由独立开关控制。星芒和灯具自发光由各自开关控制。";
 constexpr const char* missingZh = "无法读取配置";
+constexpr const char* focusHelpZh = "柔和度为0时，此项不影响锥内亮度。它调整柔边权重；锥角控制宽度，此项不控制光柱长度。";
+constexpr const char* focusHelpEn = "Has no effect inside a hard cone (softness 0). Adjusts edge weighting; cone angle controls width. This does not control beam length.";
 constexpr const char* groupTitlesZh[] = {"游戏光源", "二维灯源", "城市灯", "灯光剔除", "探照灯", "光晕灯芯", "车辆灯具", "出租车", "警灯"};
 constexpr const char* sectionNames[] = {"Lights","2DFX Extension","CityLights","LightCulling","Searchlight","CoronaBoard","RTXLights","TaxiLight","Siren"};
 constexpr const char* groupTitlesEn[] = {"Game lights","2DFX","City lights","Light culling","Searchlight","Corona boards","Vehicle lights","Taxi","Emergency lights"};
-struct FieldState { host_ini::Value token; float value=0; bool readable=false; };
+struct FieldState { host_ini::Value token; float value=0; bool readable=false, valid=false; };
 struct Page { std::filesystem::path file; std::vector<FieldState> fields; int lastFrame=-2; bool failed=false; };
 struct Change { const Control* field; float value; };
 std::array<Page,3> pages;
@@ -38,15 +42,28 @@ List controls(Group group) {
     default: return vehicles();
     }
 }
-float decode(const Control& item,const host_ini::Value& token) {
+float decode(const Control& item,const host_ini::Value& token,bool* valid=nullptr) {
     float value=item.fallback;
+    if (valid) *valid=!token.present;
     if (token.present) {
         const auto& text=token.text;
         float parsed=0;
         auto pos=std::from_chars(text.data(),text.data()+text.size(),parsed);
-        if (pos.ec==std::errc{} && pos.ptr==text.data()+text.size() && std::isfinite(parsed)) value=parsed;
+        if (pos.ec==std::errc{} && pos.ptr==text.data()+text.size() && std::isfinite(parsed)) {
+            value=parsed;
+            if (valid) *valid=true;
+        }
     }
-    return value;
+    return std::string_view(item.key)=="RenderBackend" ? std::clamp(value,0.f,2.f) : value;
+}
+float legacyBackend(const std::filesystem::path& file) {
+    host_ini::Value oldPost, oldBackend;
+    host_ini::read(file,"CoronaBoard","CorePostFx",oldPost);
+    host_ini::read(file,"CoronaBoard","Backend",oldBackend);
+    int post=0, backend=0;
+    std::from_chars(oldPost.text.data(),oldPost.text.data()+oldPost.text.size(),post);
+    std::from_chars(oldBackend.text.data(),oldBackend.text.data()+oldBackend.text.size(),backend);
+    return post ? 2.f : backend==1 ? 1.f : 0.f;
 }
 void reload(Page& page,List list) {
     page.fields.clear();
@@ -59,7 +76,9 @@ void reload(Page& page,List list) {
         FieldState field;
         field.readable=requests[i].readable;
         field.token=std::move(requests[i].value);
-        field.value=decode(item,field.token);
+        field.value=decode(item,field.token,&field.valid);
+        if (std::string_view(item.key)=="RenderBackend" && !field.token.present)
+            field.value=legacyBackend(page.file);
         page.fields.push_back(std::move(field));
     }
 }
@@ -115,14 +134,16 @@ void refresh(const std::vector<host_ini::Key>& keys) {
                 auto& page=pages[static_cast<size_t>(group)];
                 page.lastFrame=-2;
                 host_ini::Value disk;
-                if (host_ini::read(key.file,key.section,key.key,disk)) enqueue(item,decode(item,disk));
+                if (host_ini::read(key.file,key.section,key.key,disk))
+                    enqueue(item,key.key=="RenderBackend" && !disk.present ? legacyBackend(key.file) : decode(item,disk));
             }
         }
     }
 }
 const char* glyphs() {
     static const std::string text=[] {
-        std::string s=std::string(conflictZh)+reloadZh+hintZh+worldZh+coronaZh+missingZh;
+        std::string s=std::string(conflictZh)+reloadZh+hintZh+worldZh+coronaZh+missingZh+focusHelpZh;
+        s += "IM3D光栅Remix网格RTX后处理滤镜";
         for (const auto* title:groupTitlesZh) s+=title;
         for (auto group:{Group::World,Group::Coronas,Group::Vehicles}) {
             auto list=controls(group);
@@ -145,12 +166,25 @@ void draw(Group group,const wchar_t* gameDirectory) {
     if (refresh || page.file!=file || page.lastFrame+1!=frame) {
         page.file=file;
         reload(page,list);
+        if (refresh) {
+            // Explicit reload applies valid values on the existing game-thread pump.
+            // Opening a page only refreshes widgets and preserves live preview state.
+            for (size_t i=0;i<list.count;++i) {
+                const auto& field=page.fields[i];
+                if (field.readable && field.valid && std::isfinite(field.value))
+                    enqueue(list.first[i],field.value);
+            }
+        }
         page.failed=false;
     }
     page.lastFrame=frame;
     ImGui::TextWrapped("%s",zh ? hintZh : "Toggle a switch or release a drag to preview. Ctrl-click a number for direct input.");
     if (group==Group::World) ImGui::TextWrapped("%s",zh ? worldZh : "City takeover supplies 2DFX lights from its database. Per-lamp overrides take precedence.");
-    if (group==Group::Coronas) ImGui::TextWrapped("%s",zh ? coronaZh : "These change the game's corona cores. Skip duplicate rows only if another provider draws those groups.");
+    if (group==Group::Coronas) {
+        ImGui::TextWrapped("%s",zh ? coronaZh : "The display switch controls this owner's cores. Select RTX PostFX, then enable Local Corona Cores in Remix's post-processing list. Turning that filter off hides the cores. Failure fallback is a separate choice. Starbursts and emitting fixtures are independent.");
+        char status[640]{}; coronaboard::CoreStatus(status,sizeof(status));
+        ImGui::TextWrapped("%s",status);
+    }
     if (page.failed) ImGui::TextWrapped("%s",zh ? conflictZh : "Could not save. Check permissions or reload after an external edit.");
     for (size_t section=0;section<std::size(sectionNames);++section) {
         bool opened=false;
@@ -167,7 +201,12 @@ void draw(Group group,const wchar_t* gameDirectory) {
             ImGui::BeginDisabled(!state.readable);
             const char* label=zh ? item.zh : item.en;
             bool save=false;
-            if (std::holds_alternative<bool*>(item.field)) {
+            if (std::string_view(item.key)=="RenderBackend") {
+                int selected=int(state.value);
+                if (ImGui::Combo(label,&selected,zh ? backendZh : "IM3D raster\0Remix mesh\0RTX PostFX filter\0")) {
+                    state.value=float(selected); save=true;
+                }
+            } else if (std::holds_alternative<bool*>(item.field)) {
                 bool checked=state.value!=0;
                 if (ImGui::Checkbox(label,&checked)) { state.value=checked ? 1.f : 0.f; save=true; }
             } else {
@@ -180,8 +219,10 @@ void draw(Group group,const wchar_t* gameDirectory) {
             }
             ImGui::EndDisabled();
             if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
-                ImGui::SetTooltip("[%s] %s%s",item.section,item.key,
-                    state.readable ? "" : (zh ? missingZh : " (unavailable)"));
+                const char* unavailable=state.readable ? "" : (zh ? missingZh : " (unavailable)");
+                if (std::string_view(item.key)=="HeadlightShapingFocusExponent")
+                    ImGui::SetTooltip("[%s] %s%s\n%s",item.section,item.key,unavailable,zh ? focusHelpZh : focusHelpEn);
+                else ImGui::SetTooltip("[%s] %s%s",item.section,item.key,unavailable);
             }
             ImGui::PopID();
             if (save) {
@@ -191,45 +232,5 @@ void draw(Group group,const wchar_t* gameDirectory) {
         }
     }
     ImGui::PopID();
-}
-
-bool resetDefaults(const wchar_t* gameDirectory) {
-    if (!gameDirectory || !*gameDirectory) return false;
-    bool ok = true;
-    for (auto group : {Group::World, Group::Coronas, Group::Vehicles}) {
-        const auto file = std::filesystem::path(gameDirectory) / L"VCRTXRemix" /
-            (group == Group::Vehicles ? L"VehLightsRTX.ini" : L"RTXLights.ini");
-        std::error_code error;
-        const bool exists = std::filesystem::exists(file, error);
-        if (error) {
-            ok = false;
-            continue;
-        }
-        auto list = controls(group);
-        auto& page = pages[static_cast<size_t>(group)];
-        for (size_t i = 0; i < list.count; ++i) {
-            const auto& item = list.first[i];
-            host_ini::Value token;
-            if (!host_ini::read(file, item.section, item.key, token)) {
-                if (!exists) continue;
-                ok = false;
-                continue;
-            }
-            char text[48]{};
-            const auto converted = std::to_chars(
-                text, text + sizeof(text), item.fallback, std::chars_format::general, 7);
-            if (converted.ec != std::errc{} ||
-                !host_ini::write(file, item.section, item.key, token, std::string(text, converted.ptr))) {
-                ok = false;
-                continue;
-            }
-            enqueue(item, item.fallback);
-        }
-        page.file = file;
-        page.lastFrame = -2;
-        page.failed = false;
-    }
-    pump();
-    return ok;
 }
 }

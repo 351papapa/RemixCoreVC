@@ -1,4 +1,4 @@
-#include "vehicles/VehicleLightBasis.h"
+#include "VehicleLightBasis.h"
 #define REMIX_ALLOW_X86
 #include <remix_c.h>
 #include <cstdio>

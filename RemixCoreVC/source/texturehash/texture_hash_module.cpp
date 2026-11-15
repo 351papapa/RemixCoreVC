@@ -1,6 +1,6 @@
 #define NOMINMAX
 #include "TextureHashModule.h"
-#include "texturehash/texture_hash_policy.h"
+#include "../../include/texturehash/texture_hash_policy.h"
 #include "plugin.h"
 #include "CTxdStore.h"
 #include "CStreaming.h"
@@ -12,7 +12,9 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <mutex>
+#include <share.h>
 #include <string>
 #include <unordered_set>
 
@@ -21,7 +23,6 @@ namespace {
 using namespace texturehash_detail;
 constexpr unsigned MaxJobs=2048, MaxDictionaryTextures=16384, QueriesPerTick=4;
 constexpr std::uint64_t RetryMs=100, HashTimeoutMs=10000, LoadTimeoutMs=30000;
-constexpr std::uint64_t LogLimit=16u*1024u*1024u;
 struct PoolView { TxdDef* objects=nullptr; tPoolObjectFlags* flags=nullptr; int size=0; };
 struct SlotView { RwTexDictionary* dictionary=nullptr; unsigned short refs=0; unsigned char generation=0; char name[21]{}; };
 struct TextureView {
@@ -56,8 +57,9 @@ RwLLLink* manualLink=nullptr;
 std::uint64_t manualDeadline=0;
 std::uint64_t nextLoadRequest=0;
 FILE* output=nullptr;
-std::uint64_t outputBytes=0;
 std::filesystem::path logPath;
+std::unordered_set<std::uint64_t> knownHashes;
+bool historyLoaded=false;
 
 // These small SEH helpers own no C++ objects. Work is done on the game thread;
 // queue entries never retain a texture, COM resource, or dictionary reference.
@@ -141,47 +143,84 @@ std::string csv(const char* text) {
   }
   out+='"';return out;
 }
+bool readHashHistory(const std::filesystem::path& path,bool legacy) {
+  std::error_code error;
+  if(!std::filesystem::exists(path,error))return !error;
+  std::ifstream input(path,std::ios::binary);
+  if(!input)return false;
+  std::string line;
+  while(std::getline(input,line)) {
+    const auto hash=recordedHash(line,legacy);
+    if(hash)knownHashes.insert(hash);
+  }
+  return input.eof() && !input.bad();
+}
+bool loadHistory() {
+  if(historyLoaded)return true;
+  wchar_t exe[32768]{};
+  const DWORD length=GetModuleFileNameW(nullptr,exe,32768);
+  if(!length || length>=32768)return false;
+  const auto root=std::filesystem::path(exe).parent_path();
+  logPath=root/L"logs"/L"TextureHashVC.csv";
+  knownHashes.clear();
+  // The retired recorder put its map in the launch directory.
+  for(const auto* relative:{L"texture_map.txt",L"backup/texture_map.txt",L"data/texture_map.txt",
+                            L"txd/texture_map.txt",L"mvl/scripts/texture_map.txt"})
+    if(!readHashHistory(root/relative,true))return false;
+  historyLoaded=readHashHistory(logPath.parent_path()/L"TextureHashVC.previous.csv",false) &&
+    readHashHistory(logPath,false);
+  return historyLoaded;
+}
 bool openLog() {
   if(output)return true;
-  if(logPath.empty()) {
-    wchar_t exe[32768]{};if(!GetModuleFileNameW(nullptr,exe,32768))return false;
-    logPath=std::filesystem::path(exe).parent_path()/L"logs"/L"TextureHashVC.csv";
-  }
-  std::error_code ec;std::filesystem::create_directories(logPath.parent_path(),ec);
-  output=_wfopen(logPath.c_str(),L"ab");
+  std::error_code error;
+  std::filesystem::create_directories(logPath.parent_path(),error);
+  if(error)return false;
+  output=_wfsopen(logPath.c_str(),L"a+b",_SH_DENYWR);
   if(!output)return false;
-  const auto size=std::filesystem::file_size(logPath,ec);outputBytes=ec?0:size;
-  if(!outputBytes) {
+  // Recheck the live file while other writers are excluded. A prior instance
+  // may have appended to it since the initial history read.
+  const auto size=std::filesystem::file_size(logPath,error);
+  bool okay=!error && readHashHistory(logPath,false);
+  if(okay && size==0) {
     const char* header="local_time,mode,request,txd,texture,mask,hash,width,height,status,api_result\n";
     const auto length=std::strlen(header);
-    if(std::fwrite(header,1,length,output)!=length){std::fclose(output);output=nullptr;return false;}
-    outputBytes=length;
-  }
-  return true;
-}
-bool writeRecord(const TextureView& texture,const char* txd,std::uint64_t hash,const char* status,int result,bool explicitRequest) {
-  // Under mutex: setRealtime(false) cannot return before any earlier automatic
-  // write completes. A manual request remains an explicitly authorized write.
-  if(!explicitRequest && !captureEnabled.load())return false;
-  if(!openLog()) {state.ioError=true;return false;}
-  if(outputBytes>=LogLimit) {
-    std::fclose(output);output=nullptr;
-    auto previous=logPath.parent_path()/L"TextureHashVC.previous.csv";
-    if(!MoveFileExW(logPath.c_str(),previous.c_str(),MOVEFILE_REPLACE_EXISTING) || !openLog()) {
-      state.ioError=true;return false;
+    okay=std::fwrite(header,1,length,output)==length && std::fflush(output)==0;
+  } else if(okay) {
+    // Isolate a partial final record left by an interrupted append.
+    okay=_fseeki64(output,-1,SEEK_END)==0;
+    if(okay) {
+      const int last=std::fgetc(output);
+      okay=last!=EOF && _fseeki64(output,0,SEEK_END)==0 &&
+        (last=='\n' || (std::fputc('\n',output)!=EOF && std::fflush(output)==0));
     }
   }
+  if(!okay){std::fclose(output);output=nullptr;}
+  return okay;
+}
+std::string dictionaryName(RwTexDictionary* dictionary);
+enum class RecordResult { Written, Known, Error };
+RecordResult recordHash(const TextureView& texture,std::uint64_t hash,bool explicitRequest) {
+  if(!loadHistory())return RecordResult::Error;
+  if(knownHashes.count(hash))return RecordResult::Known;
+  if(!openLog())return RecordResult::Error;
+  if(knownHashes.count(hash))return RecordResult::Known;
+  const auto txd=explicitRequest?std::string(state.txd):dictionaryName(texture.dictionary);
   SYSTEMTIME time{};GetLocalTime(&time);
   char prefix[128]{},suffix[160]{},hex[17]{};
-  if(hash)std::snprintf(hex,sizeof(hex),"%016llX",static_cast<unsigned long long>(hash));
+  std::snprintf(hex,sizeof(hex),"%016llX",static_cast<unsigned long long>(hash));
   std::snprintf(prefix,sizeof(prefix),"%04u-%02u-%02u %02u:%02u:%02u.%03u,%s,%llu,",
     time.wYear,time.wMonth,time.wDay,time.wHour,time.wMinute,time.wSecond,time.wMilliseconds,
     explicitRequest?"txd":"realtime",static_cast<unsigned long long>(explicitRequest?state.requestId:0));
-  std::snprintf(suffix,sizeof(suffix),",%s,%d,%d,%s,%d\n",hex,texture.width,texture.height,status,result);
-  const auto row=std::string(prefix)+csv(txd)+","+csv(texture.name)+","+csv(texture.mask)+suffix;
+  std::snprintf(suffix,sizeof(suffix),",%s,%d,%d,ok,0\n",hex,texture.width,texture.height);
+  const auto row=std::string(prefix)+csv(txd.c_str())+","+csv(texture.name)+","+csv(texture.mask)+suffix;
   const bool okay=std::fwrite(row.data(),1,row.size(),output)==row.size() && std::fflush(output)==0;
-  if(okay)outputBytes+=row.size();else state.ioError=true;
-  return okay;
+  if(!okay) {
+    std::fclose(output);output=nullptr;
+    return RecordResult::Error;
+  }
+  knownHashes.insert(hash);
+  return RecordResult::Written;
 }
 std::string dictionaryName(RwTexDictionary* dictionary) {
   if(!dictionary)return "unassigned";
@@ -384,12 +423,20 @@ bool processOne(bool explicitRequest,std::uint64_t now) {
   const bool ready=ensureApi(now);
   const bool okay=ready && queryHash(current,&hash,&result);
   if(!okay && now<job.deadline){job.due=now+RetryMs;retry();return ready;}
-  const auto txd=explicitRequest?std::string(state.txd):dictionaryName(current.dictionary);
-  if(!writeRecord(current,txd.c_str(),okay?hash:0,okay?"ok":ready?"hash_unavailable":"api_unavailable",result,explicitRequest)) {
+  if(!okay) {
+    if(explicitRequest)++state.unavailable;else ++state.realtimeDropped;
+    return ready;
+  }
+  const auto recorded=recordHash(current,hash,explicitRequest);
+  if(recorded==RecordResult::Error) {
+    state.ioError=true;
     if(explicitRequest){++state.unavailable;finish(RequestState::IoError);}
     else {++state.realtimeDropped;captureEnabled=false;automatic.clear();automaticQueued.clear();seedSlot=-1;}
-  } else if(explicitRequest) {if(okay)++state.written;else ++state.unavailable;}
-  else {if(okay)++state.realtimeWritten;else ++state.realtimeDropped;}
+  } else if(recorded==RecordResult::Known) {
+    if(explicitRequest)++state.known;else ++state.realtimeKnown;
+  } else {
+    if(explicitRequest)++state.written;else ++state.realtimeWritten;
+  }
   return ready;
 }
 void tick() {
@@ -439,7 +486,7 @@ bool requestTxd(const char* name) {
   if(!supportedGame){state.requestState=RequestState::UnsupportedLayout;return false;}
   const auto normalized=normalizeTxd(name);
   if(normalized.empty()){state.requestState=RequestState::InvalidName;return false;}
-  state.found=state.written=state.unavailable=0;state.ioError=false;
+  state.found=state.written=state.known=state.unavailable=0;state.ioError=false;
   std::memset(state.txd,0,sizeof(state.txd));std::memcpy(state.txd,normalized.data(),normalized.size());
   ++state.requestId;state.busy=true;state.requestState=RequestState::Queued;return true;
 }

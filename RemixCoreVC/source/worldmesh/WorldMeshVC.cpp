@@ -1,7 +1,8 @@
 #define NOMINMAX
-#include "CoreIni.h"
-#include "VcPluginConfigPath.h"
+#include "../../include/core/VcPluginConfigPath.h"
+#include "../../include/core/DiagnosticLog.h"
 #include <windows.h>
+#include "config_ini.h"
 #include <d3d9.h>
 #include "plugin.h"
 #include "CEntity.h"
@@ -35,6 +36,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <vector>
 #include "validation_view.h"
 #include "d3d8.hpp"
@@ -302,7 +304,64 @@ class WorldMesh {
   RpAtomicCallBackRender activeCallback = nullptr;
   static constexpr size_t memoryBudget = 256ull * 1024 * 1024;
   void log(const std::string& text) {
-    std::ofstream(root / "logs" / "WorldMeshVC.log", std::ios::app) << text << '\n';
+    static DiagnosticLog output(root / L"logs" / L"WorldMeshVC.log");
+    output.append(text, {}, true);
+  }
+  bool prepareMeasurementFile(const std::filesystem::path& target) {
+    namespace fs = std::filesystem;
+    struct Run {
+      fs::path path;
+      fs::file_time_type lastWrite;
+    };
+    std::vector<Run> prior;
+    bool targetExists = false;
+    std::error_code error;
+    const auto folder = target.parent_path();
+    const auto targetName = target.filename().native();
+    constexpr std::wstring_view prefix = L"WorldMeshVC_frames_";
+    constexpr std::wstring_view suffix = L".csv";
+    for (fs::directory_iterator cursor(folder, error), end; !error && cursor != end; cursor.increment(error)) {
+      const auto name = cursor->path().filename().native();
+      const std::wstring_view view(name);
+      if (!view.starts_with(prefix) || !view.ends_with(suffix) || view.size() <= prefix.size() + suffix.size()) continue;
+      const auto id = view.substr(prefix.size(), view.size() - prefix.size() - suffix.size());
+      if (!std::all_of(id.begin(), id.end(), [](wchar_t ch) { return ch >= L'0' && ch <= L'9'; })) continue;
+      const auto status = cursor->symlink_status(error);
+      if (error) return false;
+      if (name == targetName) {
+        if (!fs::is_regular_file(status)) return false;
+        targetExists = true;
+        continue;
+      }
+      if (fs::is_regular_file(status)) {
+        const auto lastWrite = cursor->last_write_time(error);
+        if (error) return false;
+        prior.push_back({cursor->path(), lastWrite});
+      }
+    }
+    if (error) return false;
+    if (prior.size() <= 2) return true;
+    std::sort(prior.begin(), prior.end(), [](const Run& a, const Run& b) {
+      return a.lastWrite != b.lastWrite ? a.lastWrite < b.lastWrite : a.path < b.path;
+    });
+    if (!targetExists && prior.size() == 3)
+      return MoveFileExW(prior.front().path.c_str(), target.c_str(), 0) != 0;
+
+    // Migrate pre-limit measurement history once, on the next actual capture.
+    const auto archive = folder / L"WorldMeshVC_measurement_archive";
+    fs::create_directory(archive, error);
+    if (error) return false;
+    for (size_t i = 0; i < prior.size() - 2; ++i) {
+      const auto& source = prior[i].path;
+      auto dest = archive / source.filename();
+      if (!MoveFileExW(source.c_str(), dest.c_str(), 0)) {
+        const DWORD moveError = GetLastError();
+        if (moveError != ERROR_ALREADY_EXISTS && moveError != ERROR_FILE_EXISTS) return false;
+        dest = archive / (source.stem().native() + L".pre-limit-" + std::to_wstring(GetTickCount64()) + source.extension().native());
+        if (!MoveFileExW(source.c_str(), dest.c_str(), 0)) return false;
+      }
+    }
+    return true;
   }
   void releaseGroup(MeshGroup& group) noexcept {
     if(group.mesh) {
@@ -361,42 +420,47 @@ class WorldMesh {
   void poll() {
     auto now = GetTickCount64(); if (now - lastPoll < 1000) return;
     lastPoll = now;
-    explicitCamera=coreini::readIntW(L"Validation",L"ExplicitCamera",1,ini.c_str())!=0;
+    explicitCamera=worldmesh_ini::readIntW(L"Validation",L"ExplicitCamera",1,ini.c_str())!=0;
     const auto getPreview = vccorehost::services().modePreview;
     const int preview = getPreview ? getPreview(ini.c_str()) : -1;
     const int next = preview >= 0 && preview <= 3 ? preview :
-      std::clamp(int(coreini::readIntW(L"WorldMesh", L"Mode", 0, ini.c_str())), 0, 3);
+      std::clamp(int(worldmesh_ini::readIntW(L"WorldMesh", L"Mode", 0, ini.c_str())), 0, 3);
     if (mode != next) { clear(); mode = next; retainedFault=false; log("mode=" + std::to_string(mode)); }
-    const bool split=coreini::readIntW(L"WorldMesh",L"SplitOpaqueStates",1,ini.c_str())!=0;
+    const bool split=worldmesh_ini::readIntW(L"WorldMesh",L"SplitOpaqueStates",1,ini.c_str())!=0;
     if(groupPolicy.apply(split,[this]{clear();}))
       log("SplitOpaqueStates="+std::to_string(split)+"; mesh/capture/retained caches cleared");
-    const bool nextSharedMaterials=coreini::readIntW(L"WorldMesh",L"SharedMaterials",0,ini.c_str())==1;
+    const bool nextSharedMaterials=worldmesh_ini::readIntW(L"WorldMesh",L"SharedMaterials",0,ini.c_str())==1;
     if(nextSharedMaterials!=sharedMaterials){clear();sharedMaterials=nextSharedMaterials;log("shared materials="+std::to_string(sharedMaterials));}
-    const bool nextDirect=coreini::readIntW(L"WorldMesh",L"DirectAssets",0,ini.c_str())==1;
+    const bool nextDirect=worldmesh_ini::readIntW(L"WorldMesh",L"DirectAssets",0,ini.c_str())==1;
     if(nextDirect!=directAssets){clear();directAssets=nextDirect;log("direct assets="+std::to_string(directAssets)+"; opaque prelit world; CPU native strip legacy aliases");}
-    earlySubmit=coreini::readIntW(L"WorldMesh",L"EarlySubmit",0,ini.c_str())==1;
-    orderedBuildingOwnership=coreini::readIntW(L"WorldMesh",L"OrderedBuildingOwnership",0,ini.c_str())==1;
-    const bool nextFirst=coreini::readIntW(L"WorldMesh",L"DirectFirstVisible",0,ini.c_str())==1;
-    const bool nextPrewarm=coreini::readIntW(L"WorldMesh",L"DirectPrewarm",0,ini.c_str())==1;
+    earlySubmit=worldmesh_ini::readIntW(L"WorldMesh",L"EarlySubmit",0,ini.c_str())==1;
+    orderedBuildingOwnership=worldmesh_ini::readIntW(L"WorldMesh",L"OrderedBuildingOwnership",0,ini.c_str())==1;
+    const bool nextFirst=worldmesh_ini::readIntW(L"WorldMesh",L"DirectFirstVisible",0,ini.c_str())==1;
+    const bool nextPrewarm=worldmesh_ini::readIntW(L"WorldMesh",L"DirectPrewarm",0,ini.c_str())==1;
     if(nextFirst!=directFirstVisible || nextPrewarm!=directPrewarm) {
       clear();directFirstVisible=nextFirst;directPrewarm=nextPrewarm;
       log("direct_start first_visible="+std::to_string(directFirstVisible)+" prewarm="+std::to_string(directPrewarm));
     }
-    const bool nextAssetCache=coreini::readIntW(L"WorldMesh",L"MeshAssetCache",0,ini.c_str())==1;
+    const bool nextAssetCache=worldmesh_ini::readIntW(L"WorldMesh",L"MeshAssetCache",0,ini.c_str())==1;
     if(nextAssetCache!=assetCacheEnabled){clear();assetCacheEnabled=nextAssetCache;log("mesh asset cache="+std::to_string(assetCacheEnabled));}
-    const bool nextOrderedAlpha=coreini::readIntW(L"WorldMesh",L"OrderedAlpha",0,ini.c_str())==1;
+    const bool nextOrderedAlpha=worldmesh_ini::readIntW(L"WorldMesh",L"OrderedAlpha",0,ini.c_str())==1;
     if(nextOrderedAlpha!=orderedAlpha){clear();orderedAlpha=nextOrderedAlpha;log("ordered alpha API="+std::to_string(orderedAlpha));}
-    buildBudget = std::clamp(int(coreini::readIntW(L"WorldMesh", L"BuildsPerFrame", 2, ini.c_str())), 1, 8);
-    prewarmBuildBudget = std::clamp(int(coreini::readIntW(L"WorldMesh", L"PrewarmBuildsPerFrame", 2, ini.c_str())), 0, 8);
-    modelMin = int(coreini::readIntW(L"WorldMesh", L"ModelMin", 0, ini.c_str()));
-    modelMax = int(coreini::readIntW(L"WorldMesh", L"ModelMax", 65535, ini.c_str()));
-    diagnostics=coreini::readIntW(L"WorldMesh",L"Diagnostics",0,ini.c_str())!=0;
-    cpuProfile=coreini::readIntW(L"Validation",L"CpuProfile",0,ini.c_str())==1;
-    const int nextRun=int(coreini::readIntW(L"Validation",L"Measure",0,ini.c_str()));
+    buildBudget = std::clamp(int(worldmesh_ini::readIntW(L"WorldMesh", L"BuildsPerFrame", 2, ini.c_str())), 1, 8);
+    prewarmBuildBudget = std::clamp(int(worldmesh_ini::readIntW(L"WorldMesh", L"PrewarmBuildsPerFrame", 2, ini.c_str())), 0, 8);
+    modelMin = int(worldmesh_ini::readIntW(L"WorldMesh", L"ModelMin", 0, ini.c_str()));
+    modelMax = int(worldmesh_ini::readIntW(L"WorldMesh", L"ModelMax", 65535, ini.c_str()));
+    diagnostics=worldmesh_ini::readIntW(L"WorldMesh",L"Diagnostics",0,ini.c_str())!=0;
+    cpuProfile=worldmesh_ini::readIntW(L"Validation",L"CpuProfile",0,ini.c_str())==1;
+    const int nextRun=int(worldmesh_ini::readIntW(L"Validation",L"Measure",0,ini.c_str()));
     if(nextRun!=measureRun){
       measurements.close();measureRun=nextRun;lastSample={};QueryPerformanceFrequency(&frequency);
-      if(measureRun>0){measurements.open(root/L"logs"/(L"WorldMeshVC_frames_"+std::to_wstring(measureRun)+L".csv"));
-        measurements<<"frame,mode,ms,draws,creates,destroys,bytes,upserts,removes,commits,errors,captures,capture_failed,foreground,paused,qpc,ordered_alpha_draws,zero_material_surfaces,retained_reused,retained_rebuilt,asset_cache_hits,asset_cache_bytes,foreground_pid,entity_ticks,api_ticks,native_ticks,commit_ticks\n";}
+      if(measureRun>0){
+        const auto target = root / L"logs" / (L"WorldMeshVC_frames_" + std::to_wstring(measureRun) + L".csv");
+        if (prepareMeasurementFile(target)) measurements.open(target);
+        if (measurements.is_open())
+          measurements<<"frame,mode,ms,draws,creates,destroys,bytes,upserts,removes,commits,errors,captures,capture_failed,foreground,paused,qpc,ordered_alpha_draws,zero_material_surfaces,retained_reused,retained_rebuilt,asset_cache_hits,asset_cache_bytes,foreground_pid,entity_ticks,api_ticks,native_ticks,commit_ticks\n";
+        else log("could not open measurement CSV for run " + std::to_string(measureRun));
+      }
     }
     if (!ready && (mode >= 2 || (mode == 0 && skinHookInstalled))) {
       api = {};
@@ -430,14 +494,14 @@ class WorldMesh {
       }
     }
     if(ready && mode >= 2) {
-      const int stableIdentity=int(coreini::readIntW(L"Validation",L"StableIdentity",-1,ini.c_str()));
+      const int stableIdentity=int(worldmesh_ini::readIntW(L"Validation",L"StableIdentity",-1,ini.c_str()));
       if(stableIdentity>=0 && stableIdentity<=1 && stableIdentity!=validationStableIdentity && api.SetConfigVariable) {
         clear();
         const auto result=api.SetConfigVariable("rtx.vcApi.stableRetainedIdentity",stableIdentity ? "True" : "False");
         log("validation_stable_identity requested="+std::to_string(stableIdentity)+" status="+std::to_string(result));
         if(result==REMIXAPI_ERROR_CODE_SUCCESS)validationStableIdentity=stableIdentity;
       }
-      const int directApiRetained=int(coreini::readIntW(L"Validation",L"DirectApiRetained",-1,ini.c_str()));
+      const int directApiRetained=int(worldmesh_ini::readIntW(L"Validation",L"DirectApiRetained",-1,ini.c_str()));
       if(directApiRetained>=0 && directApiRetained<=1 && directApiRetained!=validationDirectApiRetained && api.SetConfigVariable) {
         char version[4]{};uint32_t length=0;
         if(api.GetGameValue("vc.api.directRetainedVersion",version,sizeof(version),&length)==REMIXAPI_ERROR_CODE_SUCCESS &&
@@ -448,26 +512,26 @@ class WorldMesh {
           if(result==REMIXAPI_ERROR_CODE_SUCCESS)validationDirectApiRetained=directApiRetained;
         }
       }
-      const int directRetained=int(coreini::readIntW(L"Validation",L"DirectRetained",-1,ini.c_str()));
+      const int directRetained=int(worldmesh_ini::readIntW(L"Validation",L"DirectRetained",-1,ini.c_str()));
       if(directRetained>=0 && directRetained<=1 && directRetained!=validationDirectRetained && api.SetConfigVariable) {
         const auto result=api.SetConfigVariable("rtx.vcApi.directRetained",directRetained ? "True" : "False");
         log("validation_direct_retained requested="+std::to_string(directRetained)+" status="+std::to_string(result));
         if(result==REMIXAPI_ERROR_CODE_SUCCESS)validationDirectRetained=directRetained;
       }
-      const int gpuTiming=int(coreini::readIntW(L"Validation",L"GpuStageTiming",-1,ini.c_str()));
+      const int gpuTiming=int(worldmesh_ini::readIntW(L"Validation",L"GpuStageTiming",-1,ini.c_str()));
       if(gpuTiming>=0 && gpuTiming<=1 && gpuTiming!=validationGpuTiming && api.SetConfigVariable) {
         const auto result=api.SetConfigVariable("rtx.profile.gpuStages",gpuTiming ? "True" : "False");
         log("validation_gpu_timing requested="+std::to_string(gpuTiming)+" status="+std::to_string(result));
         if(result==REMIXAPI_ERROR_CODE_SUCCESS)validationGpuTiming=gpuTiming;
       }
-      const int volumeGroup=int(coreini::readIntW(L"Validation",L"VolumeIntegrateWorkgroup8x8",-1,ini.c_str()));
+      const int volumeGroup=int(worldmesh_ini::readIntW(L"Validation",L"VolumeIntegrateWorkgroup8x8",-1,ini.c_str()));
       if(volumeGroup>=0 && volumeGroup<=1 && volumeGroup!=validationVolumeGroup && api.SetConfigVariable) {
         const auto result=api.SetConfigVariable("rtx.volumetrics.integrateWorkgroup8x8",volumeGroup ? "True" : "False");
         log("validation_volume_group requested="+std::to_string(volumeGroup)+" status="+std::to_string(result));
         if(result==REMIXAPI_ERROR_CODE_SUCCESS)validationVolumeGroup=volumeGroup;
       }
       {
-        const int requested=int(coreini::readIntW(L"Validation",L"AerialVisibilitySlices",-1,ini.c_str()));
+        const int requested=int(worldmesh_ini::readIntW(L"Validation",L"AerialVisibilitySlices",-1,ini.c_str()));
         if(requested>=0 && requested<=1 && requested!=validationAerialSlices && api.SetConfigVariable) {
           const auto result=api.SetConfigVariable("rtx.atmosphere.aerialPerspectiveParallelVisibilitySlices",requested ? "True" : "False");
           log("validation_aerial_slices requested="+std::to_string(requested)+" status="+std::to_string(result));
@@ -475,7 +539,7 @@ class WorldMesh {
         }
       }
       {
-        const int requested=int(coreini::readIntW(L"Validation",L"AerialVisibilityCompare",-1,ini.c_str()));
+        const int requested=int(worldmesh_ini::readIntW(L"Validation",L"AerialVisibilityCompare",-1,ini.c_str()));
         if(requested>=0 && requested<=1 && requested!=validationAerialCompare && api.SetConfigVariable) {
           const auto result=api.SetConfigVariable("rtx.atmosphere.aerialPerspectiveValidateVisibilitySlices",requested ? "True" : "False");
           log("validation_aerial_compare requested="+std::to_string(requested)+" status="+std::to_string(result));
@@ -504,8 +568,8 @@ class WorldMesh {
     }
     if(attributeMode.apply(attributesAvailable,[this]{clear();}))
       log("legacyVertexAttributesV2 active="+std::to_string(attributeMode.active)+"; all mesh/capture/retained caches cleared");
-    const bool persistent=coreini::readIntW(L"WorldMesh",L"RetainedVisibility",0,ini.c_str())==1;
-    const bool compact=coreini::readIntW(L"WorldMesh",L"CompactRetainedVisibility",1,ini.c_str())==1;
+    const bool persistent=worldmesh_ini::readIntW(L"WorldMesh",L"RetainedVisibility",0,ini.c_str())==1;
+    const bool compact=worldmesh_ini::readIntW(L"WorldMesh",L"CompactRetainedVisibility",1,ini.c_str())==1;
     if(persistent!=requestRetainedVisibility || (persistent && compact!=requestCompactVisibility)) {
       clear();retainedReady=false;retainedFault=false;requestRetainedVisibility=persistent;
     }
@@ -1363,7 +1427,7 @@ class WorldMesh {
   }
   void installEarly(HMODULE module) {
     classifyEntity=vccorehost::services().classifyEntity;
-    if(coreini::readIntW(L"WorldMesh",L"EarlySubmit",0,ini.c_str())!=1 || !classifyEntity)return;
+    if(worldmesh_ini::readIntW(L"WorldMesh",L"EarlySubmit",0,ini.c_str())!=1 || !classifyEntity)return;
     const unsigned char signature[]={0x53,0x56,0x57,0x55,0x83,0xec,0x08,0x8b,0x5c,0x24,0x1c,0x8a,0x43,0x50,0x24,0x07};
     if(memcmp(reinterpret_cast<void*>(0x4c9da0),signature,sizeof(signature))){log("early world signature mismatch; legacy funnel retained");return;}
     auto create=reinterpret_cast<int(WINAPI*)(void*,void*,void**)>(GetProcAddress(module,"MH_CreateHook"));
@@ -1378,7 +1442,10 @@ class WorldMesh {
     { std::lock_guard<std::recursive_mutex> lock(self.mutex);
       self.observeEarlyPassTiming();
       {CpuTimer timer(self.cpuProfile?&self.apiTicks:nullptr);
-        try {handled=self.activeEntity && self.draw(self.activeEntity);} catch(...) {++self.failures;}}
+        try {
+          handled=self.activeEntity && self.draw(self.activeEntity);
+        } catch(...) {++self.failures;}
+      }
       if(!handled)++self.fallback;
     }
     bool captured=self.captureStarted;self.captureStarted=false;
@@ -1522,12 +1589,12 @@ public:
     char attributesOption[2]{};
     const auto attributesLength=GetEnvironmentVariableA("RTX_VC_API_LEGACY_VERTEX_ATTRIBUTES_V2",attributesOption,sizeof(attributesOption));
     requestOriginalVertexAttributes=attributesLength ? attributesLength==1 && attributesOption[0]=='1'
-      : coreini::readIntW(L"WorldMesh",L"LegacyVertexAttributesV2",0,ini.c_str())==1;
+      : worldmesh_ini::readIntW(L"WorldMesh",L"LegacyVertexAttributesV2",0,ini.c_str())==1;
     char probeOption[2]{};
     requestProtocolProbe=GetEnvironmentVariableA("RTX_VC_API_V2_PROTOCOL_PROBE",probeOption,sizeof(probeOption))==1 && probeOption[0]=='1';
     if(requestProtocolProbe)log("v2_protocol_probe requested=1; pending first negotiated V2 mesh; intentional runtime rejection expected");
     log("legacyVertexAttributesV2 requested="+std::to_string(requestOriginalVertexAttributes)+"; requires exact three-hop capability 2");
-    groupPolicy.apply(coreini::readIntW(L"WorldMesh",L"SplitOpaqueStates",1,ini.c_str())!=0,[this]{clear();});
+    groupPolicy.apply(worldmesh_ini::readIntW(L"WorldMesh",L"SplitOpaqueStates",1,ini.c_str())!=0,[this]{clear();});
     log("WorldMeshVC retry candidate startup; material preflight=all; unsupported zero legacy material guard=1; retry=300/600/1200 frames; capture lifetime=1800 frames; SplitOpaqueStates="+std::to_string(groupPolicy.enabled()));
     log("WorldMeshVC startup; mode 0=native world with skinned replacement support 1=probe 2=API 3=retained; requires matching bridge");
 #if defined(REMIXCORE_EMBEDDED_WORLDMESH)

@@ -2,7 +2,7 @@
 #include "VegetationControl.h"
 #include "PanelLanguage.h"
 #include "imgui.h"
-#include "VcPluginConfigPath.h"
+#include "../../include/core/VcPluginConfigPath.h"
 #include <array>
 #include <charconv>
 #include <cstring>
@@ -102,21 +102,5 @@ void draw(const wchar_t* directory) {
     ImGui::TextWrapped("%s", tr(exemptHelpZh, "Names containing any fragment ignore density (case-insensitive). Separate fragments with commas, semicolons or newlines, for example palm, tree. Turning vegetation off still hides everything."));
     ImGui::EndDisabled();
     if (!state.readable || state.failed) ImGui::TextWrapped("%s", tr(failureZh, "The configuration could not be read or changed elsewhere. Reopen this page and retry."));
-}
-
-bool resetDefaults(const wchar_t* directory) {
-    if (!directory || !*directory) return false;
-    const auto file = vcconfig::path(directory, L"VegetationIPL.ini");
-    const char* defaults[] = {"on", "1", ""};
-    bool ok = true;
-    for (size_t i = 0; i < std::size(keys); ++i) {
-        host_ini::Value token;
-        if (!host_ini::read(file, "Settings", keys[i], token) ||
-            !host_ini::write(file, "Settings", keys[i], token, defaults[i]))
-            ok = false;
-    }
-    vegetation_ipl::reloadSettings();
-    reset();
-    return ok;
 }
 } // namespace vc_vegetation_panel

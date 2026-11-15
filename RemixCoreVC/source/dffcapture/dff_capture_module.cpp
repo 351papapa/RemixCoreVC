@@ -1,4 +1,7 @@
-// Compile the capture engine into RemixCoreVC. It has no standalone ASI entry
-// point and is controlled exclusively through the panel command queue.
+// Compile the existing capture engine into RemixCoreVC; no independent ASI or
+// exported-function discovery is involved. The embedded variant starts only
+// through an explicit panel request and does not register legacy hotkeys.
+#define REMIX_CORE_HOST 1
 #define DFF_CAPTURE_EMBEDDED 1
 #include "Main.cpp"
+#undef REMIX_CORE_HOST

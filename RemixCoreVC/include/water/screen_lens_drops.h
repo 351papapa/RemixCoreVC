@@ -1,0 +1,184 @@
+// Copyright 2026 Remix Plus contributors
+// SPDX-License-Identifier: MIT
+#pragma once
+#include "CoreIni.h"
+#include "boat_screen_drops.h"
+#include "CParticle.h"
+#include "CTimer.h"
+#include "RenderWare.h"
+#include "screen_lens_drop_wire.h"
+#include <array>
+#include <cmath>
+#include <filesystem>
+#include <locale>
+#include <sstream>
+#include <string>
+
+// Included after vehicle_remix_bridge.h. The existing Render detour owns all interception.
+namespace screenlens {
+inline unsigned configuredMask = 0;
+inline bool loaded = false;
+inline bool configPending = true;
+inline uint64_t epoch = 0, sequence = 0;
+inline uint64_t nextCapabilityMs = 0;
+inline uint32_t previousGameFrame = 0;
+inline bool hasGameFrame = false;
+inline uint32_t previousRenderFrame = 0;
+inline uint64_t previousDeviceToken = 0;
+inline unsigned previousHideMask = 0;
+
+inline void Reload() {
+    const bool wasConfigured = configuredMask != 0;
+    wchar_t exe[32768]{};
+    const DWORD length = GetModuleFileNameW(nullptr, exe, 32768);
+    configuredMask = 0;
+    if (length && length < 32768) {
+        const auto path = std::filesystem::path(exe).parent_path() / L"VCRTXRemix" / L"ParticleEffects.ini";
+        if (coreini::readIntW(L"ScreenDrops", L"WaterEnabled", 0, path.c_str())) configuredMask |= 1;
+        if (coreini::readIntW(L"ScreenDrops", L"BloodEnabled", 0, path.c_str())) configuredMask |= 2;
+        boatdrops::Reload(path, (configuredMask & 1) != 0);
+    }
+    loaded = true;
+    configPending = wasConfigured || configuredMask != 0;
+    nextCapabilityMs = 0;
+    // Keep an already accepted frame's ownership until its render frame completes.
+}
+
+inline bool Capabilities(unsigned& mask, uint32_t& renderFrame, uint64_t& deviceToken, bool ordered = false) {
+    if (!vehremix::IsReady() || !vehremix::s_iface.GetGameValue) return false;
+    char wire[256]{};
+    uint32_t bytes = 0;
+    const auto status = vehremix::s_iface.GetGameValue(ordered ? "__lensDrops.orderedCapability_v1" : "__lensDrops.capability_v1",
+        wire, sizeof(wire), &bytes);
+    unsigned version = 0;
+    std::istringstream stream(wire);
+    stream.imbue(std::locale::classic());
+    if (status != REMIXAPI_ERROR_CODE_SUCCESS || bytes == 0 || bytes >= sizeof(wire)
+        || !(stream >> version >> mask >> renderFrame >> deviceToken) || version != 1 || mask > 3 || !deviceToken) {
+        return false;
+    }
+    stream >> std::ws;
+    return stream.eof();
+}
+
+inline void Poll() {
+    if (!loaded) Reload();
+    if (!configPending || !vehremix::IsReady()) return;
+    const uint64_t now = GetTickCount64();
+    if (now < nextCapabilityMs) return;
+    nextCapabilityMs = now + 250;
+    unsigned mask = 0; uint32_t frame = 0; uint64_t token = 0;
+    if (!Capabilities(mask,frame,token)) { if (!configuredMask) configPending = false; return; }
+    // Apply a changed plugin setting once; subsequent runtime UI edits are respected.
+    if (configPending && vehremix::s_iface.SetConfigVariable) {
+        const auto water = vehremix::s_iface.SetConfigVariable("rtx.lensRain.gameWaterDropsEnable", (configuredMask & 1) ? "True" : "False");
+        const auto blood = vehremix::s_iface.SetConfigVariable("rtx.lensRain.gameBloodDropsEnable", (configuredMask & 2) ? "True" : "False");
+        configPending = configuredMask != 0 && (water != REMIXAPI_ERROR_CODE_SUCCESS || blood != REMIXAPI_ERROR_CODE_SUCCESS);
+    }
+}
+
+inline bool Requested() { if (!loaded) Reload(); return configuredMask != 0; }
+
+inline bool ValidParticle(const CParticle* p, size_t& index) {
+    const uintptr_t base = reinterpret_cast<uintptr_t>(&gParticles[0]);
+    const uintptr_t value = reinterpret_cast<uintptr_t>(p);
+    if (value < base || value >= base + sizeof(gParticles) || (value - base) % sizeof(CParticle)) return false;
+    index = (value - base) / sizeof(CParticle);
+    return true;
+}
+
+inline unsigned Capture(tParticleSystemData* systems) {
+    Poll();
+    const uint64_t now = GetTickCount64();
+    const uint32_t gameFrame = CTimer::m_FrameCounter;
+    unsigned mask = 0; uint32_t renderFrame = 0; uint64_t token = 0;
+    bool haveCapabilities = false;
+    if (previousHideMask && hasGameFrame && gameFrame == previousGameFrame && systems && vehremix::IsReady()) {
+        haveCapabilities = Capabilities(mask,renderFrame,token,true);
+        if (haveCapabilities && renderFrame == previousRenderFrame && token == previousDeviceToken) return previousHideMask;
+    }
+    if (!configuredMask || !systems || !vehremix::IsReady() || configPending) {
+        previousHideMask = 0;
+        return 0;
+    }
+    // No serialization, publication, or GPU snapshot is needed for an empty event frame.
+    if (!(((configuredMask & 1) && systems[40].field_90) || ((configuredMask & 2) && systems[41].field_90))) {
+        previousHideMask = 0;
+        return 0;
+    }
+    if (!haveCapabilities && !Capabilities(mask,renderFrame,token,true)) { previousHideMask = 0; return 0; }
+    const bool paused = CTimer::m_UserPause || CTimer::m_CodePause;
+    // A previously accepted frame is a drawing promise, even if the live UI is toggled now.
+    if (hasGameFrame && gameFrame == previousGameFrame && renderFrame == previousRenderFrame && token == previousDeviceToken) {
+        return previousHideMask;
+    }
+    mask &= configuredMask;
+    if (!mask) { previousHideMask = 0; return 0; }
+    if (!epoch || token != previousDeviceToken || (hasGameFrame && gameFrame < previousGameFrame)) {
+        epoch = epoch ? epoch + 1 : (uint64_t(GetCurrentProcessId()) << 32) ^ now;
+        if (!epoch) epoch = 1;
+        sequence = 0;
+    }
+    const int width = RsGlobal.maximumWidth;
+    const int height = RsGlobal.maximumHeight;
+    if (width <= 0 || height <= 0 || width > 32768 || height > 32768) return 0;
+    std::string records;
+    records.reserve(750 * 96);
+    std::array<bool, 750> visited{};
+    unsigned count = 0;
+    for (unsigned kind = 1; kind <= 2; ++kind) {
+        if (!(mask & (1u << (kind - 1)))) continue;
+        const unsigned type = kind == 1 ? 40 : 41;
+        if (systems[type].m_nId != type) return 0;
+        for (const CParticle* p = systems[type].field_90; p; p = p->m_pNext) {
+            size_t index = 0;
+            if (!ValidParticle(p, index) || visited[index]) return 0;
+            visited[index] = true;
+            const float u = p->m_vecPosition.x / float(width);
+            const float v = p->m_vecPosition.y / float(height);
+            const float size = p->m_fSize;
+            if (!std::isfinite(u) || !std::isfinite(v) || !std::isfinite(size)
+                || u < -4 || u > 5 || v < -4 || v > 5 || size <= 0 || p->m_nFadeAlphaIntensity == 0) continue;
+            // Native screen drops use a roughly 64-pixel reference lobe. Preserve each particle's size and aspect.
+            const float stretchX = systems[type].m_fTextureStretchValueX;
+            const float stretchY = systems[type].m_fTextureStretchValueY;
+            if (!std::isfinite(stretchX) || !std::isfinite(stretchY)) return 0;
+            const float radiusX = size * (63.0f + 0.55f * stretchX) / 640.0f * (float(width) / height);
+            const float radiusY = size * (63.0f + 1.55f * stretchY) / 448.0f;
+            if (!(radiusX > 0 && radiusY > 0) || radiusX > 1 || radiusY > 1) return 0;
+            // The source simulation remains authoritative. Do not integrate native velocity a second time.
+            screenlenswire::appendDrop(records, uint32_t(index), kind, u, v, radiusX, radiusY,
+                float(p->m_nFadeAlphaIntensity) / 255.0f, p->m_nCurrentFrame & 1);
+            ++count;
+        }
+    }
+    const auto wire = screenlenswire::makeFrame(epoch, ++sequence, gameFrame, CTimer::m_snTimeInMilliseconds,
+        paused, uint32_t(width), uint32_t(height), mask, count, records);
+    if (wire.size() > 192 * 1024 || !vehremix::SetGameValue("__lensDrops.frame_v1", wire.c_str())) {
+        previousHideMask = 0;
+        return 0;
+    }
+    hasGameFrame = true;
+    previousGameFrame = gameFrame;
+    previousRenderFrame = renderFrame;
+    previousDeviceToken = token;
+    // This exact SetGameValue key synchronously validates and commits the whole frame.
+    // Generic key storage success is not sufficient: Capabilities must identify this protocol.
+    previousHideMask = mask;
+    return previousHideMask;
+}
+
+inline void Render(void (__cdecl* original)(), tParticleSystemData* systems) {
+    boatdrops::Emit();
+    const unsigned mask = Capture(systems);
+    CParticle* water = systems && (mask & 1) ? systems[40].field_90 : nullptr;
+    CParticle* blood = systems && (mask & 2) ? systems[41].field_90 : nullptr;
+    if (mask & 1) systems[40].field_90 = nullptr;
+    if (mask & 2) systems[41].field_90 = nullptr;
+    __try { original(); }
+    __finally {
+        if (mask & 1) systems[40].field_90 = water;
+        if (mask & 2) systems[41].field_90 = blood;
+    }
+}
+}

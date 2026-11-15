@@ -3,8 +3,10 @@
 #include "RemixLights.h"
 #include "Utils.h"
 #include "CityLights.h"
+#include "CGame.h"
 #include "CScene.h"
 #include "GameLogPath.h"
+#include "ModuleLogSwitch.h"
 #include "LightCulling.h"
 #include "rw/rwcore.h"
 #include <algorithm>
@@ -33,6 +35,7 @@ int g_frameCounter = 0;
 
 #include "LightSourceLog.h"
 #include "LightSourceLog.inc"
+#include "LightTransitionLog.inc"
 
 // Last frame in which a light was inside the frustum. This is separate from
 // CachedLight::frameLastUsed so a grace-period keep cannot keep stale bridge
@@ -62,6 +65,9 @@ static bool LightVisible(uint64_t hash, float px, float py, float pz,
     ++g_cullTested;
     g_cullLastObservedFrame[hash] = g_frameCounter;
     const bool allowed = LightCulling_Allow(hash, px, py, pz, kind, moving);
+#if REMIX_LIGHT_TRANSITION_TRACE
+    LightTraceDecision(hash,px,py,pz,allowed,LightCulling_LastReason());
+#endif
     if (allowed) {
         g_cullLastVisibleFrame[hash] = g_frameCounter;
         ++g_cullAccepted;
@@ -71,10 +77,11 @@ static bool LightVisible(uint64_t hash, float px, float py, float pz,
     return allowed;
 }
 
-static void DrawLightInstanceTracked(remixapi_LightHandle handle)
+static void DrawLightInstanceTracked(remixapi_LightHandle handle,uint64_t hash)
 {
     if (!handle) return;
-    g_remixInterface.DrawLightInstance(handle);
+    const auto result=g_remixInterface.DrawLightInstance(handle);
+    LightTraceDraw(hash,int(result));
     LightCulling_Submitted();
 }
 
@@ -87,8 +94,7 @@ static void LightCullingDiagnostics()
         g_cullTested, g_cullAccepted, g_cullRejected, g_cullGraceKept, (unsigned)g_lightCache.size(),
         (unsigned)g_collectedLights.size(), (unsigned)g_collectedCoronas.size());
     OutputDebugStringA(buf);
-    FILE* f = fopen(GameLogPath("RTXLights_LightCulling.log"), "a");
-    if (f) {
+    if (FILE* f = modulelog::open<modulelog::RtxLights>("RTXLights_LightCulling.log", "a")) {
         fprintf(f, "frame=%d tested=%u accepted=%u rejected=%u grace=%u cache=%u AL=%u Cor=%u\n",
             g_frameCounter, g_cullTested, g_cullAccepted, g_cullRejected, g_cullGraceKept,
             (unsigned)g_lightCache.size(), (unsigned)g_collectedLights.size(),
@@ -368,7 +374,7 @@ static void EmitLight(uint64_t hash, float px, float py, float pz,
             c.volumetricScale = volumetricScale;
             c.shape = LIGHT_SHAPE_SPHERE;
         }
-        DrawLightInstanceTracked(c.handle);
+        DrawLightInstanceTracked(c.handle,hash);
     }
     else {
         CachedLight c;
@@ -379,7 +385,7 @@ static void EmitLight(uint64_t hash, float px, float py, float pz,
         c.volumetricScale = volumetricScale;
         c.shape = LIGHT_SHAPE_SPHERE;
         g_lightCache[hash] = c;
-        DrawLightInstanceTracked(c.handle);
+        DrawLightInstanceTracked(c.handle,hash);
     }
 }
 
@@ -408,7 +414,7 @@ static void EmitDiskLight(uint64_t hash, float px, float py, float pz,
             c.volumetricScale = volumetricScale;
             c.shape = LIGHT_SHAPE_DISK;
         }
-        DrawLightInstanceTracked(c.handle);
+        DrawLightInstanceTracked(c.handle,hash);
     }
     else {
         CachedLight c;
@@ -419,7 +425,7 @@ static void EmitDiskLight(uint64_t hash, float px, float py, float pz,
         c.volumetricScale = volumetricScale;
         c.shape = LIGHT_SHAPE_DISK;
         g_lightCache[hash] = c;
-        DrawLightInstanceTracked(c.handle);
+        DrawLightInstanceTracked(c.handle,hash);
     }
 }
 
@@ -490,7 +496,7 @@ static void EmitRectLight(uint64_t hash, float px, float py, float pz,
             if (g_rectEmulationMode == 2) {
                 float radius = preset.ySize / 2.f;
                 if (radius < 0.05f) radius = 0.05f;
-                EmitLight(subHash, sx, sy, sz, cr, cg, cb, radius, preset.volScale);
+                EmitLight(subHash, sx, sy, sz, cr, cg, cb, radius, volumetricScale);
             }
             else {
                 DiskPreset dp;
@@ -502,9 +508,9 @@ static void EmitRectLight(uint64_t hash, float px, float py, float pz,
                 dp.focusExp = preset.focusExp;
                 dp.radScale = preset.radScale;
                 dp.emitR = preset.emitR; dp.emitG = preset.emitG; dp.emitB = preset.emitB;
-                dp.volScale = preset.volScale;
+                dp.volScale = volumetricScale;
                 dp.rollDeg = preset.rollDeg;   // keep the rect's roll on the sub-disks
-                EmitDiskLight(subHash, sx, sy, sz, cr, cg, cb, dp, preset.volScale);
+                EmitDiskLight(subHash, sx, sy, sz, cr, cg, cb, dp, volumetricScale);
             }
         }
         return;
@@ -535,7 +541,7 @@ static void EmitRectLight(uint64_t hash, float px, float py, float pz,
             c.shape = LIGHT_SHAPE_RECT;
             LogRectEmit(c.handle);
         }
-        DrawLightInstanceTracked(c.handle);
+        DrawLightInstanceTracked(c.handle,hash);
     }
     else {
         CachedLight c;
@@ -547,7 +553,7 @@ static void EmitRectLight(uint64_t hash, float px, float py, float pz,
         c.shape = LIGHT_SHAPE_RECT;
         g_lightCache[hash] = c;
         LogRectEmit(c.handle);
-        DrawLightInstanceTracked(c.handle);
+        DrawLightInstanceTracked(c.handle,hash);
     }
 }
 
@@ -761,7 +767,7 @@ void SubmitSearchlightDisk(uint64_t hash, float px, float py, float pz,
         s.frameLastUsed = g_frameCounter;
     }
     if (it != g_searchlightCache.end() && it->second.handle)
-        DrawLightInstanceTracked(it->second.handle);
+        DrawLightInstanceTracked(it->second.handle,hash);
 }
 
 // ============================================================
@@ -853,14 +859,15 @@ void SubmitAll() {
                 }
                 EmitRectLight(HashAddLight((int)i, cl.x, cl.y, cl.z),
                     rpreset->outX, rpreset->outY, rpreset->outZ,
-                    er, eg, eb, *rpreset, rpreset->volScale);
+                    er, eg, eb, *rpreset,
+                    RemixLights_AreaVolumetricScale(0, CGame::currArea, rpreset->volScale));
             }
             continue;   // 无论是否输出 RectLight, 都不再输出球灯
         }
 
         EmitLight(HashAddLight((int)i, cl.x, cl.y, cl.z),
             cl.x, cl.y, cl.z, radR, radG, radB, sr,
-            g_pointLightVolumetric);
+            RemixLights_AreaVolumetricScale(0, CGame::currArea, g_pointLightVolumetric));
     }
 
     // 2. Native Coronas
@@ -917,7 +924,8 @@ void SubmitAll() {
             }
 
             EmitDiskLight(HashCoronaDisk(cc.id),
-                cc.x, cc.y, cc.z, er, eg, eb, *preset, preset->volScale);
+                cc.x, cc.y, cc.z, er, eg, eb, *preset,
+                RemixLights_AreaVolumetricScale(0, CGame::currArea, preset->volScale));
             continue;
         }
 
@@ -952,7 +960,8 @@ void SubmitAll() {
 
             EmitRectLight(HashCoronaDisk(cc.id),
                 rpreset->outX, rpreset->outY, rpreset->outZ,
-                er, eg, eb, *rpreset, rpreset->volScale);
+                er, eg, eb, *rpreset,
+                RemixLights_AreaVolumetricScale(0, CGame::currArea, rpreset->volScale));
             continue;
         }
 
@@ -969,7 +978,7 @@ void SubmitAll() {
             cc.r * cc.intensity * kCoronaRadianceScale * af,
             cc.g * cc.intensity * kCoronaRadianceScale * af,
             cc.b * cc.intensity * kCoronaRadianceScale * af,
-            sr, g_corona2DFXVolumetric);
+            sr, RemixLights_AreaVolumetricScale(0, CGame::currArea, g_corona2DFXVolumetric));
     }
 
     // 3. 2DFX coronas
@@ -1021,7 +1030,8 @@ void SubmitAll() {
             }
 
             EmitLight(Hash2DFX(c.identifier), c.x, c.y, c.z,
-                radR, radG, radB, sphereRadius, g_corona2DFXVolumetric);
+                radR, radG, radB, sphereRadius,
+                RemixLights_AreaVolumetricScale(0, CGame::currArea, g_corona2DFXVolumetric));
             n2dfx++;
         }
     }
@@ -1067,16 +1077,17 @@ void SubmitAll() {
             CachedLight& c = entry.second;
             if (!c.handle || c.frameLastUsed >= g_frameCounter) continue;
             if (g_frameCounter - c.frameLastUsed <= instanceGraceFrames)
-                DrawLightInstanceTracked(c.handle);
+                DrawLightInstanceTracked(c.handle,entry.first);
         }
         for (auto& entry : g_searchlightCache) {
             SearchlightLight& s = entry.second;
             if (!s.handle || s.frameLastUsed >= g_frameCounter) continue;
             if (g_frameCounter - s.frameLastUsed <= instanceGraceFrames)
-                DrawLightInstanceTracked(s.handle);
+                DrawLightInstanceTracked(s.handle,entry.first);
         }
     }
 
+    LightTraceEndFrame();
     auto it = g_lightCache.begin();
     while (it != g_lightCache.end()) {
         // A rejected light was still observed in the source list this frame.
@@ -1099,6 +1110,7 @@ void SubmitAll() {
             if (visible != g_cullLastVisibleFrame.end() &&
                 g_frameCounter - visible->second > cullRetainFrames) {
                 if (it->second.handle) {
+                    LightTraceDestroy(it->first,lastActivity>=g_frameCounter-1 ? "culled" : "source-absent");
                     SourceLogLifecycle("CACHE_DESTROY", it->first);
                     g_remixInterface.DestroyLight(it->second.handle);
                 }
@@ -1112,6 +1124,7 @@ void SubmitAll() {
 
         if (unusedFrames > evictAfterFrames) {
             if (it->second.handle) {
+                LightTraceDestroy(it->first,"unused-expired");
                 SourceLogLifecycle("CACHE_DESTROY", it->first);
                 g_remixInterface.DestroyLight(it->second.handle);
             }
@@ -1135,6 +1148,7 @@ void SubmitAll() {
     while (sit != g_searchlightCache.end()) {
         if (g_frameCounter - sit->second.frameLastUsed > evictAfterFrames) {
             if (sit->second.handle) {
+                LightTraceDestroy(sit->first,"searchlight-expired");
                 SourceLogLifecycle("CACHE_DESTROY", sit->first);
                 g_remixInterface.DestroyLight(sit->second.handle);
             }

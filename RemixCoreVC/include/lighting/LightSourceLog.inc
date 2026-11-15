@@ -1,5 +1,6 @@
 ﻿#include "GameLogPath.h"
 // Included once by RemixLights.cpp. All access follows the existing render path.
+#include "ModuleLogSwitch.h"
 #include <cstring>
 
 static thread_local LightSourceContext s_lightSource;
@@ -18,7 +19,7 @@ static size_t s_sourceLogBytes=0;
 static char kSourceLogPath[MAX_PATH]{};
 
 static bool SourceLogEnabled() {
-    if(!PluginLogEnabled())return false;
+    if(!modulelog::enabled<modulelog::RtxLights>())return false;
     if(!s_sourceLogConfigured){
         s_sourceLogConfigured=true;
         strcpy_s(kSourceLogPath, GameLogPath("LightSources.log"));
@@ -26,7 +27,7 @@ static bool SourceLogEnabled() {
         s_sourceLogEnabled=coreini::readIntA("LightSourceLog","Enabled",1,ini)!=0;
         s_sourceLogSnapshot=std::max(1, int(coreini::readIntA("LightSourceLog","SnapshotFrames",300,ini)));
         if(s_sourceLogEnabled){
-            s_sourceLog=PluginLogFopen(kSourceLogPath,"w");
+            fopen_s(&s_sourceLog,kSourceLogPath,"w");
             if(s_sourceLog){
                 fprintf(s_sourceLog,"# LightSources v1; diagnostic build %s %s\n# source: 1_NATIVE=corona/pointlight; 2_REMIXLOD=DAT/model fallback; 3_PROJECT2DFX=bridge; OTHER=other features\n# REQUEST=passed culling, requested parameters (not proof of API success); API_UPSERT=actual CreateLight call; CACHE_DIM/CACHE_DESTROY=lifecycle\n# size=Sphere radius, Disk xRadius, Rect xSize; full 64-bit hash; object=entity/native ID/DAT row index according to detail\n",__DATE__,__TIME__);
             }else OutputDebugStringA("[LightSourceLog] Cannot open logs\\LightSources.log");
@@ -40,7 +41,7 @@ static void SourceLogWrite(const char* event,uint64_t hash,const SourceLogRecord
     if(s_sourceLogBytes>64u*1024u*1024u){
         fclose(s_sourceLog);s_sourceLog=nullptr;
         MoveFileExA(kSourceLogPath,GameLogPath("LightSources.previous.log"),MOVEFILE_REPLACE_EXISTING);
-        s_sourceLog=PluginLogFopen(kSourceLogPath,"w");s_sourceLogBytes=0;
+        fopen_s(&s_sourceLog,kSourceLogPath,"w");s_sourceLogBytes=0;
         if(!s_sourceLog)return;
         fprintf(s_sourceLog,"# continued LightSources v1; previous segment: LightSources.previous.log\n");
     }

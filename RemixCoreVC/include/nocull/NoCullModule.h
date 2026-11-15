@@ -10,6 +10,7 @@ struct RuntimeSettings {
     int rearRadius = 300;
     int scanRadius = 300;
     int nearScanRadius = 350;
+    bool airborneTrimSupplemental = false;
     bool extraSectorScan = true;
     bool disableOcclusionInRadius = true;
     bool diagnostics = true;
@@ -18,6 +19,7 @@ struct RuntimeSettings {
     int buildingFrustumHorizontalDegrees = 120;
     bool nativeFrontVisibility = true;
     int reflectionLodRadius = 1000;
+    int skylineLodRadius = 0;
     bool distanceRing = true;
     int innerModelRadius = 300;
     bool streamingRecovery = true;

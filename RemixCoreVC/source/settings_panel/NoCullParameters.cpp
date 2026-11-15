@@ -1,4 +1,5 @@
 #include "NoCullParameters.h"
+#include "CoreIni.h"
 #include "HostIni.h"
 #include "NoCullModule.h"
 #include "PanelLanguage.h"
@@ -16,17 +17,16 @@ namespace vc_nocull_panel {
 namespace {
 constexpr const char* title = "视锥、LOD 与流送";
 constexpr const char* unavailable = "NoCull 模块未成功安装。请检查 GTAVC_NoCull_MVL.log。";
-constexpr const char* fileFailure =
-    "无法读取或暂存全部 NoCull 设置，请检查 RemixCore.ini 的 [NoCull.*] 分区。";
+constexpr const char* fileFailure = "无法读取或暂存全部 NoCull 设置，请检查 RemixCore.ini 的 GTAVC_NoCull_MVL 配置。";
 constexpr const char* parseFailure = "部分数值无效，当前进程已使用安全默认值；请重新调整该值后保存。";
 constexpr const char* masterHelp =
     "关闭后，视锥、LOD、扫描、流送、遮挡、角色动画和距离环都立即回退为原版路径。"
-    "FlatWater360 与日志文件开关在下次启动时完全按这里的选择执行。";
+    "FlatWater360 设置在重开游戏后生效。";
 constexpr const char* restartHelp =
     "这一项会写入 INI，但当前游戏进程不会重新安装或撤销直接修改的游戏机器码；重开游戏后生效。";
 
 enum class Kind { Boolean, Integer, Float };
-enum class Group { Visibility, Ring, Scan, Occlusion, Ped, Restart, Diagnostics, Count };
+enum class Group { Visibility, Ring, Scan, Occlusion, Ped, Restart, Count };
 
 struct Field {
     const char* section;
@@ -74,7 +74,6 @@ constexpr const char* groupZh[] = {
     "建筑射线遮挡",
     "角色动画",
     "重启生效",
-    "诊断日志",
 };
 constexpr const char* groupEn[] = {
     "Basic visibility",
@@ -83,7 +82,6 @@ constexpr const char* groupEn[] = {
     "Building ray occlusion",
     "Ped animation",
     "Restart required",
-    "Diagnostics",
 };
 
 struct Entry {
@@ -104,7 +102,7 @@ void initializeFields() {
     if (!fields.empty()) return;
     fields = {
         makeBool("Culling","Enabled","启用 GTAVC NoCull MVL 全部功能","Enable all GTAVC NoCull MVL features",
-                 masterHelp,"When off, frustum, LOD, scan, streaming, occlusion, animation and distance-ring paths immediately use native behavior. FlatWater360 and file logging follow this choice at the next launch.",
+                 masterHelp,"When off, frustum, LOD, scan, streaming, occlusion, animation and distance-ring paths immediately use native behavior. The separate FlatWater360 setting applies after restart.",
                  Group::Visibility,false,&state.enabled),
         makeBool("Culling","NativeFrontVisibility","使用原版前向可见性","Native front visibility",
                  "使用原版视锥判断作为基线，只扩展相机后方与配对 LOD；关闭后改用 RearRadius 的旧半径策略。",
@@ -118,6 +116,10 @@ void initializeFields() {
                  "相机后方和反射路径中，成对建筑 LOD 的保留半径。它不是全局绘制距离，也不会扩大相机远裁剪面。",
                  "Retention radius for paired building LODs used by rear and reflection paths. It is not a global draw distance or camera far-clip override.",
                  Group::Visibility,false,&state.reflectionLodRadius,0,5000,"%d"),
+        makeInt("Culling","SkylineLodRadius","高楼远景 LOD 保留半径","Skyline LOD retention radius",
+                 "低太阳角度时保留可能投影到视点附近的远景高楼。模型绘制距离仍由游戏决定。0 关闭。",
+                 "Retains distant skyline LODs whose shadows can reach the scene at low sun angles. Native model distances still apply. 0 disables it.",
+                 Group::Visibility,false,&state.skylineLodRadius,0,3000,"%d"),
         makeInt("Culling","BuildingFrustumHorizontalDegrees","建筑宽视锥水平角","Building frustum horizontal angle",
                  "仅用于建筑和 dummy。0 关闭宽视锥；有效范围为 30 到 170 度，不会修改相机 FOV。",
                  "Buildings and dummies only. 0 disables it; the useful range is 30-170 degrees. Camera FOV is unchanged.",
@@ -156,6 +158,10 @@ void initializeFields() {
                  "补充扫描的独立近场半径；实际半径取它与 ScanRadius 中较小的一个。",
                  "Independent near radius for the supplemental scan. The effective radius is the smaller of this and ScanRadius.",
                  Group::Scan,false,&state.nearScanRadius,0,5000,"%d"),
+        makeBool("Culling","AirborneTrimSupplemental","高处暂停补充扫描","Skip supplemental scanning at height",
+                 "室外相机距附近地面达 75 米时，暂停补充扫描与扩展建筑视锥。降至 60 米以下恢复。原版视锥和反射、天际线 LOD 规则仍生效。",
+                 "At 75 m above nearby outdoor ground, pause supplemental scanning and the widened building frustum. Restores below 60 m. Native frustum, reflection and skyline LOD rules still apply.",
+                 Group::Scan,false,&state.airborneTrimSupplemental),
         makeBool("Culling","ExtraSectorScan","启用补充扇区扫描","Enable supplemental sector scan",
                  "按相机位置补扫邻近扇区，让远处的普通实体和流送候选经过扩展可见性包装器。",
                  "Rescan nearby sectors around the camera so distant entities and streaming candidates reach the extended visibility wrappers.",
@@ -177,9 +183,9 @@ void initializeFields() {
                  "每帧建筑射线计算的时间上限，范围 0.1 到 5 毫秒。",
                  "Per-frame time limit for building-ray work, from 0.1 to 5 ms.",
                  Group::Occlusion,false,&state.buildingRayBudgetMs,0.1f,5.0f,"%.1f ms"),
-        makeInt("Culling","BuildingNearKeepRadius","近圈强制保留半径","Building near keeper radius",
-                 "包围盒接触该近圈的建筑永远不做射线剔除；有效下限为 60。",
-                 "Buildings whose bounds reach this keeper zone always bypass ray culling. The effective minimum is 60.",
+        makeInt("Culling","BuildingNearKeepRadius","遮挡剔除起始距离","Occluded-object cull start distance",
+                 "相机距离小于该值的建筑即使被其他建筑遮挡也强制保留；只有超出后才允许射线遮挡剔除。实际保留范围还会加上物体半径与 50 米探针余量，有效下限为 60。",
+                 "Buildings closer than this distance stay visible even when occluded. Ray-based occlusion culling starts only beyond it. Object radius and the 50 m probe margin are added to the effective range; minimum 60.",
                  Group::Occlusion,false,&state.buildingNearKeepRadius,60,3000,"%d"),
 
         makeBool("Culling","AnimateOffscreenPeds","更新近处离屏角色动画","Animate nearby off-screen peds",
@@ -195,15 +201,6 @@ void initializeFields() {
                  "直接修改近、远水面渲染分支。当前进程不热撤销或重装机器码，因此重开游戏后生效。",
                  "Directly patches near and far water branches. Executable code is not hot-swapped, so this applies after restart.",
                  Group::Restart,true,&state.flatWater360),
-        makeBool("GTAVC_NoCull_MVL","EnableLog","启动时创建 NoCull 日志","Create NoCull log at startup",
-                 "控制诊断日志文件是否在启动时打开。运行中的日志句柄不会被关闭，因此重开游戏后生效。",
-                 "Controls whether the diagnostic log is opened at startup. The live handle is not closed, so this applies after restart.",
-                 Group::Restart,true,&state.enableLog),
-
-        makeBool("Culling","Diagnostics","输出周期性能统计","Emit periodic diagnostics",
-                 "控制距离环、扫描、流送、建筑射线和角色动画的周期统计。关闭不会关闭已经打开的日志文件。",
-                 "Controls periodic ring, scan, streaming, building-ray and ped-animation statistics. It does not close an already-open log file.",
-                 Group::Diagnostics,false,&state.diagnostics),
     };
     entries.resize(fields.size());
 }
@@ -256,6 +253,8 @@ void readSettings() {
     host_ini::readMany(file, requests.data(), requests.size());
 
     state = {};
+    // Preserve the Logs toggle when this page previews culling settings.
+    state.diagnostics = coreini::readIntW(L"Culling", L"Diagnostics", 1, file.c_str()) != 0;
     invalidValue = false;
     bool readable = true;
     for (size_t i = 0; i < fields.size(); ++i) {
@@ -339,34 +338,6 @@ void reset() {
 void reloadRuntime() {
     nocull::reloadSettings();
     nextRead = 0;
-}
-
-bool resetDefaults(const wchar_t* directory) {
-    if (!directory || !*directory) return false;
-    initializeFields();
-    const auto path = std::filesystem::path(directory) / L"VCRTXRemix" / L"GTAVC_NoCull_MVL.ini";
-    std::vector<host_ini::Request> requests;
-    requests.reserve(fields.size());
-    for (const auto& field : fields)
-        requests.push_back({field.section, field.key, {}, false});
-    host_ini::readMany(path, requests.data(), requests.size());
-    entries.resize(fields.size());
-    for (size_t i = 0; i < fields.size(); ++i)
-        entries[i] = {requests[i].value, requests[i].readable};
-
-    state = nocull::RuntimeSettings{};
-    file = path;
-    bool ok = true;
-    bool readable = true;
-    for (size_t i = 0; i < fields.size(); ++i) {
-        readable = readable && entries[i].readable;
-        ok = writeField(fields[i], entries[i]) && ok;
-    }
-    if (readable) applyRuntime();
-    failed = !ok;
-    invalidValue = false;
-    nextRead = 0;
-    return ok;
 }
 
 const char* glyphs() {

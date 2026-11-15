@@ -13,8 +13,8 @@
 #include <string>
 #include <vector>
 
-#include "worldmesh/bridge_remix_api.h"
-#include "worldmesh/capture_skeleton.h"
+#include "../worldmesh/bridge_remix_api.h"
+#include "../worldmesh/capture_skeleton.h"
 
 namespace dff_stable_skin {
 

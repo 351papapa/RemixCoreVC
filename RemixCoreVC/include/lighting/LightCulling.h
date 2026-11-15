@@ -13,3 +13,7 @@ void LightCulling_EndFrame();
 void LightCulling_Submitted();
 
 void LightCulling_RecordNative(int source, bool allowed);
+
+// Last Allow call on the render thread; diagnostics only.
+const char* LightCulling_LastReason();
+const char* LightCulling_CameraSource();

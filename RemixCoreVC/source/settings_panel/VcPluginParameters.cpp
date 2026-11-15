@@ -9,15 +9,19 @@
 #include "VegetationParameters.h"
 #include "NativeWaterParameters.h"
 #include "NoCullParameters.h"
+#include "NoIplParameters.h"
 #include "TextureHashParameters.h"
 #include "imgui.h"
 #include <algorithm>
+#include <array>
+#include <cstdlib>
 #include <filesystem>
+#include <iterator>
 #include <string>
 #include <windows.h>
 
 namespace {
-enum class Page { World, Coronas, Vehicles, Water, Sky, Weather, Particles, Renderer, NoCull, Vegetation, DffCapture, TextureHash };
+enum class Page { World, Coronas, Vehicles, Water, Sky, Weather, Particles, Renderer, NoCull, Vegetation, DffCapture, TextureHash, NativeIpl, Logs };
 struct Section { Page page; const char* zh; const char* en; };
 constexpr Section pages[] = {
     {Page::World,"场景灯光","World lights"}, {Page::Coronas,"灯晕与灯芯","Coronas"},
@@ -26,28 +30,128 @@ constexpr Section pages[] = {
     {Page::Particles,"粒子特效","Particle effects"}, {Page::Renderer,"渲染方式","Rendering mode"},
     {Page::NoCull,"视锥与 LOD","Frustum and LOD"}, {Page::Vegetation,"Vegetation IPL","Vegetation IPL"},
     {Page::DffCapture,"DFF Capture","DFF Capture"},
-    {Page::TextureHash,"Texture Hash","Texture Hash"}
+    {Page::TextureHash,"Texture Hash","Texture Hash"},
+    {Page::NativeIpl,"原生地图 IPL","Native IPL"}, {Page::Logs,"日志","Logs"}
 };
 Page page=Page::World;
 host_ini::Value languageToken;
 bool chinese=false;
 bool languageWriteFailed=false;
 std::filesystem::path languageFile;
-enum class Action { None, Save, Revert, Defaults };
+enum class Action { None, Save, Revert };
 Action lastAction=Action::None;
 host_ini::Result lastResult{};
-bool lastDefaultsOk=true;
 constexpr const char* saveZh="保存";
 constexpr const char* revertZh="还原到上次保存";
-constexpr const char* defaultsZh="重置全部为默认值";
-constexpr const char* pendingZh="已暂存 %zu 项修改。关闭面板后仍会保留，点击保存可在下次游戏中使用。";
+constexpr const char* pendingZh="已暂存 %zu 项修改。关闭面板保留草稿；保存写入磁盘，生效方式见各项说明。";
 constexpr const char* languageErrorZh="无法暂存语言选择，请重试。";
 constexpr const char* savedZh="已保存。";
 constexpr const char* revertedZh="已还原到上次保存。";
 constexpr const char* retryZh="仍有修改未能处理。请检查文件权限后重试。";
 constexpr const char* conflictZh="保留了其他程序修改的值：";
-constexpr const char* defaultsDoneZh="已重置为默认值。点击保存后持久化到配置文件。";
-constexpr const char* defaultsFailedZh="部分设置无法重置。请检查配置文件权限或是否存在未处理的外部修改。";
+
+enum class LogApply { Restart, Save, Preview };
+struct LogOption {
+    const char* section;
+    const char* key;
+    const char* zh;
+    const char* en;
+    const char* output;
+    bool enabledByDefault;
+    LogApply apply;
+};
+constexpr LogOption logOptions[] = {
+    {"PluginLogging.RTXLights", "EnableLog", "RTXLights 场景灯光诊断", "RTXLights world light diagnostics",
+     "logs/CityLights.log, logs/CoronaBoard.log, logs/fire_step.txt\n"
+     "logs/RTXLights_Im3D.log, logs/RTXLights_LightCulling.log, logs/StadiumLED.log\n"
+     "logs/LightCulling.log, logs/LightSources.log, logs/LightTransitions.log", true, LogApply::Restart},
+    {"PluginLogging.RTXSphere", "EnableLog", "RTXSphere 天空与色彩诊断", "RTXSphere sky and color diagnostics",
+     "logs/RTXSphere_sky.log, logs/RTXSphere_colorfix.log", true, LogApply::Restart},
+    {"PluginLogging.vehlights", "EnableLog", "车辆灯光诊断", "Vehicle light diagnostics",
+     "logs/VehLightsDebug.txt, logs/VehLights_MVLUpdated.log\n"
+     "logs/VehLights_DetachedParts.log, logs/VehLights_MVLNativeTxd.log", true, LogApply::Restart},
+    {"PluginLogging.noipl", "EnableLog", "植被与原生 IPL 日志", "Vegetation and native IPL logs",
+     "logs/VegetationIPL.log, logs/NativeIPL.log", true, LogApply::Restart},
+    {"PluginLogging.GTAVC_NoCull_MVL", "EnableLog", "NoCull 日志", "NoCull log",
+     "logs/GTAVC_NoCull_MVL.log", true, LogApply::Restart},
+    {"PluginLogging.DffCapture", "EnableLog", "DFF 捕捉诊断", "DFF capture diagnostics",
+     "logs/DffCapture.log", true, LogApply::Restart},
+    {"PluginLogging.WaterLab", "EnableLog", "水面交互诊断", "WaterLab diagnostics",
+     "logs/WaterLab.log", true, LogApply::Restart},
+    {"PluginLogging.ParticleAnchors", "EnableLog", "粒子诊断", "Particle diagnostics",
+     "logs/EngineParticles.log, logs/ParticleMigration.log", true, LogApply::Restart},
+    {"PluginLogging.Environment", "EnableLog", "时间、场景与湿度诊断", "Time, world and wetness diagnostics",
+     "logs/RemixCoreVC_Time.log, logs/RemixCoreVC_NumosWorld.log, logs/WetnessZones.log", true, LogApply::Restart},
+    {"PluginLogging.VCPluginSettings", "EnableLog", "F10 面板日志", "F10 panel log",
+     "logs/VCPluginSettings.log", true, LogApply::Restart},
+    {"RTXLights.LightCulling", "Diagnostics", "灯光剔除统计", "Light culling diagnostics",
+     "logs/LightCulling.log, logs/LightTransitions.log", true, LogApply::Restart},
+    {"RTXLights.LightSourceLog", "Enabled", "逐灯来源追踪", "Per-light source tracing",
+     "logs/LightSources.log", true, LogApply::Restart},
+    {"ParticleAnchors.EngineParticles", "Telemetry", "相机遥测", "Camera telemetry",
+     "logs/CameraTelemetry.log", false, LogApply::Restart},
+    {"GTAVC_NoCull_MVL.Culling", "Diagnostics", "NoCull 周期统计", "NoCull periodic diagnostics",
+     "logs/GTAVC_NoCull_MVL.log", true, LogApply::Preview},
+    {"WorldMeshVC.WorldMesh", "Diagnostics", "WorldMesh 详细诊断", "WorldMesh detailed diagnostics",
+     "logs/WorldMeshVC.log", false, LogApply::Save},
+};
+constexpr struct LogGroup { LogApply apply; const char* zh; const char* en; } logGroups[] = {
+    {LogApply::Restart, "保存并重启游戏后生效", "Applies after saving and restarting"},
+    {LogApply::Save, "保存后生效", "Applies after saving"},
+    {LogApply::Preview, "即时预览，保存后保留", "Live preview, retained on Save"},
+};
+constexpr const char* logErrorZh="无法读取或暂存日志设置。请检查 RemixCore.ini 后重试。";
+constexpr const char* startupErrorsZh="部分模块仍会记录启动错误。";
+constexpr const char* captureLinksZh="纹理哈希由 Texture Hash 写入 logs/TextureHashVC.csv。模型导出见 DFF Capture。";
+constexpr const char* measureLinkZh="WorldMesh 帧测量由 [WorldMeshVC.Validation] 的 Measure 单独控制，写入 logs/WorldMeshVC_frames_<id>.csv。";
+std::array<host_ini::Request, std::size(logOptions)> logValues{};
+ULONGLONG nextLogRead=0;
+bool logWriteFailed=false;
+
+void drawLogs(const wchar_t* directory, bool zh) {
+    const auto file=std::filesystem::path(directory)/L"VCRTXRemix"/L"RemixCore.ini";
+    const auto now=GetTickCount64();
+    if (now>=nextLogRead) {
+        for (size_t i=0; i<logValues.size(); ++i)
+            logValues[i]={logOptions[i].section,logOptions[i].key};
+        host_ini::readMany(file,logValues.data(),logValues.size());
+        nextLogRead=now+600;
+    }
+    bool readable=true;
+    for (const auto& group:logGroups) {
+        ImGui::SeparatorText(zh ? group.zh : group.en);
+        for (size_t i=0; i<logValues.size(); ++i) {
+            const auto& option=logOptions[i];
+            if (option.apply!=group.apply) continue;
+            auto& entry=logValues[i];
+            readable=readable && entry.readable;
+            bool enabled=entry.value.present ? std::strtol(entry.value.text.c_str(),nullptr,10)!=0
+                                             : option.enabledByDefault;
+            ImGui::PushID(option.section);
+            ImGui::BeginDisabled(!entry.readable);
+            if (ImGui::Checkbox(zh ? option.zh : option.en,&enabled)) {
+                const char* value=enabled ? "1" : "0";
+                const bool preview=option.apply==LogApply::Preview;
+                logWriteFailed=!host_ini::write(file,entry.section,entry.key,entry.value,value,preview);
+                if (logWriteFailed) nextLogRead=0;
+                else {
+                    entry.value={true,value};
+                    if (preview) vc_nocull_panel::reloadRuntime();
+                }
+            }
+            ImGui::EndDisabled();
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s",option.output);
+            ImGui::PopID();
+        }
+    }
+    if (!readable || logWriteFailed)
+        ImGui::TextWrapped("%s",zh ? logErrorZh : "Could not read or stage the log settings. Check RemixCore.ini and retry.");
+    ImGui::Separator();
+    ImGui::TextWrapped("%s",zh ? startupErrorsZh : "Some modules still report startup errors.");
+    ImGui::TextWrapped("%s",zh ? captureLinksZh : "Texture Hash writes logs/TextureHashVC.csv. Use DFF Capture for model exports.");
+    ImGui::TextWrapped("%s",zh ? measureLinkZh : "Measure in [WorldMeshVC.Validation] writes logs/WorldMeshVC_frames_<id>.csv.");
+}
+
 void readLanguage() {
     languageToken={};
     host_ini::read(languageFile,"Panel","Language",languageToken);
@@ -57,10 +161,13 @@ void readLanguage() {
 void finish(Action action) {
     lastAction=action;
     lastResult=action==Action::Save ? host_ini::saveSession() : host_ini::revertSession();
+    if (action==Action::Revert && lastResult.ok) vc_noipl_panel::onSessionReverted();
     auto refresh=lastResult.changed;
     refresh.insert(refresh.end(),lastResult.conflicts.begin(),lastResult.conflicts.end());
     if (refresh.empty()) return;
     readLanguage();
+    nextLogRead=0;
+    logWriteFailed=false;
     // Re-read accepted/restored values, including outside edits that won a
     // conflict. Drop cached widget tokens so future writes compare fresh data.
     vc_environment::refresh(refresh);
@@ -75,49 +182,9 @@ void finish(Action action) {
     vc_nocull_panel::reloadRuntime();
     vc_nocull_panel::reset();
     vc_texture_hash_panel::reset();
+    vc_noipl_panel::reset();
 }
-
-bool resetAllToDefaults(const wchar_t* dir) {
-    bool ok = vc_environment::resetDefaults(dir);
-    ok = vc_lighting::resetDefaults(dir) && ok;
-    ok = vc_water_panel::resetDefaults(dir) && ok;
-    ok = vc_world_panel::resetDefaults(dir) && ok;
-    ok = vc_vegetation_panel::resetDefaults(dir) && ok;
-    ok = vc_native_water_panel::resetDefaults(dir) && ok;
-    ok = vc_nocull_panel::resetDefaults(dir) && ok;
-    ok = vc_texture_hash_panel::resetDefaults() && ok;
-
-    vc_environment::reset();
-    vc_lighting::pump();
-    vc_water_panel::reset();
-    vc_world_panel::reset();
-    vc_vegetation_panel::reset();
-    vc_dff_capture_panel::reset();
-    vc_native_water_panel::reset();
-    vc_nocull_panel::reset();
-    vc_texture_hash_panel::reset();
-    page = Page::World;
-    return ok;
-}
-
-void sessionControls(bool zh,const wchar_t* dir) {
-    if (ImGui::Button(zh ? defaultsZh : "Reset all to defaults"))
-        ImGui::OpenPopup("###reset_all_defaults");
-    if (ImGui::BeginPopupModal("###reset_all_defaults",nullptr,ImGuiWindowFlags_AlwaysAutoResize)) {
-        ImGui::TextWrapped("%s",zh
-            ? "将所有可持久化设置改为默认值，并停止实时贴图记录。改动仍需要点击保存才会写入磁盘。"
-            : "Reset every persistent setting to its default and stop real-time texture recording. You still need to Save to write the changes to disk.");
-        if (ImGui::Button(zh ? "重置" : "Reset",ImVec2(120,0))) {
-            lastAction=Action::Defaults;
-            lastResult={};
-            lastDefaultsOk=resetAllToDefaults(dir);
-            ImGui::CloseCurrentPopup();
-        }
-        ImGui::SameLine();
-        if (ImGui::Button(zh ? "取消" : "Cancel",ImVec2(120,0)))
-            ImGui::CloseCurrentPopup();
-        ImGui::EndPopup();
-    }
+void sessionControls(bool zh) {
     const auto pending=host_ini::pendingCount();
     ImGui::BeginDisabled(pending==0);
     if (ImGui::Button(zh ? saveZh : "Save")) finish(Action::Save);
@@ -128,16 +195,8 @@ void sessionControls(bool zh,const wchar_t* dir) {
     if (ImGui::Button(revertLabel)) finish(Action::Revert);
     ImGui::EndDisabled();
     const auto remaining=host_ini::pendingCount();
-    if (remaining) ImGui::TextWrapped(zh ? pendingZh : "%zu unsaved changes. Close the panel to keep them for this game. Save to use them next time.",remaining);
+    if (remaining) ImGui::TextWrapped(zh ? pendingZh : "%zu unsaved changes. Closing retains the draft; Save persists it. Apply behavior is described per setting.",remaining);
     if (lastAction==Action::None) return;
-    if (lastAction==Action::Defaults) {
-        ImGui::TextWrapped("%s",zh
-            ? (lastDefaultsOk ? defaultsDoneZh : defaultsFailedZh)
-            : (lastDefaultsOk
-                ? "Defaults staged. Save to persist them."
-                : "Some defaults could not be staged. Check file permissions or external changes."));
-        return;
-    }
     if (lastResult.pending) {
         ImGui::TextWrapped("%s",zh ? retryZh : "Some edits could not be processed. Check permissions and retry.");
     } else if (!remaining && lastResult.conflicts.empty()) {
@@ -167,6 +226,8 @@ void OpenVcPluginSettings(const wchar_t* dir) {
     host_ini::beginSession();
     languageFile=std::filesystem::path(dir)/L"VCRTXRemix"/L"RTXLights.ini";
     readLanguage();
+    nextLogRead=0;
+    logWriteFailed=false;
     vc_environment::reset();
     vc_water_panel::reset();
     vc_world_panel::reset();
@@ -175,12 +236,16 @@ void OpenVcPluginSettings(const wchar_t* dir) {
     vc_native_water_panel::reset();
     vc_nocull_panel::reset();
     vc_texture_hash_panel::reset();
+    vc_noipl_panel::reset();
 }
 const char* VcPluginPanelGlyphs() {
     static const std::string chars=[] {
-        std::string s="罪恶都市插件设置中文语言关闭保存重置全部为默认值取消语言选择失败本次调整只影响插件中相应的功能";
-        for (auto text:{saveZh,revertZh,defaultsZh,pendingZh,savedZh,revertedZh,retryZh,conflictZh,defaultsDoneZh,defaultsFailedZh,languageErrorZh}) s+=text;
+        std::string s="罪恶都市插件设置中文语言关闭保存语言选择失败本次调整只影响插件中相应的功能";
+        for (auto text:{saveZh,revertZh,pendingZh,savedZh,revertedZh,retryZh,conflictZh,languageErrorZh}) s+=text;
         for (const auto& p:pages) s+=p.zh;
+        for (const auto& option:logOptions) s+=option.zh;
+        for (const auto& group:logGroups) s+=group.zh;
+        for (auto text:{logErrorZh,startupErrorsZh,captureLinksZh,measureLinkZh}) s+=text;
         s+=vc_environment::glyphs();
         s+=vc_water_panel::glyphs();
         s+=vc_lighting::glyphs();
@@ -190,14 +255,15 @@ const char* VcPluginPanelGlyphs() {
         s+=vc_native_water_panel::glyphs();
         s+=vc_nocull_panel::glyphs();
         s+=vc_texture_hash_panel::glyphs();
+        s+=vc_noipl_panel::glyphs();
         return s;
     }();
     return chars.c_str();
 }
 void DrawVcPluginSettings(const wchar_t* dir) {
     const bool zh=VcPanelUseChinese();
-    constexpr const char* shortEn[]={"World","Coronas","Vehicles","Water","Sky","Weather","Particles","Renderer","Frustum/LOD","Vegetation IPL","DFF Capture","Texture Hash"};
-    constexpr const char* shortZh[]={"场景灯光","灯晕","车辆","水面","天空","天气","粒子","渲染","视锥/LOD","Vegetation IPL","DFF Capture","Texture Hash"};
+    constexpr const char* shortEn[]={"World","Coronas","Vehicles","Water","Sky","Weather","Particles","Renderer","Frustum/LOD","Vegetation IPL","DFF Capture","Texture Hash","Native IPL","Logs"};
+    constexpr const char* shortZh[]={"场景灯光","灯晕","车辆","水面","天空","天气","粒子","渲染","视锥/LOD","Vegetation IPL","DFF Capture","Texture Hash","原生 IPL","日志"};
     const auto& style=ImGui::GetStyle();
     const ImVec2 available=ImGui::GetContentRegionAvail();
     float longest=0.f;
@@ -236,7 +302,7 @@ void DrawVcPluginSettings(const wchar_t* dir) {
     }
     ImGui::EndChild();
     ImGui::TableSetColumnIndex(1);
-    sessionControls(zh,dir);
+    sessionControls(zh);
     ImGui::PushID(static_cast<int>(page));
     ImGui::BeginChild("###parameters",ImVec2(0,0),0,ImGuiWindowFlags_HorizontalScrollbar);
     const auto& current=pages[static_cast<int>(page)];
@@ -258,6 +324,8 @@ void DrawVcPluginSettings(const wchar_t* dir) {
     case Page::Vegetation: vc_vegetation_panel::draw(dir); vc_environment::draw(vc_environment::Group::Vegetation,dir); break;
     case Page::DffCapture: vc_dff_capture_panel::draw(dir); break;
     case Page::TextureHash: vc_texture_hash_panel::draw(); break;
+    case Page::NativeIpl: vc_noipl_panel::draw(dir); break;
+    case Page::Logs: drawLogs(dir,zh); break;
     }
     ImGui::EndChild();
     ImGui::PopID();

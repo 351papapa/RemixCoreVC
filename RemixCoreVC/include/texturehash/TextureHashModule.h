@@ -6,8 +6,8 @@ enum class RequestState { Idle, Queued, Loading, Recording, Complete, Partial,
 struct Snapshot {
   bool hooksReady = false, apiReady = false, realtime = false, busy = false, ioError = false;
   RequestState requestState = RequestState::Idle;
-  std::uint64_t requestId = 0, realtimeWritten = 0, realtimeDropped = 0;
-  unsigned found = 0, written = 0, unavailable = 0, pending = 0;
+  std::uint64_t requestId = 0, realtimeWritten = 0, realtimeKnown = 0, realtimeDropped = 0;
+  unsigned found = 0, written = 0, known = 0, unavailable = 0, pending = 0;
   char txd[21]{};
 };
 // Called once by the host lifecycle constructor. No thread or second DllMain.

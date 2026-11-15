@@ -12,7 +12,7 @@
 #include <iterator>
 #include <string>
 #include <windows.h>
-#include "VcPluginConfigPath.h"
+#include "../../include/core/VcPluginConfigPath.h"
 
 namespace vc_world_panel {
 namespace {
@@ -39,8 +39,7 @@ constexpr Caption fallback{"D3D9 模式下，场景由游戏绘制。支持的�
                            "D3D9 mode draws the world through the game. Supported single-surface skinned models "
                            "send bones and bind poses through the bridge for Remix replacements. Other models use the game draw."};
 constexpr Caption unloaded{"内置 WorldMesh 未就绪，无法切换。", "The embedded WorldMesh module is not ready."};
-constexpr Caption missing{"无法读取 RemixCore.ini 中的 WorldMeshVC 配置。",
-                          "The WorldMeshVC settings in RemixCore.ini could not be read."};
+constexpr Caption missing{"无法读取 RemixCore.ini 的 WorldMeshVC 配置。", "WorldMeshVC settings in RemixCore.ini could not be read."};
 constexpr Caption invalid{"Mode 的现有值无法识别，已保留原值。",
                           "The existing Mode value could not be read. It has been preserved."};
 constexpr Caption rejected{
@@ -126,23 +125,10 @@ void draw(const wchar_t *gameDirectory) {
     ImGui::EndCombo();
   }
   ImGui::PopID();
-  ImGui::TextDisabled("RemixCore.ini / [WorldMeshVC.WorldMesh] / Mode=%d",
-                      choices[choiceIndex(state.disk)].mode);
+  ImGui::TextDisabled("RemixCore.ini / [WorldMeshVC.WorldMesh] / Mode=%d", choices[choiceIndex(state.disk)].mode);
   ImGui::TextWrapped("%s", label(details));
   ImGui::TextWrapped("%s", label(fallback));
   if (state.status)
     ImGui::TextWrapped("%s", label(state.status > 0 ? accepted : rejected));
-}
-
-bool resetDefaults(const wchar_t *gameDirectory) {
-  if (!gameDirectory || !*gameDirectory) return false;
-  const auto ini = vcconfig::path(gameDirectory, L"WorldMeshVC.ini");
-  std::error_code error;
-  const bool exists = std::filesystem::exists(ini, error);
-  if (error) return false;
-  host_ini::Value token;
-  if (!host_ini::read(ini, "WorldMesh", "Mode", token)) return !exists;
-  reset();
-  return host_ini::write(ini, "WorldMesh", "Mode", token, "0");
 }
 } // namespace vc_world_panel

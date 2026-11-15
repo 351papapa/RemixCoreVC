@@ -1,10 +1,10 @@
 ﻿#pragma once
-#include "CoreIni.h"
 #include "VcPluginConfigPath.h"
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include "ConfigIni.h"
 #include <cstdio>
 #include <cstring>
 #include <cerrno>
@@ -14,7 +14,7 @@ inline bool PluginLogEnabled() {
     DWORD n=GetModuleFileNameW(nullptr,exe,MAX_PATH);
     if(!n || n>=MAX_PATH)return true;
     const auto ini=vcconfig::path(std::filesystem::path(exe).parent_path(),L"PluginLogging.ini");
-    return coreini::readIntW(L"GTAVC_NoCull_MVL",L"EnableLog",1,ini.c_str())!=0;
+    return nocull_ini::readIntW(L"GTAVC_NoCull_MVL",L"EnableLog",1,ini.c_str())!=0;
   }();
   return enabled;
 }

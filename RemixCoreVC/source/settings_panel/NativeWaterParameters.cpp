@@ -20,9 +20,7 @@ constexpr Field fields[] = {
     {"UVSpeedMul", "原版水面纹理流速", "Native water texture speed", 1.f, -100.f, 100.f},
 };
 constexpr const char* title = "原版水面波浪";
-constexpr const char* reducedZh = "缩减波浪范围（本次游戏）";
-constexpr const char* reducedEn = "Reduce wave distance (this session)";
-constexpr const char* note = "调整游戏原版水面，不改变 Remix 替换水体。缩减开关只在本次游戏中生效。";
+constexpr const char* note = "调整游戏原版水面，不改变 Remix 替换水体。面板关闭时按 N 可切换波浪范围。";
 constexpr const char* unavailable = "原版水面模块未启用。";
 constexpr const char* failure = "无法读取或暂存水面参数，请检查配置文件。";
 struct Entry { host_ini::Value token; float value = 0; bool readable = false; };
@@ -34,7 +32,7 @@ bool editing = false, failed = false;
 void reset() { nextRead = 0; editing = failed = false; }
 const char* glyphs() {
     static const auto text = [] {
-        std::string value = std::string(title) + reducedZh + note + unavailable + failure;
+        std::string value = std::string(title) + note + unavailable + failure;
         for (const auto& field : fields) value += field.zh;
         return value;
     }();
@@ -47,9 +45,6 @@ void draw(const wchar_t* directory) {
         ImGui::TextWrapped("%s", zh ? unavailable : "The native water module is unavailable.");
         return;
     }
-    bool reduced = vc_native_water::reducedDistance();
-    if (ImGui::Checkbox(zh ? reducedZh : reducedEn, &reduced))
-        vc_native_water::setReducedDistance(reduced);
     const auto path = std::filesystem::path(directory) / L"VCRTXRemix" / L"WaterWaves.ini";
     if (path != file) { file = path; reset(); }
     const auto now = GetTickCount64();
@@ -93,30 +88,8 @@ void draw(const wchar_t* directory) {
         ImGui::EndDisabled();
         ImGui::PopID();
     }
-    ImGui::TextWrapped("%s", zh ? note : "These settings affect the game's original water surface. The reduction switch applies to this game session only.");
+    ImGui::TextWrapped("%s", zh ? note : "These settings affect the game's original water surface. Press N with the panel closed to toggle the wave distances.");
     if (failed || !entries.front().readable)
         ImGui::TextWrapped("%s", zh ? failure : "Could not read or stage the water settings. Check the configuration file.");
-}
-
-bool resetDefaults(const wchar_t* directory) {
-    if (!directory || !*directory) return false;
-    const auto path = std::filesystem::path(directory) / L"VCRTXRemix" / L"WaterWaves.ini";
-    bool ok = true;
-    for (const auto& field : fields) {
-        host_ini::Value token;
-        if (!host_ini::read(path, "Water", field.key, token)) {
-            ok = false;
-            continue;
-        }
-        char value[48]{};
-        const auto converted = std::to_chars(
-            value, value + sizeof(value), field.fallback, std::chars_format::general, 7);
-        if (converted.ec != std::errc() ||
-            !host_ini::write(path, "Water", field.key, token, std::string(value, converted.ptr)))
-            ok = false;
-    }
-    vc_native_water::setReducedDistance(false);
-    reset();
-    return ok;
 }
 }

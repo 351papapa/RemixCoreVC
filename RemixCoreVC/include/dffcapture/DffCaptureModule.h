@@ -14,7 +14,6 @@ struct Request {
 };
 struct Snapshot {
   bool installed = false, ready = false, running = false, queued = false;
-  bool paused = false;
   bool observerAvailable = false;
   int modelCount = 0, currentId = -1, meshIndex = 0, meshCount = 0;
   unsigned modelsInSession = 0, drawCalls = 0, observedHashes = 0, stableSkinHashes = 0;
@@ -31,6 +30,4 @@ std::uint64_t lookupById(int id);
 std::uint64_t lookupByName(const std::string& name);
 bool requestStart(const Request& request);
 void requestStop();
-bool requestPaused(bool paused);
-bool requestNextMesh();
 } // namespace vc_dff_capture

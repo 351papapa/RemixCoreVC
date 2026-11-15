@@ -1,8 +1,11 @@
-#include "dffcapture/LogSwitch.h"
+#include "../../include/dffcapture/LogSwitch.h"
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include "../../include/dffcapture/ConfigIni.h"
+#include <commctrl.h>
+#pragma comment(lib, "comctl32.lib")
 #include "plugin.h"
 #include "CModelInfo.h"
 #include "CStreaming.h"
@@ -11,13 +14,13 @@
 #include "CFont.h"
 #include "NodeName.h"
 #include "common.h"
-#include "dffcapture/DrawObserver.h"
-#include "dffcapture/MaterialMatch.h"
-#include "dffcapture/ExistingCapture.h"
-#include "dffcapture/CaptureSelection.h"
-#include "dffcapture/StableSkinCapture.h"
+#include "../../include/dffcapture/DrawObserver.h"
+#include "../../include/dffcapture/MaterialMatch.h"
+#include "../../include/dffcapture/ExistingCapture.h"
+#include "../../include/dffcapture/CaptureSelection.h"
+#include "../../include/dffcapture/StableSkinCapture.h"
 #ifdef DFF_CAPTURE_EMBEDDED
-#include "dffcapture/DffCaptureModule.h"
+#include "../../include/dffcapture/DffCaptureModule.h"
 #endif
 #include <algorithm>
 #include <cmath>
@@ -39,8 +42,6 @@ struct ModuleControls {
   std::optional<LookupRequest> lookup;
   std::optional<vc_dff_capture::Request> start;
   bool stop = false;
-  int pauseAction = 0;
-  bool nextMesh = false;
   std::uint64_t serial = 0;
 };
 ModuleControls& moduleControls() { static ModuleControls value; return value; }
@@ -107,6 +108,7 @@ public:
   std::multimap<std::string,std::filesystem::path> existingFiles;
   int id=-1, meshIndex=0, count=0, duration=2000, startId=0, endId=1000000;
   uint32_t session=0, nextToken=1, drawOrdinal=0;
+  int toggleKey=VK_OEM_4, pauseKey=VK_OEM_6, nextKey=VK_OEM_5;
   ULONGLONG since=0, lastTick=0, shown=0, lastPoll=0;
   std::filesystem::path root, folder;
   std::map<int, Model> models;
@@ -121,12 +123,19 @@ public:
   remixapi_Interface stableSkinApi{};
   bool stableSkinApiChecked=false, stableSkinApiReady=false;
   float distance=6.0f;
+  bool keys[256]{};
+  HWND inputWindow=nullptr;
+  bool inputFailureLogged=false;
   struct SavedName { RpAtomic* atomic; std::string name; };
   std::map<std::pair<CSimpleModelInfo*,int>,SavedName> loadedNames;
   using SetAtomicFn=void(__thiscall*)(CSimpleModelInfo*,int,RpAtomic*);
   SetAtomicFn originalSetAtomic=nullptr;
   bool nameHookReady=false;
-  Capture() = default;
+  Capture() {
+#ifndef DFF_CAPTURE_EMBEDDED
+    installCallbacks();
+#endif
+  }
   template<class Function> void guarded(Function action) {
     std::lock_guard<std::recursive_mutex> guard(engineMutex);
     try { action(); }
@@ -167,9 +176,50 @@ public:
     if(create(reinterpret_cast<void*>(0x56F790),reinterpret_cast<void*>(&setAtomicHook),reinterpret_cast<void**>(&originalSetAtomic))!=0)return;
     nameHookReady=enable(reinterpret_cast<void*>(0x56F790))==0;
   }
+  void clearKeys() { std::fill(std::begin(keys),std::end(keys),false); }
+  static LRESULT CALLBACK inputWindowProc(HWND window, UINT message, WPARAM key, LPARAM flags,
+                                          UINT_PTR subclassId, DWORD_PTR reference) {
+    auto* self=reinterpret_cast<Capture*>(reference);
+    if(message==WM_NCDESTROY) {
+      RemoveWindowSubclass(window,inputWindowProc,subclassId);
+      self->inputWindow=nullptr;
+      self->clearKeys();
+    } else if(message==WM_KILLFOCUS || (message==WM_ACTIVATEAPP && !key)) {
+      self->clearKeys();
+    } else if(message==WM_KEYDOWN && !(flags&(LPARAM(1)<<30)) && key<256
+              && (key==self->toggleKey || key==self->pauseKey || key==self->nextKey)) {
+      DWORD foreground=0;
+      GetWindowThreadProcessId(GetForegroundWindow(),&foreground);
+      if(foreground==GetCurrentProcessId()) self->keys[key]=true;
+    }
+    return DefSubclassProc(window,message,key,flags);
+  }
+  void registerInput() {
+    HWND window=RsGlobal.ps?RsGlobal.ps->window:nullptr;
+    if(!window || window==inputWindow) return;
+    DWORD process=0;
+    DWORD thread=GetWindowThreadProcessId(window,&process);
+    if(process!=GetCurrentProcessId() || thread!=GetCurrentThreadId()) return;
+    if(inputWindow) RemoveWindowSubclass(inputWindow,inputWindowProc,reinterpret_cast<UINT_PTR>(this));
+    inputWindow=nullptr;
+    clearKeys();
+    if(!SetWindowSubclass(window,inputWindowProc,reinterpret_cast<UINT_PTR>(this),reinterpret_cast<DWORD_PTR>(this))) {
+      if(!inputFailureLogged) log("Input window registration failed");
+      inputFailureLogged=true;
+      return;
+    }
+    inputWindow=window;
+    inputFailureLogged=false;
+    log("Input window registered; short presses queued, autorepeat ignored");
+  }
+  bool pressed(int k) { bool value=keys[k]; keys[k]=false; return value; }
   void initPaths() {
     if (!root.empty()) return;
     wchar_t exe[32768]{}; GetModuleFileNameW(nullptr,exe,32768); root=std::filesystem::path(exe).parent_path();
+    auto ini=vcconfig::path(root,L"DffCapture.ini");
+    toggleKey=std::clamp((int)dff_capture_ini::readIntW(L"Capture",L"ToggleKey",VK_OEM_4,ini.c_str()),1,255);
+    pauseKey=std::clamp((int)dff_capture_ini::readIntW(L"Capture",L"PauseKey",VK_OEM_6,ini.c_str()),1,255);
+    nextKey=std::clamp((int)dff_capture_ini::readIntW(L"Capture",L"NextKey",VK_OEM_5,ini.c_str()),1,255);
   }
   void log(const std::string& s) { if(!dff_capture_log::PluginLogEnabled())return; std::ofstream(root/"logs"/"DffCapture.log",std::ios::app) << s << '\n'; }
   void destroyPreview() {
@@ -251,11 +301,11 @@ public:
     initPaths(); std::error_code ec; std::filesystem::create_directories(root/"logs",ec);
     if(ec) { feedback="Cannot create the capture log directory: "+ec.message();return; }
     auto ini=vcconfig::path(root,L"DffCapture.ini");
-    duration=std::clamp((int)coreini::readIntW(L"Capture",L"DisplayMilliseconds",2000,ini.c_str()),100,600000);
-    startId=coreini::readIntW(L"Capture",L"StartId",0,ini.c_str());
-    endId=coreini::readIntW(L"Capture",L"EndId",1000000,ini.c_str());
-    skipVehicles=coreini::readIntW(L"Capture",L"SkipVehicles",1,ini.c_str())!=0;
-    skipExisting=coreini::readIntW(L"Capture",L"SkipExisting",1,ini.c_str())!=0;
+    duration=std::clamp((int)dff_capture_ini::readIntW(L"Capture",L"DisplayMilliseconds",2000,ini.c_str()),100,600000);
+    startId=dff_capture_ini::readIntW(L"Capture",L"StartId",0,ini.c_str());
+    endId=dff_capture_ini::readIntW(L"Capture",L"EndId",1000000,ini.c_str());
+    skipVehicles=dff_capture_ini::readIntW(L"Capture",L"SkipVehicles",1,ini.c_str())!=0;
+    skipExisting=dff_capture_ini::readIntW(L"Capture",L"SkipExisting",1,ini.c_str())!=0;
     // A panel click explicitly requests a new capture of these IDs, including
     // vehicles. Legacy skip/reuse settings apply only to standalone traversal.
     if(selectedFirst>=0) {startId=selectedFirst;endId=selectedLast;skipVehicles=false;skipExisting=false;}
@@ -393,9 +443,20 @@ public:
   }
   void tick() {
     initPaths();
+#ifdef DFF_CAPTURE_EMBEDDED
     serviceModule();
+    const bool pause=false,next=false;
+#else
+    registerInput();
+    DWORD foregroundPid=0; GetWindowThreadProcessId(GetForegroundWindow(),&foregroundPid);
+    bool focused=foregroundPid==GetCurrentProcessId();
+    bool toggle=pressed(toggleKey)&&focused, pause=pressed(pauseKey)&&focused, next=pressed(nextKey)&&focused;
+    if(toggle) { if(running) stop("stopped_by_user"); else if(FindPlayerPed()) start(); }
+#endif
     if(!running) { if(!models.empty() && GetTickCount64()-lastPoll>1000) {lastPoll=GetTickCount64();pollHashes();saveDirty();} return; }
     auto now=GetTickCount64(); auto dt=now-lastTick; lastTick=now;
+    if(pause) paused=!paused;
+    if(next && held) nextMesh();
     if(!running) return;
     if(!FindPlayerPed()) { stop("player_unavailable"); return; }
     if(!held) {
@@ -557,13 +618,24 @@ public:
     if(!running) return;
     std::string text="DFF Capture | loading ID "+std::to_string(id);
     if(held && models.count(id) && meshIndex<(int)models[id].meshes.size()) text="ID "+std::to_string(id)+" | "+models[id].name+".dff | "+models[id].meshes[meshIndex].name+" | "+std::to_string(meshIndex+1)+"/"+std::to_string(atomics.size());
+#ifdef DFF_CAPTURE_EMBEDDED
     text+="~n~RemixCore settings > DFF Capture";
-    if(paused) text+=" | PAUSED";
+#else
+    text+="~n~"+keyName(toggleKey)+" Stop | "+keyName(pauseKey)+" Pause/Resume | "+keyName(nextKey)+" Next"; if(paused) text+=" | PAUSED";
+#endif
     auto saved=CFont::Details;
     CFont::SetFontStyle(FONT_STANDARD); CFont::SetScale(0.42f,0.8f); CFont::SetColor(CRGBA(255,255,255,255));
     CFont::SetCentreOn(); CFont::SetCentreSize((float)RsGlobal.maximumWidth-30); CFont::SetBackgroundOff();
     CFont::SetDropShadowPosition(1); CFont::SetDropColor(CRGBA(0,0,0,255));
     CFont::PrintString(RsGlobal.maximumWidth*0.5f,RsGlobal.maximumHeight-76.0f,text.c_str()); CFont::Details=saved;
+  }
+  static std::string keyName(int key) {
+    if(key==VK_OEM_4) return "[";
+    if(key==VK_OEM_6) return "]";
+    if(key==VK_OEM_5) return "\\";
+    if(key>=VK_NUMPAD0 && key<=VK_NUMPAD9) return "Num"+std::to_string(key-VK_NUMPAD0);
+    if(key>=VK_F1 && key<=VK_F24) return "F"+std::to_string(key-VK_F1+1);
+    return "Key "+std::to_string(key);
   }
   static std::string textureTxd(RwTexture* texture) {
     auto pool=CTxdStore::ms_pTxdPool;
@@ -616,19 +688,13 @@ void Capture::serviceModule() {
   std::optional<LookupRequest> lookup;
   std::optional<vc_dff_capture::Request> request;
   bool stopRequested=false;
-  int pauseAction=0;
-  bool nextRequested=false;
   {
     std::lock_guard<std::mutex> lock(controls.mutex);
     lookup=std::move(controls.lookup);controls.lookup.reset();
     request=std::move(controls.start);controls.start.reset();
     stopRequested=controls.stop;controls.stop=false;
-    pauseAction=controls.pauseAction;controls.pauseAction=0;
-    nextRequested=controls.nextMesh;controls.nextMesh=false;
   }
   if(stopRequested) {request.reset();if(running)stop("stopped_by_user");else feedback="Capture request cancelled.";}
-  if(running && pauseAction) paused=pauseAction>0;
-  if(running && nextRequested && held) nextMesh();
   CBaseModelInfo** table=nullptr;int tableCount=0;
   const bool available=modelTable(&table,&tableCount);
   if(lookup) {
@@ -672,7 +738,7 @@ void Capture::publishModule() {
   auto& view=controls.view;
   view.ready=view.installed && available && FindPlayerPed()!=nullptr;
   view.modelCount=available?tableCount:0;
-  view.running=running;view.paused=paused;view.queued=controls.start.has_value();
+  view.running=running;view.queued=controls.start.has_value();
   view.observerAvailable=observer!=nullptr;
   view.currentId=running?id:-1;
   view.meshIndex=running&&!atomics.empty()?meshIndex+1:0;
@@ -722,16 +788,6 @@ bool requestStart(const Request& request) {
 }
 void requestStop() {
   auto& controls=moduleControls();std::lock_guard<std::mutex> lock(controls.mutex);controls.stop=true;
-}
-bool requestPaused(bool paused) {
-  auto& controls=moduleControls();std::lock_guard<std::mutex> lock(controls.mutex);
-  if(!controls.view.running || controls.view.paused==paused) return false;
-  controls.pauseAction=paused?1:-1;return true;
-}
-bool requestNextMesh() {
-  auto& controls=moduleControls();std::lock_guard<std::mutex> lock(controls.mutex);
-  if(!controls.view.running) return false;
-  controls.nextMesh=true;return true;
 }
 } // namespace vc_dff_capture
 #endif
