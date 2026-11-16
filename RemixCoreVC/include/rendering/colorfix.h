@@ -1,5 +1,7 @@
 #pragma once
 
+bool ColorFix_OwnsEntityRender();
+
 extern "C"
 {
     __declspec(dllexport) void ColorFix_Install();

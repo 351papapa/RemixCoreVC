@@ -23,9 +23,19 @@ inline uint64_t epoch = 0, sequence = 0;
 inline uint64_t nextCapabilityMs = 0;
 inline uint32_t previousGameFrame = 0;
 inline bool hasGameFrame = false;
-inline uint32_t previousRenderFrame = 0;
+inline uint32_t previousSubmissionFrame = 0;
 inline uint64_t previousDeviceToken = 0;
 inline unsigned previousHideMask = 0;
+
+enum class CaptureProtocol { Unknown, Submission, Ordered };
+inline CaptureProtocol captureProtocol = CaptureProtocol::Unknown;
+
+inline void ResetCaptureDevice() {
+    captureProtocol = CaptureProtocol::Unknown;
+    hasGameFrame = false;
+    previousDeviceToken = 0;
+    previousHideMask = 0;
+}
 
 inline void Reload() {
     const bool wasConfigured = configuredMask != 0;
@@ -44,21 +54,41 @@ inline void Reload() {
     // Keep an already accepted frame's ownership until its render frame completes.
 }
 
-inline bool Capabilities(unsigned& mask, uint32_t& renderFrame, uint64_t& deviceToken, bool ordered = false) {
-    if (!vehremix::IsReady() || !vehremix::s_iface.GetGameValue) return false;
+enum class CapabilityRead { Ready, Unsupported, Failed };
+
+inline CapabilityRead ReadCapabilities(const char* key, unsigned& mask, uint32_t& frame, uint64_t& deviceToken) {
+    if (!vehremix::IsReady() || !vehremix::s_iface.GetGameValue) return CapabilityRead::Failed;
     char wire[256]{};
     uint32_t bytes = 0;
-    const auto status = vehremix::s_iface.GetGameValue(ordered ? "__lensDrops.orderedCapability_v1" : "__lensDrops.capability_v1",
-        wire, sizeof(wire), &bytes);
+    const auto status = vehremix::s_iface.GetGameValue(key, wire, sizeof(wire), &bytes);
+    if (status == REMIXAPI_ERROR_CODE_INCOMPATIBLE_VERSION || (status == REMIXAPI_ERROR_CODE_SUCCESS && !bytes))
+        return CapabilityRead::Unsupported;
+    if (status != REMIXAPI_ERROR_CODE_SUCCESS || bytes >= sizeof(wire) || wire[bytes - 1] != '\0')
+        return CapabilityRead::Failed;
     unsigned version = 0;
-    std::istringstream stream(wire);
+    std::istringstream stream(std::string(wire, bytes - 1));
     stream.imbue(std::locale::classic());
-    if (status != REMIXAPI_ERROR_CODE_SUCCESS || bytes == 0 || bytes >= sizeof(wire)
-        || !(stream >> version >> mask >> renderFrame >> deviceToken) || version != 1 || mask > 3 || !deviceToken) {
-        return false;
-    }
+    if (!(stream >> version >> mask >> frame >> deviceToken) || version != 1 || mask > 3 || !deviceToken)
+        return CapabilityRead::Failed;
     stream >> std::ws;
-    return stream.eof();
+    return stream.eof() ? CapabilityRead::Ready : CapabilityRead::Failed;
+}
+
+inline bool CaptureCapabilities(unsigned& mask, uint32_t& frame, uint64_t& deviceToken) {
+    if (captureProtocol != CaptureProtocol::Ordered) {
+        const auto result = ReadCapabilities("__lensDrops.submissionCapability_v1", mask, frame, deviceToken);
+        if (result == CapabilityRead::Ready) {
+            captureProtocol = CaptureProtocol::Submission;
+            return true;
+        }
+        // Old runtimes have no result for the new key. A failed or malformed read already has a native fallback.
+        if (captureProtocol != CaptureProtocol::Unknown || result != CapabilityRead::Unsupported)
+            return false;
+    }
+    if (ReadCapabilities("__lensDrops.orderedCapability_v1", mask, frame, deviceToken) != CapabilityRead::Ready)
+        return false;
+    captureProtocol = CaptureProtocol::Ordered;
+    return true;
 }
 
 inline void Poll() {
@@ -68,7 +98,10 @@ inline void Poll() {
     if (now < nextCapabilityMs) return;
     nextCapabilityMs = now + 250;
     unsigned mask = 0; uint32_t frame = 0; uint64_t token = 0;
-    if (!Capabilities(mask,frame,token)) { if (!configuredMask) configPending = false; return; }
+    if (ReadCapabilities("__lensDrops.capability_v1", mask, frame, token) != CapabilityRead::Ready) {
+        if (!configuredMask) configPending = false;
+        return;
+    }
     // Apply a changed plugin setting once; subsequent runtime UI edits are respected.
     if (configPending && vehremix::s_iface.SetConfigVariable) {
         const auto water = vehremix::s_iface.SetConfigVariable("rtx.lensRain.gameWaterDropsEnable", (configuredMask & 1) ? "True" : "False");
@@ -91,11 +124,12 @@ inline unsigned Capture(tParticleSystemData* systems) {
     Poll();
     const uint64_t now = GetTickCount64();
     const uint32_t gameFrame = CTimer::m_FrameCounter;
-    unsigned mask = 0; uint32_t renderFrame = 0; uint64_t token = 0;
+    unsigned mask = 0; uint32_t submissionFrame = 0; uint64_t token = 0;
     bool haveCapabilities = false;
     if (previousHideMask && hasGameFrame && gameFrame == previousGameFrame && systems && vehremix::IsReady()) {
-        haveCapabilities = Capabilities(mask,renderFrame,token,true);
-        if (haveCapabilities && renderFrame == previousRenderFrame && token == previousDeviceToken) return previousHideMask;
+        if (!CaptureCapabilities(mask, submissionFrame, token)) return 0;
+        haveCapabilities = true;
+        if (submissionFrame == previousSubmissionFrame && token == previousDeviceToken) return previousHideMask;
     }
     if (!configuredMask || !systems || !vehremix::IsReady() || configPending) {
         previousHideMask = 0;
@@ -106,10 +140,10 @@ inline unsigned Capture(tParticleSystemData* systems) {
         previousHideMask = 0;
         return 0;
     }
-    if (!haveCapabilities && !Capabilities(mask,renderFrame,token,true)) { previousHideMask = 0; return 0; }
+    if (!haveCapabilities && !CaptureCapabilities(mask, submissionFrame, token)) { previousHideMask = 0; return 0; }
     const bool paused = CTimer::m_UserPause || CTimer::m_CodePause;
     // A previously accepted frame is a drawing promise, even if the live UI is toggled now.
-    if (hasGameFrame && gameFrame == previousGameFrame && renderFrame == previousRenderFrame && token == previousDeviceToken) {
+    if (hasGameFrame && gameFrame == previousGameFrame && submissionFrame == previousSubmissionFrame && token == previousDeviceToken) {
         return previousHideMask;
     }
     mask &= configuredMask;
@@ -160,7 +194,7 @@ inline unsigned Capture(tParticleSystemData* systems) {
     }
     hasGameFrame = true;
     previousGameFrame = gameFrame;
-    previousRenderFrame = renderFrame;
+    previousSubmissionFrame = submissionFrame;
     previousDeviceToken = token;
     // This exact SetGameValue key synchronously validates and commits the whole frame.
     // Generic key storage success is not sufficient: Capabilities must identify this protocol.

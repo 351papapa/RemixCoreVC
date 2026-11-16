@@ -4,6 +4,7 @@
 #include "../../include/worldmesh/core_host_api.h"
 #undef REMIXCORE_HOST_API_EXPORTS
 #include "GameLogPath.h"
+#include "Config.h"
 /**
  * GTA Vice City - RTX Remix Vehicle Color Fix  v10 (merged into ColorFixRemixPlus)
  *
@@ -33,12 +34,14 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstdarg>
+#include <charconv>
 
 #include "colorfix.h"
 #include "DiagnosticLog.h"
 #include "CEntity.h"
 #include "CVehicle.h"
 #include "CSimpleModelInfo.h"
+#include "plugin.h"
 
 // ============================================================
 // 诊断日志（测试用，可随时移除）
@@ -183,6 +186,12 @@ static bool g_scorched = false;
 static unsigned int g_rainStrength = 0;
 static unsigned int g_wetClass = 2;
 static unsigned int g_wetSurfaceFlags = 0x200u;
+static constexpr unsigned int kGlobalWetStrength = 0x00100000u;
+static constexpr unsigned int kUnpublishedWetStrength = 256u;
+enum class WetStrengthCapability { Unknown, Supported, Unsupported };
+static WetStrengthCapability s_wetStrengthCapability = WetStrengthCapability::Unknown;
+static unsigned int s_publishedWetStrength = kUnpublishedWetStrength;
+static ULONGLONG s_wetStrengthRetryAfter = 0;
 
 // API mesh submissions share the exact entity classification and rain state.
 extern "C" __declspec(dllexport) unsigned int __cdecl RemixCoreVC_GetCurrentWetTag()
@@ -199,9 +208,58 @@ extern "C" __declspec(dllexport) unsigned int __cdecl RemixCoreVC_GetCurrentWetT
 // transitions (vehicle/road), not per drawcall.
 static unsigned int s_lastSentWetTag = 0xFFFFFFFFu;
 
+static void ResetWetTagDevice()
+{
+    s_lastSentWetTag = 0xFFFFFFFFu;
+    s_wetStrengthCapability = WetStrengthCapability::Unknown;
+    s_publishedWetStrength = kUnpublishedWetStrength;
+    s_wetStrengthRetryAfter = 0;
+}
+
+static void PublishWetStrength(unsigned int strength)
+{
+    if (!corebench::enabled(corebench::WetTags) || !g_remixInitialized || !g_remixInterface.GetGameValue || !g_remixInterface.SetGameValue) {
+        s_publishedWetStrength = kUnpublishedWetStrength;
+        return;
+    }
+    if (s_wetStrengthCapability == WetStrengthCapability::Unsupported || strength == s_publishedWetStrength)
+        return;
+
+    const ULONGLONG now = GetTickCount64();
+    if (now < s_wetStrengthRetryAfter)
+        return;
+    // Until the exact current byte is acknowledged, the draw keeps carrying its legacy strength.
+    s_publishedWetStrength = kUnpublishedWetStrength;
+    if (s_wetStrengthCapability == WetStrengthCapability::Unknown) {
+        char version[16] = {};
+        uint32_t bytes = 0;
+        const auto result = g_remixInterface.GetGameValue("__vc.wetness.globalStrengthVersion", version, sizeof(version), &bytes);
+        if (result == REMIXAPI_ERROR_CODE_INCOMPATIBLE_VERSION || (result == REMIXAPI_ERROR_CODE_SUCCESS && bytes == 0)) {
+            s_wetStrengthCapability = WetStrengthCapability::Unsupported;
+            return;
+        }
+        if (result != REMIXAPI_ERROR_CODE_SUCCESS || bytes != 2 || version[0] != '1' || version[1] != '\0') {
+            s_wetStrengthRetryAfter = now + 1000;
+            return;
+        }
+        s_wetStrengthCapability = WetStrengthCapability::Supported;
+    }
+
+    char value[4] = {};
+    std::to_chars(value, value + 3, strength);
+    if (g_remixInterface.SetGameValue("__vc.wetness.globalStrength", value) != REMIXAPI_ERROR_CODE_SUCCESS) {
+        s_wetStrengthRetryAfter = now + 1000;
+        return;
+    }
+    s_publishedWetStrength = strength;
+    s_wetStrengthRetryAfter = 0;
+}
+
 static void SyncWetTag()
 {
-    const unsigned int composed = RemixCoreVC_GetCurrentWetTag();
+    unsigned int composed = RemixCoreVC_GetCurrentWetTag();
+    if (composed && s_publishedWetStrength == g_rainStrength)
+        composed = (composed & ~0xFFu) | kGlobalWetStrength;
     if (composed != s_lastSentWetTag)
     {
         long hr = SetWetTagDev(composed);
@@ -269,6 +327,7 @@ void ColorFix_SetWetTag(unsigned int strength)
         CF_Log("[wettag] SetWetTag strength -> %u\n", strength);
         g_rainStrength = strength;
     }
+    PublishWetStrength(strength);
 }
 
 // Publish the VC IPL area selected by CGame::currArea. Runtime vegetation and
@@ -572,8 +631,11 @@ extern "C" __declspec(dllexport) void __cdecl RemixCoreVC_ClassifyEntityV1(void*
     }
  }
 
+namespace lighthouse { bool ShouldHide(const void* entity); }
+
 static void __fastcall hkEntityRender(void* _this, void*)
 {
+    if (lighthouse::ShouldHide(_this)) return;
     RemixCoreVC_ClassifyEntityV1(_this);
     // Classification precedes interception; the supplied trampoline retains native render lifetime handling.
     if (const auto interceptor = s_entityRenderInterceptor.load(std::memory_order_acquire))
@@ -582,18 +644,22 @@ static void __fastcall hkEntityRender(void* _this, void*)
         oEntityRender(_this, nullptr);
 }
 
+bool ColorFix_OwnsEntityRender()
+{
+    const auto* entry = reinterpret_cast<const unsigned char*>(0x4887D0);
+    if (!oEntityRender || entry[0] != 0xE9) return false;
+    int32_t offset;
+    std::memcpy(&offset, entry + 1, sizeof(offset));
+    return reinterpret_cast<uintptr_t>(entry) + 5u + uint32_t(offset) == reinterpret_cast<uintptr_t>(&hkEntityRender);
+}
+
 // The caller can bypass this funnel only when its own interceptor is the one
 // installed here and the live game entry still jumps directly to our hook.
 // The caller also checks the returned native trampoline and game code.
 extern "C" __declspec(dllexport) tEntityRender __cdecl RemixCoreVC_GetOwnedEntityRenderV1(
     EntityRenderInterceptor expected)
 {
-    const auto* entry = reinterpret_cast<const unsigned char*>(0x4887D0);
-    if (!expected || !oEntityRender || s_entityRenderInterceptor.load(std::memory_order_acquire) != expected ||
-        entry[0] != 0xE9) return nullptr;
-    int32_t offset;
-    std::memcpy(&offset, entry + 1, sizeof(offset));
-    if (reinterpret_cast<uintptr_t>(entry) + 5u + uint32_t(offset) != reinterpret_cast<uintptr_t>(&hkEntityRender))
+    if (!expected || s_entityRenderInterceptor.load(std::memory_order_acquire) != expected || !ColorFix_OwnsEntityRender())
         return nullptr;
     return oEntityRender;
 }
@@ -655,6 +721,9 @@ void ColorFix_Install()
 {
     if (g_colorFixInstalled) return;
     g_colorFixInstalled = true;
+    plugin::Events::d3dLostEvent.before += ResetWetTagDevice;
+    plugin::Events::d3dResetEvent.after += ResetWetTagDevice;
+    plugin::Events::shutdownRwEvent.before += ResetWetTagDevice;
 
     CF_Log("[colorfix] Install begin\n");
     ColorFix_LoadINI();

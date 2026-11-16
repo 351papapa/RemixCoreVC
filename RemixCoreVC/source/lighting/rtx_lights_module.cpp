@@ -4,6 +4,8 @@
 #include "ModuleLogSwitch.h"
 #include "plugin.h"
 #include "CPointLights.h"
+#include "CBuilding.h"
+#include "CClock.h"
 #include "CGame.h"
 #include "CScene.h"
 #include "CWorld.h"
@@ -39,8 +41,10 @@
 #include "rw/rphanim.h"
 
 #include <d3d9.h>
+#include <charconv>
 #include <cstdio>
 #include <cmath>
+#include <string_view>
 #include <vector>
 #include <intrin.h>
 
@@ -2046,6 +2050,8 @@ static bool IsOriginalNativeLightCall(uintptr_t caller, uintptr_t returnAddress,
     return caller + displacement == callee;
 }
 
+#include "LighthouseBeam.inc"
+
 static void __cdecl HookedAddLight(uint8_t t, float px, float py, float pz,
     float dx, float dy, float dz, float rad,
     float r, float g, float b, uint8_t fg, bool cs)
@@ -2273,6 +2279,7 @@ public:
             LoadDatFile();
             BuildAdditionalCoronaDB();
             CityLights_LoadDat();
+            lighthouse::Install();
             if (corebench::enabled(corebench::Preload)) PreloadLODs_Init();
 
             if (g_minHookLoaded) {
@@ -2310,9 +2317,10 @@ public:
             OutputDebugStringA(buf);
             };
 
-        Events::shutdownRwEvent += []() { CP_ReleasePickupStar(); };
+        Events::shutdownRwEvent += []() { CP_ReleasePickupStar(); lighthouse::Reset(); };
 
         Events::restartGameEvent += []() {
+            lighthouse::Reset();
             WeatherBridge_ResetForLoad();
             WindowLightBridge_ResetForLoad();
             s_moonLinkSmoothedInit = false;
@@ -2324,6 +2332,8 @@ public:
             // the same frame instead of waiting for the next present.
             if (corebench::enabled(corebench::SunMoon)) MoonLink_Update();
             };
+
+        Events::renderSceneEvent.before += []() { lighthouse::Submit(); };
 
         Events::drawingEvent.before += []() {
             LightCulling_BeginFrame();

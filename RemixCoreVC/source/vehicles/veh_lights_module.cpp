@@ -1636,10 +1636,10 @@ static void PublishWetnessNoRainZones() {
 
 // Physics integrates move speed with a timestep scaled by 50, not seconds.
 static void PublishLensRainMotion() {
-    static unsigned int lastFrame = 0;
+    static unsigned long long motionSequence = 0;
+    static DWORD lastSentTick = 0;
     static bool hasPublished = false;
-    const unsigned int frame = CTimer::m_FrameCounter;
-    if (hasPublished && frame == lastFrame) return;
+    static CVector lastVelocity(0.0f, 0.0f, 0.0f);
     CVector velocity(0.0f, 0.0f, 0.0f);
     auto* player = FindPlayerPed();
     if (player && !CTimer::m_UserPause && !CTimer::m_CodePause) {
@@ -1653,11 +1653,20 @@ static void PublishLensRainMotion() {
             velocity = CVector(0.0f, 0.0f, 0.0f);
         }
     }
+    const DWORD now = GetTickCount();
+    const bool unchanged = velocity.x == lastVelocity.x && velocity.y == lastVelocity.y && velocity.z == lastVelocity.z;
+    const bool stationary = velocity.x == 0.0f && velocity.y == 0.0f && velocity.z == 0.0f;
+    // Runtime treats a repeated token as fresh for 500 ms. After that it uses zero
+    // velocity, so unchanged nonzero motion needs a heartbeat.
+    constexpr DWORD heartbeatMs = 250;
+    if (hasPublished && unchanged && (stationary || now - lastSentTick < heartbeatMs)) return;
+
     char packet[160];
-    sprintf_s(packet, "1 %u %.6f %.6f %.6f", frame, velocity.x, velocity.y, velocity.z);
-    if (vehremix::SetGameValue("__lensRain.motion_v1", packet)) {
-        lastFrame = frame;
-        hasPublished = true;
+    sprintf_s(packet, "1 %llu %.6f %.6f %.6f", ++motionSequence, velocity.x, velocity.y, velocity.z);
+    hasPublished = vehremix::SetGameValue("__lensRain.motion_v1", packet);
+    if (hasPublished) {
+        lastSentTick = now;
+        lastVelocity = velocity;
     }
 }
 
@@ -2306,6 +2315,9 @@ static void InstallExplosionHooks() {
 class VehicleLightsPlugin {
 public:
     VehicleLightsPlugin() {
+        Events::d3dLostEvent.before += screenlens::ResetCaptureDevice;
+        Events::d3dResetEvent.after += screenlens::ResetCaptureDevice;
+        Events::shutdownRwEvent.before += screenlens::ResetCaptureDevice;
         vehtaxi::InstallStockCoronaPatch();
         Events::gameProcessEvent += []{vehtaxi::InstallStockCoronaPatch();};
         vehmaterial::canEdit=mvlclient::AllowMaterialChange;
