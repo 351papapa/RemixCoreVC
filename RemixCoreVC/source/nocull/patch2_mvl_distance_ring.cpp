@@ -73,8 +73,6 @@ static bool masterEnabled=true;
 static bool rendererInstalled=false;
 static bool flatWaterConfigured=false;
 static bool flatWaterInstalled=false;
-static bool logConfigured=true;
-static bool runtimeLogEnabled=true;
 static bool ringConfiguredEnabled=false;
 static bool ringInstallValid=false;
 static bool ringEnabled=false;
@@ -1238,8 +1236,6 @@ static void installRuntime(HMODULE module) {
     logText("NoCull MVL-compatible v21 experimental x86; nearby off-screen ped animation update plus culling/LOD recovery.\r\n");
     const auto iniPath=configPath();
     const char* ini=iniPath.c_str();
-    runtimeLogEnabled=PluginLogEnabled();
-    logConfigured=nocull_ini::readIntA("GTAVC_NoCull_MVL","EnableLog",1,ini)!=0;
     masterEnabled=nocull_ini::readIntA("Culling","Enabled",1,ini)!=0;
     float r=readRadius(ini,"RearRadius",300.0f);
     scanRadius=readRadius(ini,"ScanRadius",r);
@@ -1409,7 +1405,6 @@ RuntimeSettings currentSettings() {
     settings.buildingRayBudgetMs=buildingocc::budgetMs;
     settings.buildingNearKeepRadius=static_cast<int>(buildingocc::keep+0.5f);
     settings.flatWater360=flatWaterConfigured;
-    settings.enableLog=logConfigured;
     return settings;
 }
 void reloadSettings() {
@@ -1441,9 +1436,7 @@ void reloadSettings() {
     settings.buildingRayBudgetMs=readRadius(ini,"BuildingRayBudgetMs",2);
     settings.buildingNearKeepRadius=readRadiusAsInt(ini,"BuildingNearKeepRadius",60);
     settings.flatWater360=nocull_ini::readIntA("Culling","FlatWater360",1,ini)!=0;
-    settings.enableLog=nocull_ini::readIntA("GTAVC_NoCull_MVL","EnableLog",1,ini)!=0;
     flatWaterConfigured=settings.flatWater360;
-    logConfigured=settings.enableLog;
     applySettings(settings);
 }
 } // namespace nocull

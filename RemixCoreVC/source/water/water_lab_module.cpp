@@ -190,7 +190,7 @@ public:
       float lo=0,hi=0; for(float h:field.height){lo=std::min(lo,h);hi=std::max(hi,h);}
       log("frame=%u mode=%d origin=%.3f,%.3f,%.3f player=%.3f,%.3f,%.3f height=%.4f..%.4f impulses=%u draws=%u status=%d foam=%u",
         now,mode,originX,originY,baseZ,ped->pos.x,ped->pos.y,ped->pos.z,lo,hi,impactCount,drawCount,lastStatus,surfaceFoam.alive);
-      log("Foam: shore=%u wake=%u alive=%u probes=%u shallow=%u contact=%u objectContact=%u",surfaceFoam.shoreCount,surfaceFoam.wakeCount,surfaceFoam.alive,shoreProbes,shoreHits,surfaceFoam.contactCount,objectFoamContacts);
+      log("Foam: shore=%u wake=%u alive=%u contact=%u objectContact=%u",surfaceFoam.shoreCount,surfaceFoam.wakeCount,surfaceFoam.alive,surfaceFoam.contactCount,objectFoamContacts);
       log("Contact pools objects=%u vehicles=%u sampled=%u lastObjectBottom=%.3f feet=%u footRadius=%.3f footStrength=%.3f soleOffset=%.3f",unsigned(objectContacts.size()),unsigned(vehicleContacts.size()),objectsSampled,lastObjectBottom,footImpactCount,footRadius,footStrength,footSoleOffset);
       float surfaceLo=0,surfaceHi=0;for(const auto& p:surfacePositions){surfaceLo=std::min(surfaceLo,p.z);surfaceHi=std::max(surfaceHi,p.z);}
       log("Water controls live=%d amplitude=%.2f wavelength=%.2f interaction=%.2f radius=%.2f surface=%.3f..%.3f solverHz=%d",sharedControls&&GetTickCount()-controls.tick<2000,controls.amplitude,controls.wavelength,controls.interactionStrength,controls.interactionRadius,surfaceLo,surfaceHi,controls.reduceOffscreen&&!inExpandedView()?30:120);
@@ -285,9 +285,9 @@ private:
   remixapi_MeshHandle ballMesh{};
   SurfaceFoam surfaceFoam;
   std::wstring foamTexturePath;
-  unsigned shoreScan=0,shoreProbes=0,shoreHits=0,objectFoamContacts=0;
-  float shoreBudget=0,shoreDepth=1.25f,testBoatDropHeight=.5f;
-  bool shoreFoam=true,vehicleFoam=true,testFreezeWater=false,testSkipWaterDraw=false;
+  unsigned objectFoamContacts=0;
+  float testBoatDropHeight=.5f;
+  bool vehicleFoam=true,testFreezeWater=false,testSkipWaterDraw=false;
   struct Contact {float x=0,y=0,bottom=0,cooldown=0;bool valid=false,nativeWet=false;unsigned generation=0;};
   struct BodyContact {
     Contact point{};
@@ -394,7 +394,6 @@ private:
     surfaceFoam.enabled=foamEnabled;
     testFreezeWater=coreini::readIntA("WaterLab","TestFreezeWater",0,iniPath)!=0;
     testSkipWaterDraw=coreini::readIntA("WaterLab","TestSkipWaterDraw",0,iniPath)!=0;
-    shoreFoam=coreini::readIntA("WaterLab","ShoreFoam",1,iniPath)!=0;
     vehicleFoam=coreini::readIntA("WaterLab","VehicleFoam",1,iniPath)!=0;
     hideNativeWater=coreini::readIntA("WaterLab","HideNativeWater",1,iniPath)!=0;
     char heightLimit[64]{};
@@ -408,7 +407,6 @@ private:
       return end!=value&&std::isfinite(parsed)?std::clamp(parsed,low,high):fallback;
     };
     testBoatDropHeight=readFloat("TestBoatDropHeight",.5f,.5f,8.0f);
-    shoreDepth=readFloat("ShoreFoamDepth",1.25f,.2f,3.0f);surfaceFoam.shoreWidth=readFloat("ShoreFoamWidth",2.5f,.25f,6.0f);
     surfaceFoam.lifetime=readFloat("FoamLifetime",7.0f,2.0f,12.0f);
     footRadius=readFloat("FootRadius",.16f,.08f,.3f);
     const float nextCausticDrop=readFloat("CausticDrop",.65f,.05f,10.0f);
@@ -657,95 +655,6 @@ private:
   void drawFoam() {
     if(!surfaceFoam.draw(api,[&](float x,float y,float& z,float& dx,float& dy){return foamHeight(x,y,z,dx,dy);})) {
       log("Foam draw failed");failed=true;
-    }
-  }
-  struct VisualShoreCache {
-    CEntity* entity=nullptr;RwObject* object=nullptr;short model=-1;float level=0,built=-100,emitted=-100;
-    std::vector<ShoreSegment> segments;
-  };
-  std::array<VisualShoreCache,128> visualShores{};
-  bool visualShore(CEntity* entity,float level){
-    if(!entity||!readable(entity,sizeof(CEntity)))return false;
-    auto object=entity->m_pRwObject;
-    if(!readable(object,sizeof(RpAtomic))||object->type!=rpATOMIC)return false;
-    auto& cache=visualShores[(reinterpret_cast<uintptr_t>(entity)>>4)%visualShores.size()];
-    if(cache.entity!=entity||cache.object!=object||cache.model!=entity->m_nModelIndex||std::abs(cache.level-level)>.01f||elapsed-cache.built>10){
-      cache.entity=entity;cache.object=object;cache.model=entity->m_nModelIndex;cache.level=level;cache.built=elapsed;cache.emitted=-100;cache.segments.clear();
-      auto atomic=reinterpret_cast<RpAtomic*>(object);auto geometry=atomic->geometry;
-      auto frame=static_cast<RwFrame*>(atomic->object.object.parent);
-      if(!readable(geometry,sizeof(RpGeometry))||!readable(frame,sizeof(RwFrame)))return false;
-      if(geometry->numVertices<=0||geometry->numVertices>65536||geometry->numTriangles<=0||geometry->numTriangles>65536||geometry->numMorphTargets<1)return false;
-      // VC 3.4 omits the SDK's ignoredSurfaceProps; morphTarget is at 0x5C, not 0x68.
-      static_assert(offsetof(RpGeometry,triangles)==0x2C&&sizeof(RpMorphTarget)==0x1C,"VC geometry prefix mismatch");
-      const auto morph=*reinterpret_cast<RpMorphTarget**>(reinterpret_cast<unsigned char*>(geometry)+0x5C);
-      if(!readable(morph,sizeof(RpMorphTarget))||!readable(morph->verts,sizeof(RwV3d)*geometry->numVertices)||!readable(geometry->triangles,sizeof(RpTriangle)*geometry->numTriangles))return false;
-      const auto& m=frame->ltm;
-      std::vector<ShorePoint> world(geometry->numVertices);
-      for(int i=0;i<geometry->numVertices;++i){const auto& p=morph->verts[i];world[i]={m.pos.x+m.right.x*p.x+m.up.x*p.y+m.at.x*p.z,m.pos.y+m.right.y*p.x+m.up.y*p.y+m.at.y*p.z,m.pos.z+m.right.z*p.x+m.up.z*p.y+m.at.z*p.z};}
-      for(int i=0;i<geometry->numTriangles&&cache.segments.size()<1024;++i){
-        const auto& t=geometry->triangles[i];if(t.vertIndex[0]>=world.size()||t.vertIndex[1]>=world.size()||t.vertIndex[2]>=world.size())continue;
-        const ShorePoint v[3]={world[t.vertIndex[0]],world[t.vertIndex[1]],world[t.vertIndex[2]]};ShoreSegment line;
-        if(intersectWaterline(v,level,line))cache.segments.push_back(line);
-      }
-      if(coreini::readIntA("WaterLab","TestShoreLog",0,iniPath))log("Visual shore model=%d vertices=%d segments=%u",cache.model,geometry->numVertices,unsigned(cache.segments.size()));
-    }
-    if(cache.segments.empty())return false;
-    if(elapsed-cache.emitted<2)return true;
-    cache.emitted=elapsed;
-    for(const auto& s:cache.segments){
-      const float dx=s.b.x-s.a.x,dy=s.b.y-s.a.y,length=std::sqrt(dx*dx+dy*dy);
-      if(!std::isfinite(length)||length<.02f||length>1000)continue;
-      const unsigned count=std::min(256u,std::max(1u,unsigned(std::ceil(length/2.0f))));
-      for(unsigned i=0;i<count;++i){const float t=(i+.5f)/count;
-        const float x=s.a.x+dx*t,y=s.a.y+dy*t;float z;
-        const float cx=surfaceFoam.field.ox+64*FoamField::spacing,cy=surfaceFoam.field.oy+64*FoamField::spacing;
-        if(std::abs(x-cx)>102||std::abs(y-cy)>102||!nativeWater(x,y,z)||std::abs(z-level)>.2f)continue;
-        surfaceFoam.emit(true,x,y,0,0,1,7,s.nx,s.ny,true);
-      }
-    }
-    return true;
-  }
-
-  void updateShoreFoam(float dt,CPed* ped) {
-    if(!foamEnabled||!shoreFoam||mode!=2)return;
-    shoreBudget=std::min(shoreBudget+dt*600,24.0f);
-    while(shoreBudget>=1){
-      shoreBudget-=1;
-      const unsigned cell=(shoreScan++*1543u)%4096u;
-      const int cx=int(std::floor(ped->pos.x/3.0f))-32+int(cell%64);
-      const int cy=int(std::floor(ped->pos.y/3.0f))-32+int(cell/64);
-      float x=(cx+.5f)*3.0f,y=(cy+.5f)*3.0f;
-      float level;if(!nativeWater(x,y,level))continue;
-      CVector from;from.x=x;from.y=y;from.z=level+2.0f;
-      CColPoint hit{};CEntity* entity=nullptr;
-      using Probe=bool(__cdecl*)(const CVector&,float,CColPoint&,CEntity*&,bool,bool,bool,bool,bool,bool,void*);
-      ++shoreProbes;
-      const bool ground=reinterpret_cast<Probe>(0x4D8B00)(from,level-shoreDepth,hit,entity,true,false,false,false,true,false,nullptr);
-      float depth=ground?level-hit.m_vecPoint.z:100;
-      auto addShore=[&](float sx,float sy,float d,bool line){
-        ++shoreHits;
-        if(line&&visualShore(entity,level))return;
-        const float phase=.5f+.5f*std::sin(elapsed*1.2f+sx*.09f+sy*.07f);
-        if(d>shoreDepth*(.45f+.55f*phase))return;
-        surfaceFoam.emit(true,sx,sy,.025f*std::sin(sy),.025f*std::cos(sx),.55f+.4f*phase,
-          surfaceFoam.lifetime,hit.m_vNormal.x,hit.m_vNormal.y,line);
-      };
-      if(ground&&std::isfinite(depth)&&depth>=.025f&&depth<=shoreDepth&&hit.m_vNormal.z>=.15f){
-        addShore(x,y,depth,false);continue;
-      }
-      if(ground&&depth<0)continue;
-      // Scan every direction in the same refresh cycle; a rotating direction left gaps for 27 seconds.
-      for(unsigned direction=0;direction<4;++direction){
-        const float dx=direction==0?1.0f:direction==2?-1.0f:0.0f;
-        const float dy=direction==1?1.0f:direction==3?-1.0f:0.0f;
-        from.z=level+.12f;CVector target;target.x=x+dx*4.0f;target.y=y+dy*4.0f;target.z=from.z;
-        using SideProbe=bool(__cdecl*)(const CVector&,const CVector&,CColPoint&,CEntity*&,bool,bool,bool,bool,bool,bool,bool,bool);
-        if(!reinterpret_cast<SideProbe>(0x4D92D0)(from,target,hit,entity,true,false,false,false,true,false,false,false)||std::abs(hit.m_vNormal.z)>.7f)continue;
-        if(hit.m_vNormal.x*dx+hit.m_vNormal.y*dy>0){hit.m_vNormal.x=-hit.m_vNormal.x;hit.m_vNormal.y=-hit.m_vNormal.y;}
-        const float sx=hit.m_vecPoint.x-dx*.45f,sy=hit.m_vecPoint.y-dy*.45f;
-        float sourceLevel;if(!nativeWater(sx,sy,sourceLevel))continue;
-        addShore(sx,sy,.15f,true);
-      }
     }
   }
   void updateBall(float dt) {

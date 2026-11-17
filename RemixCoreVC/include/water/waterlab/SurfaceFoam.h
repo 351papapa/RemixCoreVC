@@ -8,7 +8,7 @@ public:
   FoamField field;
   unsigned shoreCount=0,wakeCount=0,contactCount=0,alive=0;
   bool enabled=true;
-  float lifetime=7,shoreWidth=2.5f;
+  float lifetime=7;
   struct Shore {float x=0,y=0,nx=0,ny=0,age=100;bool line=false;};
   std::array<Shore,4096> shores{};
   void clear(){field.clear();for(auto& s:shores)s.age=100;budget=0;dirty=true;}

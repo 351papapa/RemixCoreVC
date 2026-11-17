@@ -97,7 +97,6 @@ static uint8_t& SB_GetCurrentMinute() { return *(uint8_t*)0xA10B92; }
 // ============================================================
 static bool  g_sb_enable = true;
 static float g_sb_transitionSeconds = 10.0f;
-static float g_sb_writeThreshold = 0.002f;
 static float g_sb_defaultBrightness = 0.25f;
 
 // Column-major brightness curve: g_sb_curve[col][hour]
@@ -142,11 +141,9 @@ static void SB_LoadINI() {
 
     g_sb_enable = (int)SB_ReadFloat("General", "Enable", 1.0f, iniPath) != 0;
     g_sb_transitionSeconds = SB_ReadFloat("General", "WeatherTransitionSeconds", 10.0f, iniPath);
-    g_sb_writeThreshold = SB_ReadFloat("General", "WriteThreshold", 0.002f, iniPath);
     g_sb_defaultBrightness = SB_ReadFloat("General", "DefaultBrightness", 0.25f, iniPath);
 
     if (g_sb_transitionSeconds < 0.1f) g_sb_transitionSeconds = 0.1f;
-    if (g_sb_writeThreshold < 0.0f) g_sb_writeThreshold = 0.0f;
 
     // Parse 24 Hour lines, each with 4 comma-separated float values.
     for (int h = 0; h < 24; ++h) {
@@ -181,9 +178,8 @@ static void SB_LoadINI() {
     char dbg[512];
     _snprintf_s(dbg, sizeof(dbg), _TRUNCATE,
         "[SkyBrightness] INI loaded from: %s  Enable=%d  TransitionSeconds=%.2f"
-        "  WriteThreshold=%.4f  DefaultBrightness=%.4f",
-        iniPath, (int)g_sb_enable, g_sb_transitionSeconds,
-        g_sb_writeThreshold, g_sb_defaultBrightness);
+        "  DefaultBrightness=%.4f",
+        iniPath, (int)g_sb_enable, g_sb_transitionSeconds, g_sb_defaultBrightness);
     OutputDebugStringA(dbg);
 }
 
@@ -234,7 +230,6 @@ static float g_sb_fadeElapsed = 0.0f;
 static float g_sb_fadeStartValue = 0.0f;  // blended brightness at the moment weather changed
 
 static float g_sb_currentBlended = -1.0f; // -1 = not yet initialised
-static float g_sb_lastWritten = -999.0f;
 
 // ============================================================
 // Per-frame update: advance smoothing state, push value if needed.
@@ -288,12 +283,10 @@ static void SB_Update() {
 
     // Write every frame so the per-minute (≈per-real-second) interpolated
     // value is always reflected in the Remix runtime, giving smooth
-    // per-game-minute transitions. WriteThreshold is no longer used to gate
-    // writes (see INI note). g_sb_lastWritten is kept for potential future use.
+    // per-game-minute transitions.
     char buf[32];
     _snprintf_s(buf, sizeof(buf), _TRUNCATE, "%.4f", g_sb_currentBlended);
     SB_SetConfigVariable("rtx.skyBrightness", buf);
-    g_sb_lastWritten = g_sb_currentBlended;
 }
 
 // ============================================================
@@ -361,4 +354,4 @@ public:
     }
 } skyBrightnessPlugin;
 
-void CoreReloadSkyBrightness() { SB_LoadINI(); g_sb_lastWeather = -1; g_sb_lastWritten = -999.0f; }
+void CoreReloadSkyBrightness() { SB_LoadINI(); g_sb_lastWeather = -1; }

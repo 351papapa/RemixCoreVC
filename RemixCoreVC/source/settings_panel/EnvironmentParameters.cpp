@@ -64,8 +64,7 @@ constexpr Option legacySky[] = {
 };
 constexpr Option brightness[] = {
     {"Enable","按游戏时刻控制天空亮度","Use game time for sky brightness",1,0,1,true},
-    {"WeatherTransitionSeconds","天气亮度过渡（秒）","Weather brightness transition (seconds)",10,0,120},
-    {"WriteThreshold","亮度更新阈值","Brightness update threshold",.002f,0,1}
+    {"WeatherTransitionSeconds","天气亮度过渡（秒）","Weather brightness transition (seconds)",10,0,120}
 };
 constexpr Option weather[] = {{"Enabled","同步 VC 天气到 Remix","Sync VC weather to Remix",0,0,1,true}};
 constexpr Option skybox[] = {{"DrawSkybox","绘制天空盒","Draw skybox",1,0,1,true}};

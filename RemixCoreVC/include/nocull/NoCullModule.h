@@ -31,7 +31,6 @@ struct RuntimeSettings {
     float buildingRayBudgetMs = 2.0f;
     int buildingNearKeepRadius = 60;
     bool flatWater360 = true;
-    bool enableLog = true;
 };
 
 // Installs the stable NoCull wrappers once. The master switch gates every
