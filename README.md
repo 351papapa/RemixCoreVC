@@ -102,7 +102,7 @@ The build outputs `build\bin\RemixCoreVC.asi`.
 ## Install
 
 1. Copy `RemixCoreVC.asi` into the game directory.
-2. Copy `RemixCoreVC/config/RemixCore.ini` to `<game directory>\VCRTXRemix\RemixCore.ini`. If a configuration already exists, keep it and use the template to add any missing settings. When upgrading from older standalone modules, merge their settings into the matching sections of the unified file.
+2. Copy `RemixCoreVC/config/RemixCore.ini` to `<game directory>\VCRTXRemix\RemixCore.ini`. If a configuration already exists, keep it and use the template to add any missing settings. When upgrading, carry over your settings into the corresponding sections before launching the game.
 3. Copy the contents of `RemixCoreVC/assets/VCRTXRemix/Textures` to `<game directory>\VCRTXRemix\Textures`.
 
 Particle textures and stadium LED albedo and emissive textures load from the game's texture directory. Install the stadium LED Remix material definitions in `<game directory>\rtx-remix\mods\RTXLights_StadiumLED`.
@@ -127,7 +127,7 @@ RemixCoreVC stores its lighting, vehicle lights, sky brightness, particles, wate
 [PluginLogging.DffCapture]
 ```
 
-Settings from the legacy `RTXLights.ini`, `VehLightsRTX.ini`, `VehLights.ini`, `SkyBrightness.ini`, `ParticleEffects.ini`, `ParticleAnchors.ini`, `WaterLab.ini`, `WaterWaves.ini`, `DffCapture.ini`, `WorldMeshVC.ini`, `VegetationIPL.ini`, `NoIPL.ini`, `GTAVC_NoCull_MVL.ini`, and `PluginLogging.ini` files are merged into the unified file. Older `NoCull.*` and `Logging.*` sections in the unified file migrate to `GTAVC_NoCull_MVL.*` and `PluginLogging.*`, with existing keys in the newer sections taking precedence. Standalone plugins can still read their own configuration files.
+Configuration migration fills missing settings and keeps values already in `RemixCore.ini`.
 
 Use the F10 Logging page to manage module diagnostics. `Measure` under `[WorldMeshVC.Validation]` controls WorldMesh frame measurement. The plugin keeps the three most recent measurement CSV files.
 

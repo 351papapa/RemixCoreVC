@@ -141,7 +141,7 @@ $env:PLUGIN_SDK_DIR = '<plugin-sdk 完整路径>'
 ```
 
 如果该文件已经存在，请保留现有设置并对照模板补充需要的选项。
-从旧版独立模块升级时，请把其设置合并到下文对应的统一配置分区。
+升级时，请在启动游戏前将需要保留的设置合并到对应分区。
 
 3. 将仓库中的 `RemixCoreVC/assets/VCRTXRemix/Textures` 内容复制到：
 
@@ -182,12 +182,7 @@ WorldMesh、Vegetation IPL、原生 IPL、NoCull/LOD 和日志设置位于同一
 [PluginLogging.DffCapture]
 ```
 
-旧版 `RTXLights.ini`、`VehLightsRTX.ini`、`VehLights.ini`、`SkyBrightness.ini`、
-`ParticleEffects.ini`、`ParticleAnchors.ini`、`WaterLab.ini`、
-`WaterWaves.ini`、`DffCapture.ini`、`WorldMeshVC.ini`、
-`VegetationIPL.ini`、`NoIPL.ini`、`GTAVC_NoCull_MVL.ini` 和 `PluginLogging.ini`
-的配置项会补入统一文件。旧版统一文件中的 `NoCull.*` 和 `Logging.*` 也会迁移到
-`GTAVC_NoCull_MVL.*` 和 `PluginLogging.*`，已有的新版键优先。独立插件仍可读取自己的配置。
+配置迁移会补充缺少的设置，保留 `RemixCore.ini` 中已有的值。
 
 F10 面板的「日志」页可管理各模块诊断。WorldMesh 帧测量由
 `[WorldMeshVC.Validation]` 的 `Measure` 控制，最多保留最近三份帧测量 CSV。
