@@ -20,6 +20,7 @@
 remixapi_Interface g_remixInterface = { 0 };
 bool g_remixInitialized = false;
 bool g_remixInitAttempted = false;
+static bool g_updateVisibleSpheres = false;
 
 // bridge_initRemixApi can expose a function table before the runtime is ready.
 // If an actual light call returns NOT_INITIALIZED, stop issuing per-frame
@@ -77,12 +78,13 @@ static bool LightVisible(uint64_t hash, float px, float py, float pz,
     return allowed;
 }
 
-static void DrawLightInstanceTracked(remixapi_LightHandle handle,uint64_t hash)
+static bool DrawLightInstanceTracked(remixapi_LightHandle handle,uint64_t hash)
 {
-    if (!handle) return;
+    if (!handle) return false;
     const auto result=g_remixInterface.DrawLightInstance(handle);
     LightTraceDraw(hash,int(result));
     LightCulling_Submitted();
+    return result == REMIXAPI_ERROR_CODE_SUCCESS;
 }
 
 static void LightCullingDiagnostics()
@@ -129,6 +131,8 @@ bool InitRemixApi() {
         OutputDebugStringA(msg);
         return false;
     }
+    g_updateVisibleSpheres = g_remixInterface.UpdateLightDefinition &&
+        coreini::readIntA("Lights", "UpdateVisibleSpheres", 1, ".\\VCRTXRemix\\RTXLights.ini") != 0;
     g_remixInitialized = true;
     OutputDebugStringA("[RemixLights] Remix API OK!");
     return true;
@@ -137,8 +141,21 @@ bool InitRemixApi() {
 // ============================================================
 // Light Creation & Cache
 // ============================================================
-static remixapi_LightHandle CreateSphereLight(uint64_t hash, float px, float py, float pz,
-    float cr, float cg, float cb, float sr, float volumetricScale)
+struct SphereSubmission {
+    remixapi_LightHandle handle;
+    bool instanced;
+};
+
+// CreateLight queues a proxy handle before the server validates the descriptor.
+// Only reuse a mapping when its original and replacement sphere are valid.
+static bool CanUpdateSphere(float r, float g, float b, float radius, float volume)
+{
+    return r >= 0.f && g >= 0.f && b >= 0.f &&
+        radius >= 0.f && radius < 65504.f && volume >= 0.f && volume < 65504.f;
+}
+
+static SphereSubmission SubmitSphereDefinition(uint64_t hash, float px, float py, float pz,
+    float cr, float cg, float cb, float sr, float volumetricScale, const CachedLight* cached = nullptr)
 {
     remixapi_LightInfoSphereEXT se; memset(&se, 0, sizeof(se));
     se.sType = REMIXAPI_STRUCT_TYPE_LIGHT_INFO_SPHERE_EXT;
@@ -152,11 +169,23 @@ static remixapi_LightHandle CreateSphereLight(uint64_t hash, float px, float py,
     li.isDynamic = true;
     li.ignoreViewModel = false;
 
+    if (cached && cached->handle && cached->shape == LIGHT_SHAPE_SPHERE && hash && g_remixInterface.UpdateLightDefinition &&
+        CanUpdateSphere(cached->cr, cached->cg, cached->cb, cached->sphereRadius, cached->volumetricScale) &&
+        CanUpdateSphere(cr, cg, cb, sr, volumetricScale)) {
+        const auto status = g_remixInterface.UpdateLightDefinition(cached->handle, &li);
+        if (status == REMIXAPI_ERROR_CODE_SUCCESS) {
+            SourceLogApi(hash, "SPHERE", px, py, pz, cr, cg, cb, sr, int(status), true);
+            LightTraceDraw(hash, int(status));
+            LightCulling_Submitted();
+            return {cached->handle, true};
+        }
+    }
+
     remixapi_LightHandle h = nullptr;
     auto sourceResult = g_remixInterface.CreateLight(&li, &h);
     SourceLogApi(hash, "SPHERE", px, py, pz, cr, cg, cb, sr, int(sourceResult));
     DisableRemixApiOnFailure(sourceResult);
-    return h;
+    return {h, false};
 }
 
 static remixapi_LightHandle CreateDiskLight(uint64_t hash, float px, float py, float pz,
@@ -347,46 +376,48 @@ static void DimLight(CachedLight& c, uint64_t hash) {
         return;
     }
 
-    c.handle = CreateSphereLight(hash, c.px, c.py, c.pz, 0.f, 0.f, 0.f, 0.01f, g_dimmedLightVolumetric);
+    c.handle = SubmitSphereDefinition(hash, c.px, c.py, c.pz, 0.f, 0.f, 0.f, 0.01f, g_dimmedLightVolumetric).handle;
     c.cr = 0.f; c.cg = 0.f; c.cb = 0.f; c.sphereRadius = 0.01f;
     c.volumetricScale = g_dimmedLightVolumetric;
     c.shape = LIGHT_SHAPE_SPHERE;
 }
 
 static void EmitLight(uint64_t hash, float px, float py, float pz,
-    float cr, float cg, float cb, float sr, float volumetricScale, bool moving = false)
+    float cr, float cg, float cb, float sr, float volumetricScale, bool moving = false,
+    bool* passHasSphereDraw = nullptr)
 {
     if (!LightVisible(hash, px, py, pz, CityLightKind::Sphere, moving)) return;
     SourceLogRequest(hash, "SPHERE", px, py, pz, cr, cg, cb, sr);
+    SphereSubmission submission{};
     auto it = g_lightCache.find(hash);
     if (it != g_lightCache.end()) {
         auto& c = it->second;
         c.frameLastUsed = g_frameCounter;
         if (ParamsChanged(c, px, py, pz, cr, cg, cb, sr, volumetricScale)) {
-            // Same-hash CreateLight on Remix Plus routes through addExternalLight ->
-            // updateLightStaticSleep on the server, which updates the existing light
-            // in place. Do NOT call DestroyLight here — both calls are EmitCs-queued
-            // onto the render thread and can execute out of order, deleting the light
-            // we just created.
-            c.handle = CreateSphereLight(hash, px, py, pz, cr, cg, cb, sr, volumetricScale);
+            const bool canInstance = passHasSphereDraw && *passHasSphereDraw && g_updateVisibleSpheres;
+            submission = SubmitSphereDefinition(hash, px, py, pz, cr, cg, cb, sr, volumetricScale,
+                canInstance ? &c : nullptr);
+            c.handle = submission.handle;
             c.px = px; c.py = py; c.pz = pz;
             c.cr = cr; c.cg = cg; c.cb = cb; c.sphereRadius = sr;
             c.volumetricScale = volumetricScale;
             c.shape = LIGHT_SHAPE_SPHERE;
         }
-        DrawLightInstanceTracked(c.handle,hash);
+        submission.handle = c.handle;
     }
     else {
         CachedLight c;
-        c.handle = CreateSphereLight(hash, px, py, pz, cr, cg, cb, sr, volumetricScale);
+        c.handle = SubmitSphereDefinition(hash, px, py, pz, cr, cg, cb, sr, volumetricScale).handle;
         c.frameLastUsed = g_frameCounter;
         c.px = px; c.py = py; c.pz = pz;
         c.cr = cr; c.cg = cg; c.cb = cb; c.sphereRadius = sr;
         c.volumetricScale = volumetricScale;
         c.shape = LIGHT_SHAPE_SPHERE;
         g_lightCache[hash] = c;
-        DrawLightInstanceTracked(c.handle,hash);
+        submission.handle = c.handle;
     }
+    if (!submission.instanced && DrawLightInstanceTracked(submission.handle, hash) && passHasSphereDraw)
+        *passHasSphereDraw = true;
 }
 
 static void EmitDiskLight(uint64_t hash, float px, float py, float pz,
@@ -780,6 +811,13 @@ void SubmitCityLight(uint64_t hash, float px, float py, float pz,
     EmitLight(hash, px, py, pz, cr, cg, cb, sr, volumetricScale, moving);
 }
 
+void SubmitTrafficSphere(bool& passHasSphereDraw, uint64_t hash, float px, float py, float pz,
+    float cr, float cg, float cb, float radius, float volumetricScale)
+{
+    if (!g_remixInitialized) return;
+    EmitLight(hash, px, py, pz, cr, cg, cb, radius, volumetricScale, true, &passHasSphereDraw);
+}
+
 void SubmitCityDiskLight(uint64_t hash, float px, float py, float pz,
     float cr, float cg, float cb, const DiskPreset& preset, float volumetricScale)
 {
@@ -818,6 +856,9 @@ void SubmitAll() {
 
     g_frameCounter++;
     LightCullingDiagnostics();
+    // Explicit DrawLightInstance delivers the runtime's begin-scene callback. Keep
+    // the first successful sphere draw in every SubmitAll invocation on that path.
+    bool passHasSphereDraw = false;
 
     // 1. AddLight (pointlights)
     // Corona wins: skip this pointlight when a valid (non-zero-radius) native
@@ -867,7 +908,7 @@ void SubmitAll() {
 
         EmitLight(HashAddLight((int)i, cl.x, cl.y, cl.z),
             cl.x, cl.y, cl.z, radR, radG, radB, sr,
-            RemixLights_AreaVolumetricScale(0, CGame::currArea, g_pointLightVolumetric));
+            RemixLights_AreaVolumetricScale(0, CGame::currArea, g_pointLightVolumetric), false, &passHasSphereDraw);
     }
 
     // 2. Native Coronas
@@ -978,7 +1019,7 @@ void SubmitAll() {
             cc.r * cc.intensity * kCoronaRadianceScale * af,
             cc.g * cc.intensity * kCoronaRadianceScale * af,
             cc.b * cc.intensity * kCoronaRadianceScale * af,
-            sr, RemixLights_AreaVolumetricScale(0, CGame::currArea, g_corona2DFXVolumetric));
+            sr, RemixLights_AreaVolumetricScale(0, CGame::currArea, g_corona2DFXVolumetric), false, &passHasSphereDraw);
     }
 
     // 3. 2DFX coronas
@@ -1031,7 +1072,7 @@ void SubmitAll() {
 
             EmitLight(Hash2DFX(c.identifier), c.x, c.y, c.z,
                 radR, radG, radB, sphereRadius,
-                RemixLights_AreaVolumetricScale(0, CGame::currArea, g_corona2DFXVolumetric));
+                RemixLights_AreaVolumetricScale(0, CGame::currArea, g_corona2DFXVolumetric), false, &passHasSphereDraw);
             n2dfx++;
         }
     }

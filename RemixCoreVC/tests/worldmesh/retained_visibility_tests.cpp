@@ -47,6 +47,52 @@ static void negotiation() {
 static Record record(uint64_t mesh) {Record r{};r.mesh=mesh;r.blend.writeMask=15;return r;}
 static bool hasHidden(const Record& r){return (r.flags&REMIXAPI_RETAINED_HIDDEN)!=0;}
 static Catalog::Delta commit(Catalog& c){auto d=c.prepare();c.acknowledge();return d;}
+static void sectorDefer() {
+  Catalog c;
+  Record g[]={record(11),record(12)};
+  const auto transform=g[0].transform;
+  auto reserve=[&](uint64_t scan) {return c.deferVisibleGroups(10,1,2,scan,transform,0,0);};
+  auto finish=[&](uint64_t scan) {auto d=c.prepare(true,scan,true);c.acknowledge();return d;};
+  c.startSession(true);
+  CHECK(!reserve(1));
+  c.begin();CHECK(c.observeGroups(10,1,g,2,true) && !reserve(1));finish(1);
+  Catalog::DeferMismatch mismatch;
+  CHECK(!c.deferVisibleGroups<true>(10,1,2,2,transform,5,0,&mismatch));
+  CHECK(!std::strcmp(mismatch.reason,"wet") && mismatch.stored==0 && mismatch.input==5);
+  CHECK(!c.deferVisibleGroups<true>(42,1,2,2,transform,0,0,&mismatch) && !std::strcmp(mismatch.reason,"no_entity"));
+  // The native world scan can precede or follow renderScene.before.
+  CHECK(reserve(2));c.begin();auto d=finish(2);
+  CHECK(d.hides.empty() && d.shows.empty() && d.upserts.empty() && d.removals.empty());
+  CHECK(c.visibilityStats().sectorKept==1);
+  c.begin();CHECK(c.touchGroups(10,1,2,transform,0,0,0));finish(2);CHECK(!reserve(3));
+  c.begin();CHECK(c.touchGroups(10,1,2,transform,0,0,0,true));finish(2);
+  c.begin();CHECK(reserve(3));d=finish(3);CHECK(d.hides.empty() && c.visibilityStats().sectorKept==2);
+  c.begin();CHECK(reserve(4));d=c.prepare(true,4);c.acknowledge();
+  CHECK(d.hides.empty() && c.visibilityStats().sectorKept==2); // production keeps visibility with tracing off
+  c.begin();d=finish(4);CHECK(d.hides.size()==2 && !reserve(5)); // hidden never resurrects
+  c.begin();CHECK(c.observeGroups(10,1,g,2,true));d=finish(5);CHECK(d.shows.size()==2);
+  CHECK(reserve(6));c.begin();d=finish(7);CHECK(d.hides.size()==2); // abandoned native frame
+  c.begin();CHECK(c.observeGroups(10,1,g,2,true));finish(8);
+  CHECK(reserve(9));c.begin();d=finish(0);CHECK(d.hides.size()==2); // indoor / inactive
+  c.begin();CHECK(c.observeGroups(10,1,g,2,true));finish(10);
+  CHECK(!c.deferVisibleGroups(10,2,2,11,transform,0,0));
+  CHECK(!c.deferVisibleGroups(10,1,1,11,transform,0,0));
+  CHECK(!c.deferVisibleGroups(10,1,2,11,transform,1,0));
+  CHECK(!c.deferVisibleGroups(10,1,2,11,transform,0,1));
+  auto moved=transform;moved.matrix[1][3]=0.5f;
+  CHECK(!c.deferVisibleGroups(10,1,2,11,moved,0,0));
+  c.begin();CHECK(c.touchGroups(10,1,2,moved,0,0,0,true));
+  CHECK(!c.deferVisibleGroups(10,1,2,11,moved,0,0));finish(11); // dirty record
+  c.begin();CHECK(c.observeGroups(10,1,g,2,true));finish(12);
+  CHECK(reserve(13));c.forgetMesh(12);CHECK(!reserve(13));c.begin();
+  d=finish(13);CHECK(d.removals.size()==2 && !reserve(14));
+  c.begin();CHECK(c.observeGroups(10,1,g,2,true));finish(14);CHECK(reserve(15));
+  c.startSession(true);c.begin();d=finish(15);CHECK(!reserve(16) && d.upserts.empty());
+  g[1].flags=REMIXAPI_RETAINED_ORDERED;
+  c.begin();CHECK(c.observeGroups(10,1,g,2,true));finish(16);CHECK(!reserve(17));
+  g[1].flags=0;c.startSession(false);c.begin();CHECK(c.observeGroups(10,1,g,2,true));
+  finish(17);CHECK(!reserve(18));c.begin();CHECK(finish(18).removals.size()==2);
+}
 static void lifecycle() {
   Catalog c;c.startSession(true);Record group[]={record(11),record(12)};
   c.begin();CHECK(c.observeGroups(10,1,group,2));auto d=commit(c);CHECK(d.upserts.size()==2);
@@ -220,5 +266,5 @@ static void compactSubmission() {
   c.startSession(false);c.begin();CHECK(c.observeGroups(10,1,group,8));commit(c);
   c.begin();auto v2=c.prepare(true);CHECK(v2.removals.size()==8 && v2.shows.empty() && v2.hides.empty());
 }
-int main(){negotiation();compactNegotiation();lifecycle();completeGroups();pressureAndFailures();compactSubmission();
+int main(){negotiation();compactNegotiation();lifecycle();completeGroups();pressureAndFailures();compactSubmission();sectorDefer();
   visibleScene(false);visibleScene(true);std::printf("PASS %u retained visibility checks\n",checks);}

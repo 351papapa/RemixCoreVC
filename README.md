@@ -26,6 +26,8 @@ The in-game ImGui panel has pages for scene lighting, coronas and light sources,
 
 The plugin manages and extends city lights, streetlights, traffic lights, vehicle lights, coronas, spotlights, stadium lights, and window lighting. Settings cover intensity, radius, color, spot shaping, volumetric lighting, visible light sources, signs, and vehicle lights. Light culling and ray-traced occlusion help control rendering cost. The Scene Lights, Coronas and Light Sources, and Vehicles and Lights pages provide the related controls.
 
+Native sphere lights and distant traffic lights can reuse a visible light handle when their position, color or radius changes. The plugin checks for bridge support and preserves the first draw of each lighting pass. Set `UpdateVisibleSpheres=0` in `[RTXLights.Lights]` to use the original submission path.
+
 The lighthouse spotlight follows the rotation of the original `od_lightbeam` model (ID 3101). With a Runtime that supports its local volumetric beam, the default reach is 450 m and `VolumetricScale` defaults to 192. Set `ConeHalfAngle` under `[RTXLights.Lighthouse]` in `RemixCore.ini` to adjust its width. The default half-angle is 6°, giving a 12° full cone. The plugin hides the original beam mesh on frames where it successfully submits the RTX spotlight. The native corona and IDE and DAT files are preserved.
 
 ### Vehicles
@@ -69,6 +71,8 @@ WorldMesh submits world buildings and skinned meshes to Remix. It supports nativ
 ### View frustum, LOD, and streaming
 
 This module extends visibility in front of, behind, and to the sides of the camera. It preserves paired building LODs and restores distant models and cutscene assets. It supports a wider frustum, inner-ring streaming, asynchronous requests, native occlusion bypass, ray-traced building occlusion, off-screen character animation, 360-degree water, and distance rings. The settings panel provides a master switch and individual controls.
+
+With `StaticSectorTrickle=8` (the default) in `[GTAVC_NoCull_MVL.Culling]`, the supplemental outdoor scan refreshes one of eight groups each frame. An offscreen static object qualifies once it has been submitted on consecutive frames and WorldMesh confirms that all its opaque groups can stay visible at the same transform. For eligible native objects in the player's reflection radius, the game can reuse a verified visibility result and still draws the object every frame. Set `NativeSectorVisibilityReuse=0` to disable this shortcut. Visible objects and interiors use the regular scan. Set `StaticSectorTrickle=0` and restart the game to restore the full supplemental scan outdoors.
 
 ### DFF Capture
 

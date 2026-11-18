@@ -22,6 +22,10 @@
 #include <float.h>
 #include <algorithm>
 #include "ConfigIni.h"
+#include "OffscreenSectorFeed.h"
+#ifdef REMIXCORE_EMBEDDED
+#include "WorldMeshModule.h"
+#endif
 
 static HANDLE logFile = INVALID_HANDLE_VALUE;
 static float radiusSq = 300.0f * 300.0f, scanRadius = 300.0f;
@@ -698,12 +702,33 @@ static void diagnoseLodCandidate(void* ent, int verdict, int rawVerdict, float d
     logText(b);
 }
 
+namespace nativereuse {
+// Armed synchronously for exactly one single-node supplemental ScanSectorList.
+static thread_local sectorfeed::NativeScope scope;
+static void scan(void* lists, sectorfeed::NativeContext* request) {
+    const auto native = (void(__cdecl*)(void*))0x4C7740;
+    if (!scope.enter(request)) {
+        if (!scope.active) {
+            native(lists);
+        } else {
+            ++scope.suspended;
+            __try { native(lists); }
+            __finally { --scope.suspended; }
+        }
+        return;
+    }
+    __try { native(lists); }
+    __finally { scope.leave(request); }
+}
+}
 static int __cdecl setupWrapper(void* ent) {
     if(!masterEnabled)return ringNativeNormal(ent);
     // Respect VegetationIPL's world-distance and density visibility before recovery.
     if (ringMarkedVegetationEntity(ent) && !(static_cast<unsigned char*>(ent)[0x52] & 4)) return 0;
     // Preserve native model distances and the HD-to-LOD transition.
-    int v = ringSetupNormal(ent);
+    auto* request = nativereuse::scope.consume(ent);
+    int v = request && request->reuse ? 1 : ringSetupNormal(ent);
+    if (request) request->observed = v;
     // BuildingOcclusion is fail-open and filters to static buildings/dummies.
     // Normal HD entities are never distance/occlusion-gated here.
     if (v == 1 && *(unsigned*)0xA0D1E4 >= visibleBudget) { ++budgetDenied; v=0; }
@@ -859,6 +884,231 @@ static int sectorIndex(float f) {
     if (f > 79) return 79;
     return (int)f;
 }
+namespace sectorfeed {
+static unsigned groups = groupCount;
+static HANDLE statsFile = INVALID_HANDLE_VALUE;
+static bool statsEnabled, scheduling;
+static NativeMode nativeMode;
+static bool disableNativeReuse;
+static unsigned frame, generation, phase;
+static History history[8192];
+struct Stats {
+    unsigned frames, phaseMask, indoor, exterior, eligible, deferred, onscreen, bypass, warm;
+    unsigned nativeCalls, nativeAccepted, retainedBypass, resets;
+    unsigned nativeShadow, nativeReused, rawMismatch, listMismatch, stateMismatch;
+    unsigned feeds[groupCount], accepted[groupCount];
+};
+static Stats stats{};
+
+static void writeStats(const char* line) {
+    if (statsFile != INVALID_HANDLE_VALUE) {
+        DWORD written;
+        WriteFile(statsFile, line, (DWORD)strlen(line), &written, nullptr);
+    }
+}
+static void configure(const char* ini) {
+    int requested = nocull_ini::readIntA("Culling", "StaticSectorTrickle", 8, ini);
+    int trace = nocull_ini::readIntA("Culling", "SectorFeedDiagnostics", 0, ini);
+    char value[16]{};
+    if (GetEnvironmentVariableA("VC_SECTOR_FEED_GROUPS", value, sizeof(value)) == 1)
+        requested = *value == '8' ? 8 : 0;
+    if (GetEnvironmentVariableA("VC_SECTOR_FEED_STATS", value, sizeof(value)) == 1)
+        trace = *value == '1';
+    groups = requested == 8 ? groupCount : 0;
+    const bool nativeEnabled = nocull_ini::readIntA("Culling", "NativeSectorVisibilityReuse", 1, ini) != 0;
+    const char nativeOverride = GetEnvironmentVariableA("VC_SECTOR_NATIVE_REUSE", value, sizeof(value)) == 1 ? *value : 0;
+    nativeMode = nativeModeFor(groups, nativeEnabled, nativeOverride);
+    if (trace)
+        statsFile = CreateFileA(GameLogPath("SectorFeed.log"), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                                CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    statsEnabled = statsFile != INVALID_HANDLE_VALUE;
+    char line[100];
+    sprintf_s(line, "[SectorFeed] configured groups=%u diagnostics=%u retainedCatalogOnly=1 nativeReuse=%u\r\n", groups, unsigned(statsEnabled), unsigned(nativeMode));
+    logText(line);
+    writeStats(line);
+}
+static void report(int area) {
+    if (!stats.frames) return;
+    char b[560];
+    sprintf_s(b, "[SectorFeed] frame=%u frames=%u area=%d groups=%u phaseMask=0x%02X interior=%u outdoor=%u eligible=%u deferred=%u onscreen=%u bypass=%u warm=%u nativeCalls=%u nativeAccepted=%u retainedBypass=%u resets=%u feeds=%u,%u,%u,%u,%u,%u,%u,%u accepted=%u,%u,%u,%u,%u,%u,%u,%u\r\n",
+        frame, stats.frames, area, groups, stats.phaseMask, stats.indoor, stats.exterior, stats.eligible,
+        stats.deferred, stats.onscreen, stats.bypass, stats.warm, stats.nativeCalls, stats.nativeAccepted, stats.retainedBypass, stats.resets,
+        stats.feeds[0],stats.feeds[1],stats.feeds[2],stats.feeds[3],stats.feeds[4],stats.feeds[5],stats.feeds[6],stats.feeds[7],
+        stats.accepted[0],stats.accepted[1],stats.accepted[2],stats.accepted[3],stats.accepted[4],stats.accepted[5],stats.accepted[6],stats.accepted[7]);
+    writeStats(b);
+    if (nativeMode != NativeMode::Off) {
+        sprintf_s(b, "[NativeSectorReuse] frame=%u area=%d mode=%u shadow=%u reused=%u rawMismatch=%u listMismatch=%u stateMismatch=%u disabled=%u\r\n",
+            frame, area, unsigned(nativeMode), stats.nativeShadow, stats.nativeReused, stats.rawMismatch,
+            stats.listMismatch, stats.stateMismatch, unsigned(disableNativeReuse));
+        writeStats(b);
+    }
+    stats = {};
+}
+static void beginScan() {
+    if (!groups && !statsEnabled) return;
+    const int area = *(const int*)0x978810;
+    const bool cutscene = *(const unsigned char*)0xA10B63 != 0;
+    const float* camera = (const float*)0x7E46B8;
+    static unsigned lastFrame;
+    static int lastArea;
+    static bool lastCutscene, initialized;
+    static float previous[3], prevForward[3], prevFov;
+    frame = CTimer::m_FrameCounter;
+    if (statsEnabled && (stats.frames >= 120 || (initialized && lastArea != area))) report(lastArea);
+    const float dx = camera[0] - previous[0], dy = camera[1] - previous[1], dz = camera[2] - previous[2];
+    const float* forward = (const float*)0x7E4698; // CCamera's world matrix forward axis
+    const float fov = *(const float*)0x696658;
+    const float dot = forward[0]*prevForward[0] + forward[1]*prevForward[1] + forward[2]*prevForward[2];
+    if (!initialized || frame - lastFrame > 1u || area != lastArea || cutscene != lastCutscene ||
+        dx*dx + dy*dy + dz*dz > 2500.0f || dot < 0.7071f || fabsf(fov - prevFov) > 12.0f) {
+        ++generation;
+        if (statsEnabled) ++stats.resets;
+    }
+    std::memcpy(previous, camera, sizeof(previous));
+    std::memcpy(prevForward, forward, sizeof(prevForward));
+    prevFov = fov;
+    lastFrame = frame;
+    lastArea = area;
+    lastCutscene = cutscene;
+    initialized = true;
+    phase = frame % groupCount;
+    scheduling = groups && !area && !cutscene;
+    if (statsEnabled) {
+        ++stats.frames;
+        if (area) ++stats.indoor; else ++stats.exterior;
+        if (scheduling) stats.phaseMask |= 1u << phase;
+    }
+}
+static unsigned char* staticModel(void* entity) {
+    auto* e = (unsigned char*)entity;
+    const unsigned type = e[0x50] & 7;
+    if ((type != 1 && type != 5) || !(e[0x52] & 4) || (e[0x52] & 0xD0) ||
+        (e[0x53] & 0x81) || (e[0x54] & 0xD0) || (e[0x55] & 0x68) ||
+        (e[0x5F] != 0 && e[0x5F] != 13)) return nullptr;
+    auto* rw = *(RwObject**)(e + 0x4C);
+    if (!rw || rw->type != rpATOMIC || !reinterpret_cast<RpAtomic*>(rw)->geometry) return nullptr;
+    unsigned id = *(const unsigned short*)(e + 0x5C);
+    auto** models = *(unsigned char***)0x40B824;
+    const int count = *(const int*)0x40B818;
+    if (!models || count <= 0 || count > 65536 || id >= unsigned(count)) return nullptr;
+    auto* mi = models[id];
+    // Only fully resident single-atomic static models without time switches,
+    // pre-render effects, damaged variants, special alpha passes or glass.
+    if (!mi || mi[0x19] != 1 || mi[0x1A] || !*(void**)(mi + 0x1C) ||
+        mi[0x40] != 1 || mi[0x41] != 255 ||
+        (*(const unsigned short*)(mi + 0x42) & 0x64D8) || ringVegetationModel(mi)) return nullptr;
+    return mi;
+}
+// Null history means immediate native submission. A deferred entry never
+// writes the game's scan code, preserving later independent native scans.
+static bool shouldDefer(void* entity, History*& track, unsigned& groupIndex) {
+    if (!scheduling || !staticModel(entity)) {
+        if (statsEnabled) ++stats.bypass;
+        return false;
+    }
+    if (((bool(__thiscall*)(void*))originalSimple)(entity)) {
+        if (statsEnabled) ++stats.onscreen;
+        return false;
+    }
+    auto* e = (unsigned char*)entity;
+    const float* p = (float*)(e + 0x34);
+    if (!_finite(p[0]) || !_finite(p[1]) || !_finite(p[2])) return false;
+    const float scale = *(const float*)0x690230;
+    groupIndex = group(sectorIndex(p[0]*scale + *(const float*)0x690234),
+                       sectorIndex(p[1]*scale + *(const float*)0x690238));
+    auto* rw = *(RpAtomic**)(e + 0x4C);
+    const uintptr_t key = reinterpret_cast<uintptr_t>(entity);
+    track = &history[((key >> 4) ^ (key >> 17)) % (sizeof(history)/sizeof(*history))];
+    track->visit(entity, rw, rw->geometry, *(const unsigned short*)(e + 0x5C),
+                 (const float*)(e + 4), generation, frame);
+    if (track->deferredScan == scanFrames && scanFrames) return true;
+    if (statsEnabled) ++stats.eligible;
+    if (!track->ready(frame)) {
+        if (statsEnabled) ++stats.warm;
+        return false;
+    }
+    if (groupIndex == phase) return false;
+#ifdef REMIXCORE_EMBEDDED
+    if (!worldmesh::DeferOutdoorStatic(static_cast<CEntity*>(entity))) {
+        if (statsEnabled) ++stats.retainedBypass;
+        return false;
+    }
+#else
+    return false;
+#endif
+    track->deferredScan = scanFrames;
+    if (statsEnabled) ++stats.deferred;
+    return true;
+}
+struct NativeProbe {
+    NativeContext context{};
+    unsigned char* modelInfo{};
+    unsigned modelFlags{}, entityFlags{};
+};
+static bool prepareNativeProbe(void* entity, History& track, unsigned groupIndex, bool playerCircle, NativeProbe& probe) {
+    if (disableNativeReuse || nativereuse::scope.active || !playerCircle || !rendererInstalled ||
+        nativeFrontDepth || scanFrames <= kLodStartupFrames || !track.ready(frame)) return false;
+    // The caller already required current exterior area, an unchanged stable simple
+    // entity, its original camera sphere to be offscreen and this node to be inside
+    // the player reflection circle. In that circle the installed wrappers explicitly
+    // accept visibility and bypass occlusion. Leave other NoCull modes untouched.
+    auto* e = static_cast<unsigned char*>(entity);
+    auto* mi = (*(unsigned char***)0x40B824)[track.model];
+    auto* rw = *(RpAtomic**)(e + 0x4C);
+    auto* primary = *(RpAtomic**)(mi + 0x28);
+    const unsigned flags = *(unsigned short*)(mi + 0x42);
+    if ((flags & 3) || (e[0x55] & 0x10) || !primary || !primary->geometry ||
+        primary->geometry != rw->geometry || rw->geometry->numMorphTargets != 1) return false;
+    // Unlike the full ring path, never depend on a temporary LOD distance
+    // extension. A single resident, undamaged atomic must win native selection.
+    const float multiplier = *(const float*)0x7E4778;
+    const float lod = *(const float*)(mi + 0x34) * multiplier;
+    const float stockThreshold = *(const float*)0x69022C;
+    const float limit = (std::min)(lod, stockThreshold) - 2.0f;
+    const auto* p = reinterpret_cast<const float*>(e + 0x34);
+    const auto* camera = reinterpret_cast<const float*>(0x975398);
+    const float dx=p[0]-camera[0], dy=p[1]-camera[1], dz=p[2]-camera[2];
+    const float distanceSq=dx*dx+dy*dy+dz*dz;
+    if (!_finite(lod) || !_finite(stockThreshold) || multiplier <= 0.0001f ||
+        limit <= 0 || !(distanceSq < limit * limit)) return false;
+    probe.modelInfo = mi;
+    probe.modelFlags = *(const unsigned short*)(mi + 0x42);
+    std::memcpy(&probe.entityFlags, e + 0x52, sizeof(probe.entityFlags));
+    probe.context.candidate = entity;
+    probe.context.reuse = track.native.allows(nativeMode, frame, groupIndex, phase);
+    return true;
+}
+static void finishNativeProbe(void* entity, History& track, unsigned before, const NativeProbe& probe) {
+    const bool reused = probe.context.reuse;
+    auto* e = static_cast<unsigned char*>(entity);
+    const bool rawOk = probe.context.consumed && probe.context.observed == 1;
+    const bool listOk = registeredOnce(before, *(const unsigned*)0xA0D1E4,
+                                       *(const unsigned short*)(e + 0x58), *(const unsigned short*)0xA1098E);
+    unsigned nowFlags;
+    std::memcpy(&nowFlags, e + 0x52, sizeof(nowFlags));
+    // ScanSectorList clears bOffscreen before calling SetupEntityVisibility.
+    const bool stateOk = track.entity == entity && track.epoch == generation &&
+                         nativeFlagsMatch(probe.entityFlags, nowFlags) &&
+                         probe.modelInfo[0x41] == 255 &&
+                         *(unsigned short*)(probe.modelInfo+0x42) == probe.modelFlags &&
+                         *(void**)(e + 0x4C) == track.atomic &&
+                         (*(RpAtomic**)(e + 0x4C))->geometry == track.geometry;
+    if (statsEnabled) {
+        if (reused) ++stats.nativeReused; else ++stats.nativeShadow;
+        if (!rawOk) ++stats.rawMismatch;
+        if (!listOk) ++stats.listMismatch;
+        if (!stateOk) ++stats.stateMismatch;
+    }
+    if (!rawOk || !listOk || !stateOk) {
+        disableNativeReuse = true;
+        const char* message = "[NativeSectorReuse] prediction mismatch; further native reuse disabled\r\n";
+        logText(message);
+        writeStats(message);
+    } else if (!reused) {
+        track.native.confirm(frame);
+    }
+}
+}
 static bool scanOneSector(int sx, int sy, unsigned short code, bool playerCircle, float x, float y) {
     void*** sector = (void***)(0x792D30 + 40 * (sy * 80 + sx));
     for (int list=0;list<10;++list) {
@@ -873,9 +1123,30 @@ static bool scanOneSector(int sx, int sy, unsigned short code, bool playerCircle
                 if(cappedFrames++==0)logText("Supplemental scan reached 1900 visible entities; stopped.\r\n");
                 return false;
             }
+            sectorfeed::History* track = nullptr;
+            unsigned groupIndex = 0;
+            if ((sectorfeed::scheduling || sectorfeed::statsEnabled) &&
+                sectorfeed::shouldDefer(ent, track, groupIndex)) continue;
+            sectorfeed::NativeProbe nativeProbe;
+            const bool predicted = track && sectorfeed::nativeMode != sectorfeed::NativeMode::Off &&
+                sectorfeed::prepareNativeProbe(ent, *track, groupIndex, playerCircle, nativeProbe);
+            const unsigned before = track || sectorfeed::statsEnabled ? *(const unsigned*)0xA0D1E4 : 0;
             void* oneNode[3]={ent,NULL,NULL}; void* lists[10]={};
             lists[list]=oneNode;
-            ((void(__cdecl*)(void*))0x4C7740)(lists);
+            nativereuse::scan(lists, predicted ? &nativeProbe.context : nullptr);
+            if (predicted) sectorfeed::finishNativeProbe(ent, *track, before, nativeProbe);
+            if (sectorfeed::statsEnabled) {
+                ++sectorfeed::stats.nativeCalls;
+                if (*(const unsigned*)0xA0D1E4 > before) ++sectorfeed::stats.nativeAccepted;
+            }
+            if (track) {
+                const bool accepted = *(const unsigned*)0xA0D1E4 > before;
+                track->record(sectorfeed::frame, accepted);
+                if (sectorfeed::statsEnabled) {
+                    ++sectorfeed::stats.feeds[groupIndex];
+                    if (accepted) ++sectorfeed::stats.accepted[groupIndex];
+                }
+            }
         }
     }
     return true;
@@ -890,6 +1161,7 @@ static void __cdecl scanExtra() {
         return;
     }
     // Reuse the CURRENT scan code: entities already processed stay processed.
+    sectorfeed::beginScan();
     float x = *(float*)0x7E46B8, y = *(float*)0x7E46BC;
     float playerX,playerY;
     const bool playerCircle=collectPlayerCircle(playerX,playerY);
@@ -1302,6 +1574,7 @@ static void installRuntime(HMODULE module) {
     nearScanRadius=readRadius(ini,"NearScanRadius",350.0f);
     airborneTrimSupplemental=nocull_ini::readIntA("Culling","AirborneTrimSupplemental",0,ini)!=0;
     extraScan=nocull_ini::readIntA("Culling","ExtraSectorScan",1,ini)!=0;
+    sectorfeed::configure(ini);
     skipOcclusion=nocull_ini::readIntA("Culling","DisableOcclusionInRadius",1,ini)!=0;
     diagnostics=nocull_ini::readIntA("Culling","Diagnostics",1,ini)!=0;
     offscreenPedAnimation=nocull_ini::readIntA("Culling","AnimateOffscreenPeds",1,ini)!=0;

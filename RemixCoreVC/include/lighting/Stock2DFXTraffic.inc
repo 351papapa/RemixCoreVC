@@ -125,6 +125,7 @@ static void Submit(HMODULE module) {
     Context ctx{{cam.x,cam.y,cam.z},Sat(snapshot.accumulator*30.f),snapshot.farClip,
         std::isfinite(fov)&&fov>0&&fov<70?std::tan(fov*.00872664626f)/.700207538f:1.f,
         snapshot.groundOffset,snapshot.radius,(std::max)(1.f-daylight,Sat(snapshot.fog)*.8f),uint32_t(CTimer::m_snTimeInMilliseconds)};
+    bool passHasSphereDraw = false;
     unsigned emitted=0;
     for(const Car& car:cars) {
         if(car.boat && (!snapshot.maritime || !snapshot.boats3D))continue;
@@ -139,9 +140,9 @@ static void Submit(HMODULE module) {
             float alpha=float(uint8_t(l.rgba>>24))/255.f;
             float scale=kCoronaRadianceScale*alpha/255.f;
             LightSourceScope sourceScope("3_PROJECT2DFX", "stock_readonly_traffic", l.id);
-            SubmitCityLight(0x5452414600000000ULL|l.id,l.position.x,l.position.y,l.position.z,
+            SubmitTrafficSphere(passHasSphereDraw, 0x5452414600000000ULL|l.id,l.position.x,l.position.y,l.position.z,
                 uint8_t(l.rgba)*scale,uint8_t(l.rgba>>8)*scale,uint8_t(l.rgba>>16)*scale,
-                (std::max)(kCoronaRadiusMin,l.size*kCoronaRadiusScale),g_corona2DFXVolumetric,true);
+                (std::max)(kCoronaRadiusMin,l.size*kCoronaRadiusScale),g_corona2DFXVolumetric);
             // CoronaBoard: the distance gate and de-duplication live in PushLampAt
             // (see CoronaBoard.h). Pushed right after the light is emitted, so a
             // board can only exist where a light does.

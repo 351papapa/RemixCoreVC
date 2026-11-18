@@ -9,6 +9,8 @@ void SubmitAll();
 // Public wrappers used by the city-lights module (static EmitLight path).
 void SubmitCityLight(uint64_t hash, float px, float py, float pz,
     float r, float g, float b, float radius, float volumetricScale, bool moving = false);
+void SubmitTrafficSphere(bool& passHasSphereDraw, uint64_t hash, float px, float py, float pz,
+    float cr, float cg, float cb, float radius, float volumetricScale);
 void SubmitCityDiskLight(uint64_t hash, float px, float py, float pz,
     float r, float g, float b, const DiskPreset& preset, float volumetricScale);
 const DiskPreset* FindDiskPresetPublic(uint8_t r, uint8_t g, uint8_t b);

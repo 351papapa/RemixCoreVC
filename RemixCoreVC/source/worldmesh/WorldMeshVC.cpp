@@ -296,6 +296,41 @@ class WorldMesh {
   std::map<GeometryVC*, Entry> entries;
   std::filesystem::path root, ini;
   uint64_t frame = 0, generation = 0, lastPoll = 0;
+  DWORD sceneThread=0;
+  uint64_t sceneScan=0, endedScan=0;
+  unsigned resetScanFrame=0;
+  bool sectorReset=false;
+  bool sectorDiagnostics=false;
+  uint64_t sectorKeptWindow=0;
+  unsigned sectorWindowFrames=0;
+  int sectorWindowArea=-1;
+  struct SectorCount { const char* reason=nullptr; unsigned count=0,examples=0; };
+  std::array<SectorCount,40> sectorRejects{};
+  bool sectorReject(const char* reason,uintptr_t entity,uint64_t stored=0,uint64_t input=0) {
+    for(auto& r:sectorRejects) {
+      if(r.reason && std::strcmp(r.reason,reason)!=0)continue;
+      r.reason=reason;++r.count;
+      if(r.examples<2) {
+        ++r.examples;
+        log("[SectorSample] pid="+std::to_string(GetCurrentProcessId())+" frame="+std::to_string(frame)+
+            " reason="+reason+" entity="+std::to_string(entity)+" stored="+std::to_string(stored)+" input="+std::to_string(input));
+      }
+      break;
+    }
+    return false;
+  }
+  void sectorReport() {
+    const auto area=*(const int*)0x978810;
+    if(sectorWindowFrames && (area!=sectorWindowArea || sectorWindowFrames>=120)) {
+      std::string report="[SectorRetained] pid="+std::to_string(GetCurrentProcessId())+" frame="+std::to_string(frame)+
+          " area="+std::to_string(sectorWindowArea)+" frames="+std::to_string(sectorWindowFrames)+
+          " kept="+std::to_string(sectorKeptWindow);
+      for(auto& r:sectorRejects)if(r.reason && r.count){report+=" "+std::string(r.reason)+"="+std::to_string(r.count);r.count=0;}
+      log(report);
+      sectorWindowFrames=0;sectorKeptWindow=0;
+    }
+    sectorWindowArea=area;++sectorWindowFrames;
+  }
   size_t bytes = 0, readyCaptureBytes=0;
   uint64_t captureInvalidations=0;
   int mode = 0, buildBudget = 2, builtThisFrame = 0, maxVertices = 32000;
@@ -309,6 +344,7 @@ class WorldMesh {
   vcgroup::StatePolicy groupPolicy;
   RpAtomicCallBackRender defaultCallback = nullptr;
   CEntity* activeEntity = nullptr;
+  CEntity* nonRoadPassEntity = nullptr;
   RpAtomicCallBackRender activeCallback = nullptr;
   static constexpr size_t memoryBudget = 256ull * 1024 * 1024;
   void log(const std::string& text) {
@@ -415,6 +451,7 @@ class WorldMesh {
   }
   void clear() {
     std::lock_guard<std::recursive_mutex> lock(mutex);
+    if(sceneThread){resetScanFrame=CTimer::m_FrameCounter;sectorReset=true;}
     const auto before=destroys;clearing=true;
     if(retainedReady)retained.Clear(++epoch);
     clearSkins();
@@ -678,6 +715,8 @@ class WorldMesh {
   }
   void begin() {
     std::lock_guard<std::recursive_mutex> lock(mutex);
+    sceneThread=GetCurrentThreadId();
+    sceneScan=uint64_t(CTimer::m_FrameCounter)+1;
     ++frame; retirePreviousFrame();builtThisFrame = 0; prewarmedThisFrame=0; cameraSubmitted=false; poll();
     for(auto& done:capture.PollCompleted()) {
       auto it=entries.find(reinterpret_cast<GeometryVC*>(done.geometry));
@@ -816,15 +855,23 @@ class WorldMesh {
   }
   void end() {
     std::lock_guard<std::recursive_mutex> lock(mutex);
+    if(sectorDiagnostics)sectorReport();
+    const bool allowSector=inScene && *(const int*)0x978810==0 &&
+        sceneScan==uint64_t(CTimer::m_FrameCounter)+1 && (!explicitCamera || cameraSubmitted);
+    endedScan=sceneScan;
     inScene=false;
     nativeSkinFrame=false;
     endPairedSkinScope();
     if(mode!=3 || !ready || !retainedReady || (retainedOpaqueStatics && catalog.size()==0))return;
     CpuTimer timer(cpuProfile?&commitTicks:nullptr);
     try {
-      auto delta=catalog.prepare(compactVisibility.BatchSetVisibility!=nullptr);
+      auto delta=catalog.prepare(compactVisibility.BatchSetVisibility!=nullptr,allowSector?sceneScan:0,sectorDiagnostics);
       if(!delta.submit(epoch,retained,compactVisibility))throw std::runtime_error("retained submission rejected");
+      const auto previousKept=sectorDiagnostics?catalog.visibilityStats().sectorKept:0;
       catalog.acknowledge();frameUpserts+=delta.upserts.size();retainedUpserts+=delta.upserts.size();retainedRemoves+=delta.removals.size();++retainedCommits;
+      if(sectorDiagnostics) {
+        sectorKeptWindow+=catalog.visibilityStats().sectorKept-previousKept;
+      }
       if(frame%120==0) {
         remixapi_RetainedStatus status{};
         const auto result=retained.GetStatus(&status);
@@ -1073,6 +1120,21 @@ class WorldMesh {
     return directAssets && directFirstVisible && mode==3 && retainedReady;
   }
   enum class DrawSite { Atomic, EarlyOpaque, StockOrderedBuilding };
+  static bool directGeometryChanged(const Entry& e,const GeometryVC* g) {
+    return e.direct && (e.directMesh!=g->mesh || !g->mesh || e.directMeshSerial!=g->mesh->serialNum ||
+        e.directFlags!=g->flags || e.directTriangles!=g->triangles || e.directColors!=g->colors ||
+        e.directUv!=g->uv[0] || g->locked);
+  }
+  static bool capturedGeometryChanged(const Entry& e,const GeometryVC* g,uint32_t cull) {
+    return e.captureGeneration && ((e.direct?!vcdirect::SameWinding(e.preCull,cull):e.preCull!=cull) ||
+        e.morph!=g->morph || e.vertices!=g->morph->verts || e.count!=g->verticesCount ||
+        e.materialArray!=g->materials.materials || e.materialCount!=g->materials.numMaterials);
+  }
+  static bool materialChanged(const MaterialStamp& s,const GeometryVC* g) {
+    return s.slot>=uint32_t(g->materials.numMaterials) || g->materials.materials[s.slot]!=s.material ||
+        s.material->pipeline || s.material->texture!=s.texture || color(s.material->color)!=s.rgba ||
+        (s.texture && (s.texture->raster!=s.raster || s.texture->filterAddressing!=s.addressing));
+  }
   bool draw(CEntity* entity,DrawSite site=DrawSite::Atomic,bool* orderedAttempt=nullptr) {
     const bool early=site!=DrawSite::Atomic;
     const bool stockOrdered=site==DrawSite::StockOrderedBuilding;
@@ -1123,15 +1185,10 @@ class WorldMesh {
     if(e.direct && ((entity->m_nType!=ENTITY_TYPE_BUILDING && entity->m_nType!=ENTITY_TYPE_DUMMY) ||
         !nativePipelineSupported()))return false;
     e.seen=frame;
-    if(e.direct && (e.directMesh!=g->mesh || !g->mesh || e.directMeshSerial!=g->mesh->serialNum ||
-        e.directFlags!=g->flags || e.directTriangles!=g->triangles ||
-        e.directColors!=g->colors || e.directUv!=g->uv[0] || g->locked)){if(early)return false;if(e.lastSubmittedFrame==frame){++deferredInvalidations;return false;}++captureInvalidations;release(e);}
-    if(e.captureGeneration && ((e.direct?!vcdirect::SameWinding(e.preCull,cull):e.preCull!=cull) || e.morph!=g->morph || e.vertices!=g->morph->verts || e.count!=g->verticesCount ||
-        e.materialArray!=g->materials.materials || e.materialCount!=g->materials.numMaterials)){if(early)return false;if(e.lastSubmittedFrame==frame){++deferredInvalidations;return false;}++captureInvalidations;release(e);}
+    if(directGeometryChanged(e,g)){if(early)return false;if(e.lastSubmittedFrame==frame){++deferredInvalidations;return false;}++captureInvalidations;release(e);}
+    if(capturedGeometryChanged(e,g,cull)){if(early)return false;if(e.lastSubmittedFrame==frame){++deferredInvalidations;return false;}++captureInvalidations;release(e);}
     for (auto& s:e.stamps) {
-      if (s.slot>=uint32_t(g->materials.numMaterials) || g->materials.materials[s.slot]!=s.material || s.material->pipeline ||
-          s.material->texture!=s.texture || color(s.material->color)!=s.rgba ||
-          (s.texture && (s.texture->raster!=s.raster || s.texture->filterAddressing!=s.addressing))) {if(early)return false;if(e.lastSubmittedFrame==frame){++deferredInvalidations;return false;}++captureInvalidations;release(e);break;}
+      if(materialChanged(s,g)){if(early)return false;if(e.lastSubmittedFrame==frame){++deferredInvalidations;return false;}++captureInvalidations;release(e);break;}
     }
     e.seen=frame;
     if(e.direct && e.directPrewarmed && !validatePrewarmTextures(e)) {
@@ -1200,6 +1257,7 @@ class WorldMesh {
     if(!submitCamera())return false;
     const uint32_t wetTag=getWetTag();
     if(mode==3) {
+      const bool stockBackfacePass=nonRoadPassEntity==entity && !needsOrder && e.direct && cull==D3DCULL_CW;
       const auto submitOrdered=[&] {
         if(orderedAttempt)*orderedAttempt=true;
         const auto groupCount=e.groups.size();
@@ -1210,7 +1268,7 @@ class WorldMesh {
         return true;
       };
       if(catalog.touchGroups(reinterpret_cast<uintptr_t>(entity),e.captureGeneration,e.groups.size(),
-          instance.transform,instance.categoryFlags,wetTag,e.direct?int(cull==D3DCULL_NONE):-1)) {
+          instance.transform,instance.categoryFlags,wetTag,e.direct?int(cull==D3DCULL_NONE):-1,stockBackfacePass)) {
         if(needsOrder && !submitOrdered()) {
           ++failures;return false;
         }
@@ -1248,7 +1306,7 @@ class WorldMesh {
         record.blend.isVertexColorBakedLighting=group.blend.isVertexColorBakedLighting;
         records[recordCount++]=record;
       }
-      if(!catalog.observeGroups(reinterpret_cast<uintptr_t>(entity),e.captureGeneration,records.data(),recordCount)) {
+      if(!catalog.observeGroups(reinterpret_cast<uintptr_t>(entity),e.captureGeneration,records.data(),recordCount,stockBackfacePass)) {
         ++failures;groupedFallbacks.hit(entity->m_nModelIndex,vcgroup::Failure::RetainedPublish);return false;
       }
       if(needsOrder && !submitOrdered()) {
@@ -1528,6 +1586,11 @@ class WorldMesh {
   }
   static void __cdecl earlyNonRoadHook(CEntity* entity) {
     auto& self=get();
+    struct Scope {
+      CEntity*& current;CEntity* previous;
+      ~Scope(){current=previous;}
+    } scope{self.nonRoadPassEntity,self.nonRoadPassEntity};
+    self.nonRoadPassEntity=entity;
     vcordered::dispatchNonRoad(entity,self.failedOrderedBuilding,self.orderedNativeFallback,
       [&](bool& packetAttempted){return self.tryEarly(entity,vcearly::Origin::NonRoad,false,&packetAttempted);},
       [&]{self.originalNonRoad(entity);});
@@ -1684,7 +1747,74 @@ class WorldMesh {
     installed=true; log("hooks installed; building vtable + atomic proxy preserves RemixCoreVC classification");
 #endif
   }
+  template<bool Trace>
+  bool checkOutdoorStatic(CEntity* entity) {
+    std::lock_guard<std::recursive_mutex> lock(mutex);
+    const auto gameFrame=CTimer::m_FrameCounter;
+    const auto scan=uint64_t(gameFrame)+1;
+    const auto id=reinterpret_cast<uintptr_t>(entity);
+    auto reject=[&](const char* reason,uintptr_t entityId,uint64_t stored=0,uint64_t input=0) {
+      if constexpr(Trace)return sectorReject(reason,entityId,stored,input);
+      return false;
+    };
+    const auto thread=GetCurrentThreadId();
+    if(thread!=sceneThread)return reject("thread",id,sceneThread,thread);
+    if(!entity || *(const int*)0x978810!=0)return reject("area",id);
+    if(endedScan==scan)return reject("timing",id,endedScan,scan);
+    if(sectorReset && unsigned(gameFrame-resetScanFrame)<8)return reject("reset",id,resetScanFrame,gameFrame);
+    sectorReset=false;
+    if(!installed || mode!=3 || !ready || !retainedReady || !catalog.visibilityEnabled() || !getWetTag ||
+        (retainedOpaqueStatics && !opaqueWorldRunning))return reject("mode",id,mode,
+          unsigned(ready)+2u*retainedReady+4u*catalog.visibilityEnabled()+8u*opaqueWorldRunning);
+    if(!catalog.size())return reject("empty_catalog",id);
+    auto* obj=entity->m_pRwObject;
+    if(!obj || RwObjectGetType(obj)!=rpATOMIC)return reject("rw_type",id);
+    auto* atomic=reinterpret_cast<RpAtomic*>(obj);
+    if(atomic->renderCallBack!=defaultCallback || atomic->pipeline)return reject("callback_pipeline",id);
+    auto* g=reinterpret_cast<GeometryVC*>(atomic->geometry);
+    const auto it=entries.find(g);
+    if(it==entries.end())return reject("no_geometry",id,0,entity->m_nModelIndex);
+    if(!g || g->locked || !g->morph)return reject("locked_morph",id);
+    auto& e=it->second;
+    if(e.retiring || !e.captureGeneration || e.groups.empty())return reject("geometry_unready",id,e.captureGeneration,e.groups.size());
+    if(e.needsOrder)return reject("ordered",id);
+    if(e.model!=entity->m_nModelIndex)return reject("model",id,e.model,entity->m_nModelIndex);
+    if(directGeometryChanged(e,g))return reject("direct_geometry",id);
+    // The stock opaque non-road pass establishes BACK before drawing its
+    // static atomics. The supplemental scan runs between render passes and
+    // commonly has NONE left over from the HUD. Require a matching real draw
+    // from that exact entity/pass and the winding of the uploaded mesh.
+    constexpr uint32_t cull=D3DCULL_CW;
+    if(!e.direct || e.preCull!=cull)return reject("cull",id,e.preCull,cull);
+    if(capturedGeometryChanged(e,g,cull))return reject("captured_geometry",id);
+    for(const auto& s:e.stamps)if(materialChanged(s,g))return reject("material",id,s.slot,entity->m_nModelIndex);
+    if(e.direct && (!nativePipelineSupported() || (e.directPrewarmed && !validatePrewarmTextures(e))))return reject("prewarm_pipeline",id);
+    auto* f=RpAtomicGetFrame(atomic);
+    if(!f)return reject("no_frame",id);
+    auto* m=RwFrameGetLTM(f);
+    remixapi_Transform transform{};
+    if(!m || !vcmesh::ToRemixTransform(&m->right.x,&m->up.x,&m->at.x,&m->pos.x,transform.matrix))return reject("matrix",id);
+    // The scan is outside the entity's ColorFix render window. Derive the same
+    // static-world tag without mutating render state or classifying another draw.
+    const auto current=getWetTag();
+    uint32_t wet=0;
+    if(current) {
+      const int index=entity->m_nModelIndex, count=*reinterpret_cast<const int*>(0x40B818);
+      const auto table=*reinterpret_cast<CBaseModelInfo***>(0x40B824);
+      if(!table || index<0 || index>=count || !table[index] || table[index]->m_nType!=MODEL_INFO_SIMPLE)return reject("wet_model",id);
+      wet=(2u<<24)|0x200u|(current&255u);
+      if(static_cast<CSimpleModelInfo*>(table[index])->m_nFlags.bIsRoad)wet|=0x100u;
+    }
+    if constexpr(!Trace)
+      return catalog.deferVisibleGroups(id,e.captureGeneration,e.groups.size(),scan,transform,wet,0);
+    vcmesh::RetainedCatalog::DeferMismatch failure;
+    if(catalog.deferVisibleGroups<true>(id,e.captureGeneration,e.groups.size(),scan,transform,wet,0,&failure))return true;
+    return reject(failure.reason,id,failure.stored,failure.input);
+  }
 public:
+  bool deferOutdoorStatic(CEntity* entity) {
+    return sectorDiagnostics?checkOutdoorStatic<true>(entity):checkOutdoorStatic<false>(entity);
+  }
   static WorldMesh& get(){static WorldMesh* self=new WorldMesh;return *self;}
   bool installModule() { install();return installed; }
   bool isInstalled() const { return installed; }
@@ -1692,6 +1822,10 @@ public:
     if(eventsRegistered)return;
     eventsRegistered=true;
     wchar_t exe[32768]{};GetModuleFileNameW(nullptr,exe,32768);root=std::filesystem::path(exe).parent_path();ini=vcconfig::path(root,L"WorldMeshVC.ini");
+    char sectorStats[2]{};
+    const auto envSize=GetEnvironmentVariableA("VC_SECTOR_FEED_STATS",sectorStats,sizeof(sectorStats));
+    sectorDiagnostics=envSize?envSize==1 && sectorStats[0]=='1':
+        GetPrivateProfileIntW(L"GTAVC_NoCull_MVL.Culling",L"SectorFeedDiagnostics",0,ini.c_str())==1;
     std::error_code ec;std::filesystem::create_directories(root/L"logs",ec);
     char attributesOption[2]{};
     const auto attributesLength=GetEnvironmentVariableA("RTX_VC_API_LEGACY_VERTEX_ATTRIBUTES_V2",attributesOption,sizeof(attributesOption));
@@ -1731,6 +1865,7 @@ namespace worldmesh {
 void registerEvents() { WorldMesh::get().setup(); }
 bool install() { registerEvents();return WorldMesh::get().installModule(); }
 bool isInstalled() { return WorldMesh::get().isInstalled(); }
+bool DeferOutdoorStatic(CEntity* entity) { return WorldMesh::get().deferOutdoorStatic(entity); }
 }
 #else
 BOOL WINAPI DllMain(HINSTANCE module,DWORD reason,LPVOID){if(reason==DLL_PROCESS_ATTACH)DisableThreadLibraryCalls(module);return TRUE;}

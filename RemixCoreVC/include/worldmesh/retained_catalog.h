@@ -15,7 +15,7 @@ class RetainedCatalog {
 public:
   struct ChangeStats { uint64_t missing=0, transform=0, category=0, wet=0; };
   struct VisibilityStats {
-    uint64_t hide=0, show=0, reuse=0, prune=0, evict=0;
+    uint64_t hide=0, show=0, reuse=0, prune=0, evict=0, sectorKept=0;
     uint64_t compactHides=0, compactShows=0, compactCalls=0;
   };
   static constexpr uint64_t VisibilityLifetime = 120;
@@ -32,16 +32,17 @@ private:
   struct Node {
     remixapi_RetainedInstance value{};
     remixapi_RetainedInstance sent{};
-    uint64_t seen = 0;
+    uint64_t seen = 0, deferredScan = 0;
     bool published = false;
     bool dirty = true;
+    bool stockBackfacePass = false;
     uint8_t persistentGroupSize = 0;
     bool invalidMesh = false, removeOnAck = false;
   };
   std::map<Key,Node> nodes;
   uint64_t serial = 0, frame = 0;
   std::vector<uint64_t> retired;
-  bool persistent = false, prepared = false;
+  bool persistent = false, prepared = false, hasDeferred = false;
   size_t recordBudget = VisibilityRecordBudget;
   VisibilityStats totals{}, next{};
   static bool opaqueUnordered(const remixapi_RetainedInstance& r) {
@@ -81,6 +82,55 @@ public:
   bool visibilityEnabled() const { return persistent; }
   const VisibilityStats& visibilityStats() const { return totals; }
   void begin() { ++frame; prepared = false; }
+  // An exterior scan may run before renderScene.before. Store its native
+  // frame token, never the entity pointer, for the matching scene to consume.
+  struct DeferMismatch { const char* reason=""; uint64_t stored=0,input=0; };
+  template<bool Trace=false>
+  bool deferVisibleGroups(uintptr_t entity,uint64_t generation,size_t count,uint64_t scan,
+      const remixapi_Transform& transform,uint32_t wetTag,int doubleSided,DeferMismatch* mismatch=nullptr) {
+    auto reject=[&](const char* reason,uint64_t stored=0,uint64_t input=0) {
+      if constexpr(Trace){if(mismatch)*mismatch={reason,stored,input};}
+      return false;
+    };
+    if(!persistent || !scan || !entity || !generation || !count || count>64)return reject("catalog_input");
+    auto first=nodes.find(Key{entity,generation,0});
+    if(first==nodes.end()) {
+      if constexpr(!Trace)return false;
+      const auto any=nodes.lower_bound(Key{entity,0,0});
+      if(any!=nodes.end() && any->first.entity==entity)return reject("generation",any->first.generation,generation);
+      return reject("no_entity",0,generation);
+    }
+    auto it=first;
+    for(size_t i=0;i<count;++i,++it) {
+      if(it==nodes.end() || it->first.entity!=entity || it->first.generation!=generation ||
+          it->first.group!=i)return reject("group_missing",i,count);
+      const auto& n=it->second;
+      if(n.invalidMesh || n.removeOnAck)return reject("invalid");
+      if(!n.published || n.dirty)return reject("unpublished_dirty",n.published,n.dirty);
+      if(n.sent.flags)return reject("hidden_ordered",n.sent.flags);
+      if(frame-n.seen>1)return reject("unseen",n.seen,frame);
+      if(n.persistentGroupSize!=count)return reject("group_ineligible",n.persistentGroupSize,count);
+      if(n.sent.categoryFlags)return reject("category",n.sent.categoryFlags);
+      if(!n.stockBackfacePass)return reject("unknown_pass");
+      if(n.sent.wetTag!=wetTag)return reject("wet",n.sent.wetTag,wetTag);
+      if(doubleSided>=0 && n.sent.doubleSided!=uint32_t(doubleSided))return reject("double_sided",n.sent.doubleSided,doubleSided);
+      if(std::memcmp(&n.sent.transform,&transform,sizeof(transform))) {
+        if constexpr(Trace) {
+          const auto& old=n.sent.transform.matrix;
+          const auto& now=transform.matrix;
+          for(size_t axis=0;axis<3;++axis)for(size_t col=0;col<4;++col) {
+            uint32_t a,b;std::memcpy(&a,&old[axis][col],sizeof(a));std::memcpy(&b,&now[axis][col],sizeof(b));
+            if(a!=b)return reject("transform_bits",a,b);
+          }
+        }
+        return reject("transform_bits");
+      }
+    }
+    if(it!=nodes.end() && it->first.entity==entity && it->first.generation==generation)return reject("group_tail");
+    for(size_t i=0;i<count;++i,++first)first->second.deferredScan=scan;
+    hasDeferred=true;
+    return true;
+  }
   void observe(uintptr_t key,remixapi_RetainedInstance value) {
     auto& node=nodes[Key{key,0,0}];
     if(!node.value.id)node.value.id=++serial;
@@ -95,7 +145,7 @@ public:
     return observeGroups(entity,generation,records.data(),records.size());
   }
   bool observeGroups(uintptr_t entity,uint64_t generation,
-      const remixapi_RetainedInstance* records,size_t count) {
+      const remixapi_RetainedInstance* records,size_t count,bool stockBackfacePass=false) {
     if(!entity || !generation || !records || !count || count>64)return false;
     bool eligible = persistent;
     for(size_t i=0;i<count;++i) {
@@ -120,6 +170,7 @@ public:
     }
     for(size_t i=0;i<count;++i) {
       auto& node=*prepared[i];
+      node.stockBackfacePass=stockBackfacePass;
       node.persistentGroupSize=eligible?uint8_t(count):0;
       if(!node.value.id)node.value.id=++serial;
       const auto id=node.value.id;
@@ -139,7 +190,8 @@ public:
   // Geometry generation owns the immutable mesh/blend/picking fields. Validate
   // every group before updating the mutable state of an atomic.
   bool touchGroups(uintptr_t entity,uint64_t generation,size_t count,
-      const remixapi_Transform& transform,uint32_t categoryFlags,uint32_t wetTag,int doubleSided=-1) {
+      const remixapi_Transform& transform,uint32_t categoryFlags,uint32_t wetTag,int doubleSided=-1,
+      bool stockBackfacePass=false) {
     if(!entity || !generation || !count || count>64)return false;
     auto first=nodes.find(Key{entity,generation,0});
     auto it=first;
@@ -151,6 +203,7 @@ public:
     unsigned reason=0;
     for(size_t i=0;i<count;++i,++first) {
       auto& node=first->second;
+      node.stockBackfacePass=stockBackfacePass;
       auto& value=node.value;
       const bool moved=std::memcmp(&value.transform,&transform,sizeof(transform))!=0;
       const bool category=value.categoryFlags!=categoryFlags;
@@ -216,8 +269,8 @@ public:
       } else ++it;
     }
   }
-  Delta prepare(bool compactVisibility=false) {
-    if(persistent)return prepareVisibility(compactVisibility);
+  Delta prepare(bool compactVisibility=false,uint64_t outdoorScan=0,bool countSector=false) {
+    if(persistent)return prepareVisibility(compactVisibility,outdoorScan,countSector);
     Delta result;
     for(auto it=nodes.begin();it!=nodes.end();) {
       auto& node=it->second;
@@ -248,6 +301,7 @@ public:
       }
       totals.hide+=next.hide;totals.show+=next.show;totals.reuse+=next.reuse;
       totals.prune+=next.prune;totals.evict+=next.evict;
+      if(next.sectorKept)totals.sectorKept+=next.sectorKept;
       totals.compactHides+=next.compactHides;totals.compactShows+=next.compactShows;
       totals.compactCalls+=next.compactCalls;
       prepared=false;return;
@@ -265,18 +319,26 @@ public:
     for(auto& pair:nodes)pair.second.published=false;
     retired.clear();
   }
-  void clear() { prepared=false;nodes.clear();retired.clear(); }
+  void clear() { prepared=false;hasDeferred=false;nodes.clear();retired.clear(); }
   const ChangeStats& changes() const { return changeStats; }
   size_t size() const { return nodes.size(); }
 private:
-  Delta prepareVisibility(bool compactVisibility) {
+  Delta prepareVisibility(bool compactVisibility,uint64_t outdoorScan,bool countSector) {
     Delta result;
     prepared=false;next={};
     using Iterator=decltype(nodes)::iterator;
     std::vector<Iterator> candidates;
     size_t remaining=nodes.size();
     const bool pressure=remaining>recordBudget;
-    auto markExpired=[&](Node& n) {
+    auto markExpired=[&](const Key& key,Node& n) {
+      if(hasDeferred && n.deferredScan) {
+        if(n.deferredScan==outdoorScan && !n.invalidMesh && n.published && !n.dirty &&
+            !(n.sent.flags&REMIXAPI_RETAINED_HIDDEN)) {
+          if(countSector && key.group==0 && n.seen!=frame)++next.sectorKept;
+          n.seen=frame;
+        }
+        n.deferredScan=0;
+      }
       const bool missing=n.seen!=frame;
       const bool expired=frame-n.seen>=VisibilityLifetime;
       n.removeOnAck=n.invalidMesh || (missing && (!n.published || !n.persistentGroupSize || expired));
@@ -285,7 +347,7 @@ private:
     if(pressure) {
       for(auto it=nodes.begin();it!=nodes.end();++it) {
         auto& n=it->second;
-        markExpired(n);
+        markExpired(it->first,n);
         if(n.removeOnAck)--remaining;
         else if(n.seen!=frame && it->first.group==0)candidates.push_back(it);
       }
@@ -303,7 +365,7 @@ private:
     }
     for(auto& entry:nodes) {
       auto& n=entry.second;
-      if(!pressure)markExpired(n);
+      if(!pressure)markExpired(entry.first,n);
       if(n.removeOnAck) {
         if(n.published)result.removals.push_back(n.value.id);
         continue;
@@ -335,7 +397,7 @@ private:
     next.compactShows=result.shows.size();
     next.compactCalls=(next.compactHides+REMIXAPI_RETAINED_MAX_BATCH-1)/REMIXAPI_RETAINED_MAX_BATCH +
                       (next.compactShows+REMIXAPI_RETAINED_MAX_BATCH-1)/REMIXAPI_RETAINED_MAX_BATCH;
-    prepared=true;
+    hasDeferred=false;prepared=true;
     return result;
   }
 };

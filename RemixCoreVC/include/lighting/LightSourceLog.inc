@@ -29,7 +29,7 @@ static bool SourceLogEnabled() {
         if(s_sourceLogEnabled){
             fopen_s(&s_sourceLog,kSourceLogPath,"w");
             if(s_sourceLog){
-                fprintf(s_sourceLog,"# LightSources v1; diagnostic build %s %s\n# source: 1_NATIVE=corona/pointlight; 2_REMIXLOD=DAT/model fallback; 3_PROJECT2DFX=bridge; OTHER=other features\n# REQUEST=passed culling, requested parameters (not proof of API success); API_UPSERT=actual CreateLight call; CACHE_DIM/CACHE_DESTROY=lifecycle\n# size=Sphere radius, Disk xRadius, Rect xSize; full 64-bit hash; object=entity/native ID/DAT row index according to detail\n",__DATE__,__TIME__);
+                fprintf(s_sourceLog,"# LightSources v1; diagnostic build %s %s\n# source: 1_NATIVE=corona/pointlight; 2_REMIXLOD=DAT/model fallback; 3_PROJECT2DFX=bridge; OTHER=other features\n# REQUEST=passed culling, requested parameters (not proof of API success); API_UPSERT=CreateLight; API_UPDATE=UpdateLightDefinition and draw; CACHE_DIM/CACHE_DESTROY=lifecycle\n# size=Sphere radius, Disk xRadius, Rect xSize; full 64-bit hash; object=entity/native ID/DAT row index according to detail\n",__DATE__,__TIME__);
             }else OutputDebugStringA("[LightSourceLog] Cannot open logs\\LightSources.log");
         }
     }
@@ -75,10 +75,10 @@ static void SourceLogRequest(uint64_t hash,const char* shape,float x,float y,flo
     }
     if(write){SourceLogWrite("REQUEST",hash,a);s_lightSources[hash]=a;}
 }
-static void SourceLogApi(uint64_t hash,const char* shape,float x,float y,float z,float r,float g,float b,float size,int result){
+static void SourceLogApi(uint64_t hash,const char* shape,float x,float y,float z,float r,float g,float b,float size,int result,bool updatedAndDrawn=false){
     if(!SourceLogEnabled())return;
     SourceLogRecord a{s_lightSource,shape,x,y,z,r,g,b,size,g_frameCounter};
-    SourceLogWrite("API_UPSERT",hash,a,result);
+    SourceLogWrite(updatedAndDrawn ? "API_UPDATE" : "API_UPSERT",hash,a,result);
     // API calls also cover searchlights and cache dimming without a normal request.
     s_lightSources[hash]=a;
 }
