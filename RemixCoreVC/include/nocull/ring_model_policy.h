@@ -77,8 +77,8 @@ static bool ringVegetationEntity(void* ent) {
     ringUpdateMap();
     return ringVegetationModel(ringEntityModel(ent));
 }
-// Query VegetationIPL ownership even when DistanceRing is disabled.
-// Keep this free of ringUpdateMap(): it runs on every renderer visibility call.
+// Ownership query for scoped occlusion, also valid when DistanceRing is disabled. Keep
+// this query free of ringUpdateMap(): it runs on every renderer visibility call.
 static bool ringMarkedVegetationEntity(void* ent) {
     if(!ent)return false;
     unsigned type=*((unsigned char*)ent+0x50)&7;
@@ -112,7 +112,7 @@ static int ringSetupNormal(void* ent) {
             ringUpdateMap();
             mi=ringEntityModel(ent);
             if(mi && !ringVegetationModel(mi) && !(*(unsigned short*)(mi+0x42)&0x10)) {
-                bool inside=entityDistanceSq(ent)<=currentHdRadiusSq();
+                bool inside=ringDistanceSq(ent)<=currentHdRadiusSq();
                 // Do not hide the outer normal entity by distance alone. The
                 // native normal/LOD transition must remain available for every
                 // unoccluded object; only the paired outer LOD may be rejected
@@ -173,7 +173,7 @@ static int ringSetupBig(void* ent) {
                     float multiplier=*(float*)0x7E4778;
                     float distance=ringNativeDistance(ent);
                     if(_finite(multiplier) && multiplier>0.0001f && _finite(distance)) {
-                        bool inside=entityDistanceSq(ent)<=currentHdRadiusSq();
+                        bool inside=ringDistanceSq(ent)<=currentHdRadiusSq();
                         savedNear=*(float*)(mi+0x3C);changed=true;
                         // Only an inner-ring HD entity may extend the renderer threshold.
                         // An outer LOD must keep the native far boundary; using its

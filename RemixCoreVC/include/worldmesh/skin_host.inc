@@ -10,7 +10,11 @@
   std::map<GeometryVC*,SkinGeometry> skinGeometries;
   std::map<uint64_t,SkinResource> skinResources;
   size_t skinBytes=0;
-  bool skinHookInstalled=false;
+  bool skinHookAttempted=false,skinHookInstalled=false,skinHookActive=false;
+  bool pairedSkinChecked=false,pairedSkinSupported=false,nativeSkinFrame=false;
+  bool pairedSkinScopeOpen=false;
+  unsigned pairedSkinNativeDepth=0;
+  uint64_t pairedSkinSubmissions=0;
   uint64_t skinAttempts=0,skinDraws=0,skinBuilds=0,skinRejected=0,skinUtilityFrame=UINT64_MAX;
   bool skinUtilitiesValid=false;
   std::array<uint64_t,12> skinReasons{};
@@ -29,7 +33,32 @@
     return vcskin::NativeCpuRead(nullptr,address,output,size);
   }
   static vcskin::Memory skinMemory() { return {nullptr,&skinRead}; }
+  bool usesPairedSkin() const {
+    return mode==0 || retainedOpaqueStatics;
+  }
+  void probePairedSkin() {
+    if(pairedSkinChecked || !usesPairedSkin() || !ready) { return; }
+    char version[2]{};
+    uint32_t size=0;
+    pairedSkinSupported=api.SetConfigVariable &&
+      api.GetGameValue("__remix.pairedLegacyDraw.version",version,sizeof(version),&size)==REMIXAPI_ERROR_CODE_SUCCESS &&
+      size==sizeof(version) && version[0]=='1' && version[1]==0;
+    pairedSkinChecked=true;
+    log(pairedSkinSupported?"native-world GPU skin pairing available":"native-world GPU skin pairing unavailable");
+  }
+  bool beginPairedSkinScope() {
+    if(pairedSkinScopeOpen) { return false; }
+    pairedSkinScopeOpen=api.SetConfigVariable("__remix.pairedLegacyDraw.begin","1")==REMIXAPI_ERROR_CODE_SUCCESS;
+    return pairedSkinScopeOpen;
+  }
+  void endPairedSkinScope() noexcept {
+    if(!pairedSkinScopeOpen) { return; }
+    pairedSkinScopeOpen=false;pairedSkinNativeDepth=0;
+    try { api.SetConfigVariable("__remix.pairedLegacyDraw.end","1"); } catch(...) {}
+  }
   void clearSkins() {
+    nativeSkinFrame=false;
+    endPairedSkinScope();
     skinPalette.beforeOriginal(skinMemory(),vcskin::NativePaletteWriter());
     skinPalette.clear();skinGeometries.clear();
     for(auto& item:skinResources) { releaseGroup(item.second.group); }
@@ -51,6 +80,7 @@
     }
     if (!diagnostics) return;
     log("gpu_skin attempts="+std::to_string(skinAttempts)+" draws="+std::to_string(skinDraws)+
+      " paired_submissions="+std::to_string(pairedSkinSubmissions)+
       " builds="+std::to_string(skinBuilds)+" rejected="+std::to_string(skinRejected)+
       " geometries="+std::to_string(skinGeometries.size())+" resources="+std::to_string(skinResources.size())+
       " bytes="+std::to_string(skinBytes));
@@ -59,7 +89,7 @@
     }
   }
   bool skinPipeline(RpAtomic* atomic) {
-    if(!skinHookInstalled || !vcatomicdispatch::Intact()) { return false; }
+    if(!skinHookActive || !vcatomicdispatch::Intact()) { return false; }
     if(skinUtilityFrame!=frame) {
       skinUtilityFrame=frame;skinUtilitiesValid=vcnativeutility::Intact();
     }
@@ -191,7 +221,9 @@
     return b;
   }
   bool trySkin(RpAtomic* atomic) {
-    if((!nativeSkinFrame && (!inScene || mode < 2)) || !ready || !atomic || !atomic->pipeline) { return false; }
+    const bool usePair=nativeSkinFrame;
+    if((usesPairedSkin() ? !usePair : (!inScene || mode<2)) ||
+       pairedSkinScopeOpen || !ready || !atomic || !atomic->pipeline) { return false; }
     if(atomic->pipeline!=*reinterpret_cast<RxPipeline**>(0x78a0d4)) { return false; }
     ++skinAttempts;
     const auto reject=[&](unsigned reason) { ++skinRejected;++skinReasons[reason];skinPalette.cancel();return false; };
@@ -201,9 +233,7 @@
         *reinterpret_cast<int32_t*>(0x78A0B4),*reinterpret_cast<int32_t*>(0x78A0B8),view)!=vcskin::Failure::None) { return reject(1); }
     auto geometry=reinterpret_cast<GeometryVC*>(atomic->geometry);
     if(!geometry || geometry->locked || !geometry->mesh || !geometry->morph) { return reject(2); }
-    // On the native-world path, one accepted API draw must replace exactly one atomic.
-    // Multi-surface draws can fail partway and cannot be rolled back as a group.
-    if(nativeSkinFrame && (!readable(geometry->mesh,sizeof(*geometry->mesh)) || geometry->mesh->numMeshes!=1)) { return reject(2); }
+    if(usePair && (!readable(geometry->mesh,sizeof(*geometry->mesh)) || geometry->mesh->numMeshes!=1)) { return reject(2); }
     uint32_t cull=0,zwrite=0,ztest=0;
     if(!pendingRenderState(D3DRS_CULLMODE,cull) || cull<1 || cull>3 ||
         !pendingRenderState(D3DRS_ZWRITEENABLE,zwrite) || !pendingRenderState(D3DRS_ZENABLE,ztest) || !zwrite || !ztest) { return reject(3); }
@@ -229,7 +259,7 @@
     vcskin::Pose pose;
     if(skinPalette.prepare(skinMemory(),vcskin::NativeMatrixOps(),view,pose)!=vcskin::Failure::None) { return reject(5); }
     pose.bones.push_back({});
-    if(!nativeSkinFrame && !submitCamera()) { return reject(6); }
+    if(!usePair && !submitCamera()) { return reject(6); }
     SkinMaterialNative native(*this);
     if(!native.save()) { return reject(7); }
     struct Rollback { SkinMaterialNative& native;bool committed=false;~Rollback(){if(!committed)native.restore();} } rollback{native};
@@ -251,12 +281,25 @@
     if(!native.prelude.finish(native)) { return reject(8); }
     remixapi_InstanceInfoBoneTransformsEXT bones{};bones.sType=REMIXAPI_STRUCT_TYPE_INSTANCE_INFO_BONE_TRANSFORMS_EXT;
     bones.boneTransforms_values=pose.bones.data();bones.boneTransforms_count=uint32_t(pose.bones.size());
+    if(usePair) {
+      // RenderWare must enter its own callback with the original material and palette state.
+      native.restore();rollback.committed=true;
+      skinPalette.cancel();
+      if(!beginPairedSkinScope()) { return reject(9); }
+    }
     for(size_t i=0;i<it->second.surfaces.size();++i) {
       auto& resource=skinResources.at(it->second.surfaces[i].key);bones.pNext=&blends[i];
       remixapi_InstanceInfo instance{};instance.sType=REMIXAPI_STRUCT_TYPE_INSTANCE_INFO;instance.pNext=&bones;
       instance.mesh=resource.group.mesh;instance.transform=pose.objectToWorld;instance.doubleSided=cull==D3DCULL_NONE;
-      if(api.DrawInstance(&instance)!=REMIXAPI_ERROR_CODE_SUCCESS) { ++failures;return reject(9); }
+      if(api.DrawInstance(&instance)!=REMIXAPI_ERROR_CODE_SUCCESS) {
+        if(usePair) { endPairedSkinScope(); }
+        ++failures;return reject(9);
+      }
       resource.seen=frame;
+    }
+    if(usePair) {
+      it->second.seen=frame;++pairedSkinSubmissions;
+      return false;
     }
     rollback.committed=true;skinPalette.submitted();it->second.seen=frame;++skinDraws;return true;
   }
@@ -266,12 +309,23 @@
     try {
       return self.trySkin(atomic);
     }
-    catch(...) { ++self.failures;self.skinPalette.cancel();return false; }
+    catch(...) {
+      if(!self.pairedSkinNativeDepth) { self.endPairedSkinScope(); }
+      ++self.failures;self.skinPalette.cancel();return false;
+    }
   }
   static void __cdecl skinBeforeNative(void*) {
-    auto& self=get();self.skinPalette.beforeOriginal(skinMemory(),vcskin::NativePaletteWriter());
+    auto& self=get();
+    if(self.pairedSkinScopeOpen) { ++self.pairedSkinNativeDepth; }
+    self.skinPalette.beforeOriginal(skinMemory(),vcskin::NativePaletteWriter());
   }
-  static void __cdecl skinAfterNative(void*,void*) { get().skinPalette.afterOriginal(); }
+  static void __cdecl skinAfterNative(void*,void*) {
+    auto& self=get();
+    if(self.pairedSkinScopeOpen && self.pairedSkinNativeDepth && !--self.pairedSkinNativeDepth) {
+      self.endPairedSkinScope();
+    }
+    self.skinPalette.afterOriginal();
+  }
   void installSkin(HMODULE module) {
     if(skinHookInstalled || defaultCallback!=reinterpret_cast<RpAtomicCallBackRender>(0x6405a0) ||
         memcmp(reinterpret_cast<void*>(0x6405a0),vcatomicdispatch::signature,sizeof(vcatomicdispatch::signature))) { return; }
@@ -292,6 +346,23 @@
       disable(reinterpret_cast<void*>(0x6405a0));remove(reinterpret_cast<void*>(0x6405a0));
       vcatomicdispatch::attempt=nullptr;vcatomicdispatch::before=nullptr;vcatomicdispatch::completed=nullptr;return;
     }
-    skinHookInstalled=true;nativeCodeFrame=UINT64_MAX;
+    skinHookInstalled=skinHookActive=true;nativeCodeFrame=UINT64_MAX;
     log("GPU skin host installed; stable captured asset keys; bind geometry uploaded once; GPU vertex deformation");
+  }
+  void updateSkinHook() {
+    const bool wantSkinHook=installed && (usesPairedSkin() ? pairedSkinSupported && ready : mode>=2);
+    if(wantSkinHook==skinHookActive || (!skinHookInstalled && skinHookAttempted)) return;
+    const auto module=GetModuleHandleW(L"MinHook.x86.dll");
+    if(!module) return;
+    if(!skinHookInstalled) {
+      skinHookAttempted=true;
+      installSkin(module);
+      return;
+    }
+    const auto setHook=reinterpret_cast<int(WINAPI*)(void*)>(
+        GetProcAddress(module,wantSkinHook?"MH_EnableHook":"MH_DisableHook"));
+    if(setHook && !setHook(reinterpret_cast<void*>(0x6405a0))) {
+      skinHookActive=wantSkinHook;
+      nativeCodeFrame=UINT64_MAX;
+    }
   }

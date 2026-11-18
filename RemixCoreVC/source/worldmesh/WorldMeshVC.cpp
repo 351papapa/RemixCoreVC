@@ -303,7 +303,6 @@ class WorldMesh {
   bool diagnostics = false;
   bool installed = false, ready = false, inScene = false, capabilityLogged = false;
   bool eventsRegistered = false, installAttempted = false;
-  bool nativeSkinFrame = false;
   uint64_t drawn = 0, fallback = 0, creates = 0, destroys = 0, failures = 0;
   std::array<uint64_t, 10> reasons{};
   vcgroup::FallbackStats groupedFallbacks;
@@ -416,7 +415,6 @@ class WorldMesh {
   }
   void clear() {
     std::lock_guard<std::recursive_mutex> lock(mutex);
-    nativeSkinFrame = false;
     const auto before=destroys;clearing=true;
     if(retainedReady)retained.Clear(++epoch);
     clearSkins();
@@ -484,7 +482,8 @@ class WorldMesh {
         else log("could not open measurement CSV for run " + std::to_string(measureRun));
       }
     }
-    if (!ready && (mode >= 2 || (mode == 0 && skinHookInstalled))) {
+    const bool needsPairedSkinApi=installed && usesPairedSkin() && (!pairedSkinChecked || pairedSkinSupported);
+    if (!ready && (mode>=2 || needsPairedSkinApi)) {
       api = {};
       ready = remixapi::bridge_initRemixApi(&api) == REMIXAPI_ERROR_CODE_SUCCESS &&
         api.CreateMesh && api.CreateMaterial && api.DrawInstance && api.DestroyMesh &&
@@ -508,6 +507,8 @@ class WorldMesh {
       captureReady = capture.Initialize(root/L"logs"/L"dff_remix_hashes.csv");
       ready = captureReady;
     }
+    probePairedSkin();
+    updateSkinHook();
     if(ready && !api.SetupCamera) {
       explicitCamera=false;
       if(!bridgeCameraLogged) {
@@ -569,7 +570,7 @@ class WorldMesh {
         }
       }
     }
-    if(ready) {
+    if(ready && mode!=0) {
       char rule[32]{};uint32_t actual=0;char* tail=nullptr;
       bool valid=api.GetGameValue("vc.api.legacySurfaceRule",rule,sizeof(rule),&actual)==REMIXAPI_ERROR_CODE_SUCCESS;
       uint64_t nextRule=valid?std::strtoull(rule,&tail,16):0;
@@ -583,7 +584,7 @@ class WorldMesh {
     // Query the CLIENT key only: success requires the complete client/server/
     // runtime V2 chain. Unknown keys may return SUCCESS with actual_size==0.
     bool attributesAvailable=false;
-    if(ready && requestOriginalVertexAttributes){
+    if(ready && mode!=0 && requestOriginalVertexAttributes){
       char value[2]{};uint32_t actual=0;
       const auto status=api.GetGameValue(vcattributes::ClientCapability,value,sizeof(value),&actual);
       attributesAvailable=vcattributes::AcceptCapability(true,status==REMIXAPI_ERROR_CODE_SUCCESS,actual,value,sizeof(value));
@@ -706,13 +707,13 @@ class WorldMesh {
         if(captureFailed<50)log("capture fallback model="+std::to_string(e.model)+": "+done.error);
       }
     }
-    pruneSkins();
+    if (skinHookActive) pruneSkins();
     catalog.begin();
     inScene=installed && mode!=0 && (!retainedOpaqueStatics || opaqueWorldReady());
     if(retainedOpaqueStatics && diagnostics && opaqueWorldRunning!=inScene)
       log("retained_opaque_world active="+std::to_string(inScene)+" frame="+std::to_string(frame));
     opaqueWorldRunning=retainedOpaqueStatics && inScene;
-    nativeSkinFrame = installed && skinHookInstalled && ready && mode == 0;
+    nativeSkinFrame=installed && usesPairedSkin() && ready && pairedSkinSupported && skinHookActive;
     try {prepareDirectAssets();}catch(...){++failures;}
     if(inScene && mode>=2 && ready && explicitCamera)submitCamera();
     if(measurements.is_open()){
@@ -817,6 +818,7 @@ class WorldMesh {
     std::lock_guard<std::recursive_mutex> lock(mutex);
     inScene=false;
     nativeSkinFrame=false;
+    endPairedSkinScope();
     if(mode!=3 || !ready || !retainedReady || (retainedOpaqueStatics && catalog.size()==0))return;
     CpuTimer timer(cpuProfile?&commitTicks:nullptr);
     try {
@@ -1051,7 +1053,7 @@ class WorldMesh {
       const unsigned char dispatch[]={0x56,0x8b,0x74,0x24,0x08,0x8b,0x46,0x6c,0x85,0xc0,0x75,0x0f};
       const unsigned char instance[]={0x83,0xec,0x0c,0x33,0xc0,0x53,0x8b,0x5c,0x24,0x20,0x55,0x56,0x66,0x8b,0x43,0x04};
       const unsigned char vertex[]={0x83,0xec,0x24,0x8b,0x44,0x24,0x28,0x53,0x33,0xc9,0x55,0x8b,0x58,0x18,0x89,0x4c};
-      nativeCodeValid=(skinHookInstalled?vcatomicdispatch::Intact():!memcmp(reinterpret_cast<const void*>(0x6405a0),dispatch,sizeof(dispatch))) &&
+      nativeCodeValid=(skinHookActive?vcatomicdispatch::Intact():!memcmp(reinterpret_cast<const void*>(0x6405a0),dispatch,sizeof(dispatch))) &&
         !memcmp(reinterpret_cast<const void*>(0x678830),instance,sizeof(instance)) &&
         !memcmp(reinterpret_cast<const void*>(0x67bae0),vertex,sizeof(vertex));
     }
@@ -1662,7 +1664,7 @@ class WorldMesh {
           log("embedded module disabled; Core entity funnel is not ready");return;
         }
 #endif
-        installEarly(dll);installPreparation(dll);installSkin(dll);
+        installEarly(dll);installPreparation(dll);
         identifySilentPatch();
         installed=true;log("hooks installed; shared entity funnel covers buildings, objects and dummies after classification");return;
       }
@@ -1671,7 +1673,7 @@ class WorldMesh {
     disable(reinterpret_cast<void*>(0x64cfe0));disable(reinterpret_cast<void*>(0x64cd00));
     log("embedded module disabled; Core entity funnel registration failed");return;
 #else
-    if(defaultCallback){installEarly(dll);installPreparation(dll);installSkin(dll);}
+    if(defaultCallback){installEarly(dll);installPreparation(dll);}
     DWORD oldProtect=0;
     if(!defaultCallback || !VirtualProtect(reinterpret_cast<void*>(0x6865c0),sizeof(void*),PAGE_READWRITE,&oldProtect)){
       disable(reinterpret_cast<void*>(0x64cfe0));disable(reinterpret_cast<void*>(0x64cd00));log("building vtable unavailable");return;
@@ -1701,7 +1703,7 @@ public:
     log("legacyVertexAttributesV2 requested="+std::to_string(requestOriginalVertexAttributes)+"; requires exact three-hop capability 2");
     groupPolicy.apply(worldmesh_ini::readIntW(L"WorldMesh",L"SplitOpaqueStates",1,ini.c_str())!=0,[this]{clear();});
     log("WorldMeshVC retry candidate startup; material preflight=all; unsupported zero legacy material guard=1; retry=300/600/1200 frames; capture lifetime=1800 frames; SplitOpaqueStates="+std::to_string(groupPolicy.enabled()));
-    log("WorldMeshVC startup; mode 0=native world with skinned replacement support 1=probe 2=API 3=retained; requires matching bridge");
+    log("WorldMeshVC startup; mode 0=native rendering with optional paired RTX skin 1=probe 2=API 3=retained");
 #if defined(REMIXCORE_EMBEDDED_WORLDMESH)
     log("embedded in RemixCoreVC; host-owned lifecycle and direct Core services");
 #else

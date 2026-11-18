@@ -1,10 +1,12 @@
 #include "GameLogPath.h"
 #include "CPools.h"
+#include "CCamera.h"
 #include "CClock.h"
 #include "CMenuManager.h"
 #include "CStreaming.h"
 #include "CTimer.h"
 #include "CWorld.h"
+#include "common.h"
 #include "plugin.h"
 #ifdef REMIXCORE_EMBEDDED
 #include "NoCullModule.h"
@@ -70,6 +72,7 @@ static bool streamRecoveryCutscenes=true;
 static bool streamRecoveryInstalled=false;
 static float cutsceneLodRadius=1500.0f;
 static bool masterEnabled=true;
+static bool nocullPerfBaseline=false;
 static bool rendererInstalled=false;
 static bool flatWaterConfigured=false;
 static bool flatWaterInstalled=false;
@@ -107,6 +110,7 @@ static void refreshPendingView() {
     previousArea=area;previousCutscene=cutscene;valid=true;
 }
 static void rememberPendingBuilding(void* ent,int verdict,float distanceSq,bool lod=false) {
+    if(!nocullPerfBaseline && (!streamRecovery || verdict!=3))return;
     if(streamRecovery)refreshPendingView();
     const float limit=lod?cutsceneLodRadius*cutsceneLodRadius:(ringEnabled?currentHdRadiusSq():300.0f*300.0f);
     if(lod && (!streamRecoveryCutscenes || cutsceneLodRadius<=0 || !*(unsigned char*)0xA10B63 || *(int*)0x978810!=0))return;
@@ -255,6 +259,34 @@ static float entityDistanceSq(void* ent) {
     float dy = p[1] - *(const float*)0x7E46BC;
     return dx * dx + dy * dy;
 }
+static bool playerRingCenter(float& x, float& y) {
+    static unsigned sampledFrame=~0u;
+    static bool valid=false;
+    static CVector center{};
+    const unsigned frame=CTimer::m_FrameCounter;
+    if (sampledFrame!=frame) {
+        sampledFrame=frame;
+        valid=false;
+        if (*(const int*)0x978810==0 && !*(const unsigned char*)0xA10B63 &&
+            TheCamera.m_bLookingAtPlayer && !TheCamera.m_bWorldViewerBeingUsed && FindPlayerPed()) {
+            center=FindPlayerCoors();
+            valid=_finite(center.x) && _finite(center.y) && center.x>=-2400 && center.x<1600 &&
+                center.y>=-2000 && center.y<2000;
+        }
+    }
+    x=center.x;
+    y=center.y;
+    return valid;
+}
+static float horizontalDistanceSq(void* ent, float x, float y) {
+    const auto* p=reinterpret_cast<const float*>(static_cast<const char*>(ent)+0x34);
+    const float dx=p[0]-x,dy=p[1]-y;
+    return dx*dx+dy*dy;
+}
+static float ringDistanceSq(void* ent) {
+    float x,y;
+    return playerRingCenter(x,y)?horizontalDistanceSq(ent,x,y):entityDistanceSq(ent);
+}
 static bool cutsceneHdEntity(void* ent) {
     if(!cutsceneHdActive())return false;
     const unsigned type=*((unsigned char*)ent+0x50)&7;
@@ -370,6 +402,15 @@ static void sampleAerialView() {
 static bool supplementalBuildingFrustum(void* ent) {
     return !airborneSupplementalTrimmed() && widerBuildingFrustum(ent);
 }
+static bool collectPlayerCircle(float& x, float& y) {
+    return extraScan && nativeFrontEnabled && ringEnabled && ringRadius>0 &&
+        !airborneSupplementalTrimmed() && playerRingCenter(x,y);
+}
+static bool inPlayerReflectionCircle(void* ent) {
+    const unsigned type=*((const unsigned char*)ent+0x50)&7;
+    float x,y;
+    return (type==1 || type==5) && collectPlayerCircle(x,y) && horizontalDistanceSq(ent,x,y)<=ringRadiusSq;
+}
 // Startup LOD recovery is consulted by the visibility wrappers below, which
 // are the final gate before a draw call. Defined together with its state.
 static bool startupLodFailOpen(void* ent);
@@ -473,6 +514,7 @@ static bool nativeFrontEntity(void* ent) {
 static bool ringMarkedVegetationEntity(void* ent);
 namespace buildingocc { static bool allow(void* ent); }
 static int __cdecl forceVisible(void* ent) {
+    if(inPlayerReflectionCircle(ent))return 1;
     if(nativeFrontDepth)return supplementalBuildingFrustum(ent);
     if(nativeFrontEnabled) {
         // Preserve the native result first. The wide frustum only adds rear /
@@ -480,7 +522,7 @@ static int __cdecl forceVisible(void* ent) {
         // custom camera matrices are still initialising after a save load.
         const bool nativeVisible=nativeFrontEntity(ent);
         bool visible=nativeVisible || keepBigLod(ent) ||
-            (ringEnabled && entityDistanceSq(ent)<=ringRadiusSq) || cutsceneHdEntity(ent) ||
+            (ringEnabled && ringDistanceSq(ent)<=ringRadiusSq) || cutsceneHdEntity(ent) ||
             startupLodFailOpen(ent);
         // Apply the fail-open building ray gate to every eligible static building
         // and dummy. The gate itself rejects vehicles, peds, and non-building
@@ -495,6 +537,7 @@ static int __cdecl forceVisible(void* ent) {
     return visible;
 }
 static int __cdecl bypassOcclusion(void* ent) {
+    if(inPlayerReflectionCircle(ent)){++bypassedOcclusion;return 1;}
     if(nativeFrontDepth)return 0;
     if(keepBigLod(ent)){++bypassedOcclusion;return 1;}
     int bypass = (skipOcclusion && entityDistanceSq(ent) < radiusSq) || startupLodFailOpen(ent);
@@ -657,7 +700,7 @@ static void diagnoseLodCandidate(void* ent, int verdict, int rawVerdict, float d
 
 static int __cdecl setupWrapper(void* ent) {
     if(!masterEnabled)return ringNativeNormal(ent);
-    // Respect VegetationIPL's distance and density visibility before recovery.
+    // Respect VegetationIPL's world-distance and density visibility before recovery.
     if (ringMarkedVegetationEntity(ent) && !(static_cast<unsigned char*>(ent)[0x52] & 4)) return 0;
     // Preserve native model distances and the HD-to-LOD transition.
     int v = ringSetupNormal(ent);
@@ -707,7 +750,7 @@ static void diagnoseSkylineLod(void* ent,unsigned id,int setupVerdict,int finalV
 
 static int __cdecl bigSetupWrapper(void* ent) {
     if(!masterEnabled)return ringNativeBig(ent);
-    // Respect VegetationIPL's distance and density visibility before recovery.
+    // Respect VegetationIPL's world-distance and density visibility before recovery.
     if (ringMarkedVegetationEntity(ent) && !(static_cast<unsigned char*>(ent)[0x52] & 4)) return 0;
     const int setupVerdict = ringSetupBig(ent);
     int v = setupVerdict;
@@ -720,7 +763,7 @@ static int __cdecl bigSetupWrapper(void* ent) {
     // A resident verdict 0 can prewarm the camera-position cache without
     // entering the render or streaming list. Only verdict 1 can be suppressed.
     if(buildingocc::enabled && (v==1 || (v==0 && *(void**)((char*)ent+0x4C))) &&
-       ringPairedLodEntity(ent) && entityDistanceSq(ent)>currentHdRadiusSq() && !keepBigLod(ent)) {
+       ringPairedLodEntity(ent) && ringDistanceSq(ent)>currentHdRadiusSq() && !keepBigLod(ent)) {
         if(!buildingocc::observe(ent,v==1))v=0;
     }
     if (v == 1 && *(unsigned*)0xA0D1E4 >= visibleBudget) { ++budgetDenied; v=0; }
@@ -816,13 +859,15 @@ static int sectorIndex(float f) {
     if (f > 79) return 79;
     return (int)f;
 }
-static bool scanOneSector(int sx, int sy, unsigned short code) {
+static bool scanOneSector(int sx, int sy, unsigned short code, bool playerCircle, float x, float y) {
     void*** sector = (void***)(0x792D30 + 40 * (sy * 80 + sx));
     for (int list=0;list<10;++list) {
+        if(playerCircle && list>=2 && list<8)continue;
         void** node=sector[list];
         while(node) {
             void* ent=node[0]; node=(void**)node[2];
             if(*(unsigned short*)((char*)ent+0x58)==code)continue;
+            if(playerCircle && horizontalDistanceSq(ent,x,y)>ringRadiusSq)continue;
             ++scanCandidates;
             if(*(unsigned*)0xA0D1E4>=visibleBudget) {
                 if(cappedFrames++==0)logText("Supplemental scan reached 1900 visible entities; stopped.\r\n");
@@ -845,11 +890,18 @@ static void __cdecl scanExtra() {
         return;
     }
     // Reuse the CURRENT scan code: entities already processed stay processed.
-    const float x = *(float*)0x7E46B8, y = *(float*)0x7E46BC;
+    float x = *(float*)0x7E46B8, y = *(float*)0x7E46BC;
+    float playerX,playerY;
+    const bool playerCircle=collectPlayerCircle(playerX,playerY);
     const float scale = *(float*)0x690230;
     // Far scenery uses native BigBuilding lists. Do not revisit the whole
     // world's ordinary entities every frame merely to obtain distant LODs.
     float effectiveRadius=scanRadius<nearScanRadius?scanRadius:nearScanRadius;
+    if(playerCircle) {
+        x=playerX;
+        y=playerY;
+        effectiveRadius=ringRadius;
+    }
     // The ordinary scan cap must also expand, otherwise distant HD entities
     // never reach the visibility/recovery wrappers in the first place.
     if(cutsceneHdActive()) {
@@ -874,7 +926,7 @@ static void __cdecl scanExtra() {
             int step=(ring && sy!=cy-ring && sy!=cy+ring)?2*ring:1;
             for(int sx=cx-ring;sx<=cx+ring;sx+=step) {
                 if(sx<x0 || sx>x1)continue;
-                if(!scanOneSector(sx,sy,code))goto finishScan;
+                if(!scanOneSector(sx,sy,code,playerCircle,x,y))goto finishScan;
             }
         }
         if(cx-ring<=x0 && cx+ring>=x1 && cy-ring<=y0 && cy+ring>=y1)break;
@@ -1233,6 +1285,8 @@ static bool installAll() {
 }
 static void installRuntime(HMODULE module) {
     if(rendererInstalled)return;
+    wchar_t perfBaseline[2]{};
+    nocullPerfBaseline=GetEnvironmentVariableW(L"REMIXCORE_NOCULL_PERF_BASELINE",perfBaseline,2)==1 && perfBaseline[0]==L'1';
     if(module)DisableThreadLibraryCalls(module);
     char path[MAX_PATH], msg[160];
     strcpy_s(path, GameLogPath("GTAVC_NoCull_MVL.log"));
@@ -1255,8 +1309,9 @@ static void installRuntime(HMODULE module) {
     offscreenPedAnimationRadiusSq=offscreenPedAnimationRadius*offscreenPedAnimationRadius;
     sprintf_s(msg,"RearRadius=%.1f ScanRadius=%.1f ExtraSectorScan=%d; no draw-distance writes.\r\n",r,scanRadius,extraScan);
     logText(msg);
-    buildingFrustumDegrees=readRadius(ini,"BuildingFrustumHorizontalDegrees",120.0f);
-    if(buildingFrustumDegrees>0 && (buildingFrustumDegrees<30 || buildingFrustumDegrees>170))buildingFrustumDegrees=120;
+    float degrees=readRadius(ini,"BuildingFrustumHorizontalDegrees",120.0f);
+    if(degrees>0 && (degrees<30 || degrees>170))degrees=120;
+    setBuildingFrustumDegrees(degrees);
     wideFrustumAvailable=*(unsigned char*)0x4885FA==0x68 && *(unsigned*)0x4885FB==0x7E4EA8 && *(unsigned short*)0x488682==0x0DD8 && *(unsigned*)0x488684==0x7E4F44;
     sprintf_s(msg,"WIDE_FRUSTUM available=%d horizontal=%.1f vertical=native cameraFov=unchanged\r\n",wideFrustumAvailable,buildingFrustumDegrees);logText(msg);
     nativeFrontEnabled=nocull_ini::readIntA("Culling","NativeFrontVisibility",1,ini)!=0;
@@ -1346,7 +1401,7 @@ void applySettings(const RuntimeSettings& settings) {
 
     int degrees=std::clamp(settings.buildingFrustumHorizontalDegrees,0,170);
     if(degrees>0 && degrees<30)degrees=30;
-    buildingFrustumDegrees=static_cast<float>(degrees);
+    setBuildingFrustumDegrees(static_cast<float>(degrees));
     nativeFrontEnabled=settings.nativeFrontVisibility;
     reflectionRadius=clampRadiusValue(static_cast<float>(settings.reflectionLodRadius));
     skylineLodRadius=std::clamp(static_cast<float>(settings.skylineLodRadius),0.0f,maxSkylineLodRadius);
