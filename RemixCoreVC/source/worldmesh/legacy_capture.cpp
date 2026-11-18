@@ -124,7 +124,14 @@ struct Capture::Impl {
   Pending* active=nullptr;
   size_t heldBytes=0;
   std::filesystem::path csv,stateCsv;uint64_t offset=0,stateOffset=0;
-  uint32_t subscription=0,thread=0;DffUnsubscribeDrawObserver unsubscribe=nullptr;
+  uint32_t subscription=0,thread=0;
+  DffSubscribeDrawObserver subscribe=nullptr;
+  DffUnsubscribeDrawObserver unsubscribe=nullptr;
+  void DetachObserver() {
+    if(!subscription || GetCurrentThreadId()!=thread)return;
+    unsubscribe(subscription);
+    subscription=0;
+  }
   static uint32_t __cdecl Observe(void* user,const DffTraceEvent* event) {
     auto& self=*static_cast<Impl*>(user);
     if(!event || event->size!=sizeof(DffTraceEvent) || !self.active)return 0;
@@ -151,27 +158,38 @@ struct Capture::Impl {
   }
 };
 Capture::Capture():impl(new Impl){}
-Capture::~Capture(){if(impl->subscription && GetCurrentThreadId()==impl->thread)impl->unsubscribe(impl->subscription);}
+Capture::~Capture(){impl->DetachObserver();}
 bool Capture::Initialize(const std::filesystem::path& path){
-  if(impl->subscription)return GetCurrentThreadId()==impl->thread;
+  if(impl->subscribe)return GetCurrentThreadId()==impl->thread;
   auto dll=GetModuleHandleW(L"d3d8.dll");if(!dll)return false;
   auto subscribe=reinterpret_cast<DffSubscribeDrawObserver>(GetProcAddress(dll,"D3D8to9_SubscribeDrawObserver"));
-  impl->unsubscribe=reinterpret_cast<DffUnsubscribeDrawObserver>(GetProcAddress(dll,"D3D8to9_UnsubscribeDrawObserver"));
-  if(!subscribe || !impl->unsubscribe)return false;
+  auto unsubscribe=reinterpret_cast<DffUnsubscribeDrawObserver>(GetProcAddress(dll,"D3D8to9_UnsubscribeDrawObserver"));
+  if(!subscribe || !unsubscribe)return false;
   impl->csv=path;std::error_code ec;auto size=std::filesystem::file_size(path,ec);impl->offset=ec?0:size;
   impl->stateCsv=path.parent_path()/L"dff_remix_states.csv";size=std::filesystem::file_size(impl->stateCsv,ec);impl->stateOffset=ec?0:size;
-  impl->thread=GetCurrentThreadId();impl->subscription=subscribe(&Impl::Observe,impl.get());return impl->subscription!=0;
+  impl->thread=GetCurrentThreadId();
+  impl->unsubscribe=unsubscribe;
+  impl->subscribe=subscribe;
+  return true;
 }
 bool Capture::BeginAtomic(uintptr_t geometry,uint64_t generation,const std::vector<ResourceMesh>& resources,bool originalVertexAttributes){
-  if(!impl->subscription || GetCurrentThreadId()!=impl->thread || impl->active || !geometry || !generation || resources.empty() || resources.size()>MaxDraws || impl->pending.size()>=MaxPending || impl->heldBytes>=MaxBytes)return false;
+  if(!impl->subscribe || GetCurrentThreadId()!=impl->thread || impl->subscription || impl->active || !geometry || !generation || resources.empty() || resources.size()>MaxDraws || impl->pending.size()>=MaxPending || impl->heldBytes>=MaxBytes)return false;
   for(const auto& p:impl->pending)if(p->value.geometry==geometry && p->value.generation==generation)return false;
   auto p=std::make_unique<Impl::Pending>();p->value.geometry=geometry;p->value.generation=generation;p->resources=resources;p->started=GetTickCount64();
   p->originalVertexAttributes=originalVertexAttributes;
   p->value.draws.reserve(MaxDraws);p->hashes.reserve(MaxDraws);p->states.reserve(MaxDraws);
-  impl->pending.push_back(std::move(p));impl->active=impl->pending.back().get();return true;
+  impl->pending.push_back(std::move(p));
+  impl->subscription=impl->subscribe(&Impl::Observe,impl.get());
+  if(!impl->subscription){
+    impl->pending.pop_back();
+    return false;
+  }
+  impl->active=impl->pending.back().get();
+  return true;
 }
 void Capture::EndAtomic(){
   if(!impl->active)return;
+  impl->DetachObserver();
   auto& p=*impl->active;p.ended=true;
   if(p.value.error.empty()){
     // Current stock static pipeline emits each resource mesh in exactly one
@@ -190,13 +208,26 @@ void Capture::EndAtomic(){
   }
   impl->active=nullptr;
 }
-void Capture::AbortAtomic(){if(!impl->active)return;impl->active->value.error="nested or aborted atomic capture";impl->active->ended=true;impl->active=nullptr;}
+void Capture::AbortAtomic(){
+  if(!impl->active)return;
+  impl->DetachObserver();
+  impl->active->value.error="nested or aborted atomic capture";
+  impl->active->ended=true;
+  impl->active=nullptr;
+}
 void Capture::Invalidate(uintptr_t geometry,uint64_t generation){
   for(auto it=impl->pending.begin();it!=impl->pending.end();)if((*it)->value.geometry==geometry && (*it)->value.generation==generation){
-    if(impl->active==it->get())impl->active=nullptr;impl->heldBytes-=(*it)->bytes;it=impl->pending.erase(it);
+    if(impl->active==it->get()){
+      impl->DetachObserver();
+      impl->active=nullptr;
+    }
+    impl->heldBytes-=(*it)->bytes;it=impl->pending.erase(it);
   }else ++it;
 }
-void Capture::Reset(){impl->active=nullptr;impl->pending.clear();impl->heldBytes=0;}
+void Capture::Reset(){
+  impl->DetachObserver();
+  impl->active=nullptr;impl->pending.clear();impl->heldBytes=0;
+}
 std::vector<Completed> Capture::PollCompleted(){
   std::vector<Completed> out;if(impl->pending.empty() || GetCurrentThreadId()!=impl->thread)return out;
   std::error_code ec;auto size=std::filesystem::file_size(impl->csv,ec);

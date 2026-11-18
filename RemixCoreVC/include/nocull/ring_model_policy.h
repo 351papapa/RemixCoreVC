@@ -21,10 +21,17 @@ static bool ringSimple(void* mi) {
     unsigned type=*((unsigned char*)mi+0x19);
     return type==1 || type==3; // simple/time only, not vehicles, peds, weapons
 }
-// VegetationIPL marks its near and LOD model infos with CSimpleModelInfo::b04.
-// Keep the marker private to the runtime plugin so native map models are unaffected.
+#ifdef REMIXCORE_EMBEDDED
+namespace vegetation_ipl { bool owns_model(const void* info); }
+#endif
 static bool ringVegetationModel(void* mi) {
-    return ringSimple(mi) && ((*(unsigned short*)((char*)mi+0x42) & 0x08) != 0);
+    if (!ringSimple(mi)) return false;
+#ifdef REMIXCORE_EMBEDDED
+    if (vegetation_ipl::owns_model(mi)) return true;
+    static const bool externalVegetation = GetModuleHandleW(L"VegetationIPL.asi") != nullptr;
+    if (!externalVegetation) return false;
+#endif
+    return ((*(unsigned short*)((char*)mi+0x42) & 0x08) != 0);
 }
 static void ringUpdateMap() {
     DWORD now=GetTickCount();
@@ -70,10 +77,8 @@ static bool ringVegetationEntity(void* ent) {
     ringUpdateMap();
     return ringVegetationModel(ringEntityModel(ent));
 }
-// Marker-only query for scoped occlusion. Unlike ringVegetationEntity(), this
-// remains valid when DistanceRing is disabled: the b04 marker belongs only to
-// VegetationIPL model infos and must never change ordinary map visibility. Keep
-// this query free of ringUpdateMap(): it runs on every renderer visibility call.
+// Query VegetationIPL ownership even when DistanceRing is disabled.
+// Keep this free of ringUpdateMap(): it runs on every renderer visibility call.
 static bool ringMarkedVegetationEntity(void* ent) {
     if(!ent)return false;
     unsigned type=*((unsigned char*)ent+0x50)&7;

@@ -657,6 +657,8 @@ static void diagnoseLodCandidate(void* ent, int verdict, int rawVerdict, float d
 
 static int __cdecl setupWrapper(void* ent) {
     if(!masterEnabled)return ringNativeNormal(ent);
+    // Respect VegetationIPL's distance and density visibility before recovery.
+    if (ringMarkedVegetationEntity(ent) && !(static_cast<unsigned char*>(ent)[0x52] & 4)) return 0;
     // Preserve native model distances and the HD-to-LOD transition.
     int v = ringSetupNormal(ent);
     // BuildingOcclusion is fail-open and filters to static buildings/dummies.
@@ -705,6 +707,8 @@ static void diagnoseSkylineLod(void* ent,unsigned id,int setupVerdict,int finalV
 
 static int __cdecl bigSetupWrapper(void* ent) {
     if(!masterEnabled)return ringNativeBig(ent);
+    // Respect VegetationIPL's distance and density visibility before recovery.
+    if (ringMarkedVegetationEntity(ent) && !(static_cast<unsigned char*>(ent)[0x52] & 4)) return 0;
     const int setupVerdict = ringSetupBig(ent);
     int v = setupVerdict;
     if(v==3 && streamRecovery && streamRecoveryCutscenes && cutsceneLodRadius>0 && *(unsigned char*)0xA10B63 && *(int*)0x978810==0) {

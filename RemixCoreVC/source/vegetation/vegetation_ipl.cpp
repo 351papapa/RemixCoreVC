@@ -16,6 +16,7 @@
 #include <string>
 #include <vector>
 #include <map>
+#include <unordered_set>
 #include <algorithm>
 #include <cctype>
 
@@ -113,7 +114,7 @@ struct ModelDef {
     std::string texFile;             // resolved image path (optional fallback)
     std::vector<std::string> materialNames; // per-material texture names from the DFF
     RwTexture*  texture = nullptr;
-    float ideDrawDistance = 500.0f;  // <draw_distance> column (raw, engine-scaled)
+    float ideDrawDistance = 500.0f;  // IDE near distance in world units
     float ideLodDistance = -1.0f;    // <LOD_draw_distance> column, <=0 = not given
     float lod = 500.0f;              // kept for the old accessor name
     unsigned flags = 0x20;
@@ -189,14 +190,36 @@ struct BuildingRef {
     }
 };
 
+// Model flags are updated by the native renderer, so NoCull queries ownership directly.
+static std::unordered_set<const void*> g_ownedModelInfos;
+static std::vector<bool> g_smModelIds;
+
+static void RegisterSmModel(int id, const std::string& name) {
+    if (id < 0 || id > 65535 || _strnicmp(name.c_str(), "SM_", 3) != 0) return;
+    if (static_cast<size_t>(id) >= g_smModelIds.size()) g_smModelIds.resize(id + 1);
+    g_smModelIds[id] = true;
+}
+
+bool owns_sm_model(int id) {
+    return static_cast<size_t>(id) < g_smModelIds.size() && g_smModelIds[id];
+}
+
+bool owns_model(const void* info) {
+    return g_ownedModelInfos.contains(info);
+}
+
 struct LodVisibilityPair {
     BuildingRef nearEntity;
     BuildingRef lodEntity;
     float nearDistance = 0.0f;
     float farDistance = 0.0f;
     size_t placementIndex = 0;
-    bool farCutoff = false;
+    float candidateDistanceSquared = 0.0f;
+    bool isDistanceCandidate = false;
 };
+
+static constexpr float kVisibilityTravel = 32.0f;
+static constexpr float kVisibilityPadding = kVisibilityTravel + 1.0f;
 
 // ---------------------------------------------------------------------------
 // DDS plumbing (no CTxdStore, no TXD anywhere)
@@ -446,8 +469,10 @@ class VegetationIPLPlugin {
     std::vector<BuildingRef> m_entities;
     std::vector<BuildingRef> m_lodEntities;   // big-building entities of the LOD models
     std::vector<LodVisibilityPair> m_lodPairs;
-    std::vector<size_t> m_entityPlacements;
-    std::vector<size_t> m_lodEntityPlacements;
+    std::vector<size_t> m_distanceCandidates;
+    std::vector<size_t> m_previousDistanceCandidates;
+    CVector m_distanceCandidateCenter{0.0f, 0.0f, 0.0f};
+    bool m_distanceCandidatesDirty = true;
     std::vector<CColModel*> m_colModels;
     std::map<std::string, int> m_txdSlots;   // TXD name -> slot, loaded once per run
     bool m_loaded = false;
@@ -469,6 +494,7 @@ class VegetationIPLPlugin {
     bool m_visibilityDirty = false;
     bool m_setupComplete = false;
     bool m_modelsLoaded = false;
+    float m_nativeDistanceScale = 1.0f;
     size_t m_createIndex = 0;
     size_t m_skippedRadius = 0;
     size_t m_skippedCap = 0;
@@ -478,23 +504,18 @@ class VegetationIPLPlugin {
     GrassTrailPoint m_grassTrail[10] = {};
     size_t m_grassTrailCount = 0;
     DWORD m_grassTrailLastTick = 0;
+    std::string m_lastPusherPacket;
     bool m_pusherPublishFailed = false;
+    DWORD m_pusherFailureTick = 0;
 
     void ApplyVegetationVisibility() {
         for (Placement& p : m_placements) {
             p.densityVisible = density::visible(m_vegetationEnabled, m_density, p.densitySample,
                 density::exempt(p.model, m_densityExemptModels));
         }
-        for (size_t i = 0; i < m_entities.size(); ++i) {
-            if (CBuilding* entity = m_entities[i].Resolve(m_poolEpoch))
-                entity->bIsVisible = m_placements[m_entityPlacements[i]].densityVisible ? 1 : 0;
-        }
-        for (size_t i = 0; i < m_lodEntities.size(); ++i) {
-            if (CBuilding* entity = m_lodEntities[i].Resolve(m_poolEpoch))
-                entity->bIsVisible = m_placements[m_lodEntityPlacements[i]].densityVisible ? 1 : 0;
-        }
         m_visibilityDirty = false;
-        if (m_vegetationEnabled) EnforceLodFarCutoff();
+        m_distanceCandidatesDirty = true;
+        ApplyDistanceVisibility();
     }
 
     static LRESULT CALLBACK InputWindowProc(HWND window, UINT message, WPARAM key, LPARAM flags,
@@ -553,17 +574,33 @@ class VegetationIPLPlugin {
 
     bool GateAllowsCreation() const { return m_vegetationEnabled; }
 
+    void SendGrassPushers(const char* packet) {
+        if (m_lastPusherPacket == packet) return;
+        constexpr DWORD retryMs = 250;
+        if (m_pusherPublishFailed && GetTickCount() - m_pusherFailureTick < retryMs) return;
+
+        if (g_remixInterface.SetGameValue("__vegetation.pushers_v1", packet) == REMIXAPI_ERROR_CODE_SUCCESS) {
+            m_lastPusherPacket = packet;
+            m_pusherPublishFailed = false;
+            return;
+        }
+
+        m_lastPusherPacket.clear();
+        if (!m_pusherPublishFailed) Log("Grass pusher bridge rejected by Remix runtime");
+        m_pusherPublishFailed = true;
+        m_pusherFailureTick = GetTickCount();
+    }
+
     void PublishGrassPushers() {
-        if (!g_remixInitialized || !g_remixInterface.SetGameValue) return;
+        if (!g_remixInitialized || !g_remixInterface.SetGameValue) {
+            m_lastPusherPacket.clear();
+            return;
+        }
 
         CPlayerPed* ped = FindPlayerPed();
         if (!m_grassPushersEnabled || !ped) {
             m_grassTrailCount = 0;
-            if (!m_pusherPublishFailed &&
-                g_remixInterface.SetGameValue("__vegetation.pushers_v1", "0;") != REMIXAPI_ERROR_CODE_SUCCESS) {
-                m_pusherPublishFailed = true;
-                Log("Grass pusher bridge rejected by Remix runtime");
-            }
+            SendGrassPushers("0;");
             return;
         }
 
@@ -607,15 +644,7 @@ class VegetationIPLPlugin {
             written += sprintf_s(packet + written, sizeof(packet) - written, ";%.4f,%.4f,%.4f,%.4f,%.4f",
                 pushers[i].pos.x, pushers[i].pos.y, pushers[i].pos.z, pushers[i].radius, pushers[i].weight);
         }
-        if (written < 0 ||
-            g_remixInterface.SetGameValue("__vegetation.pushers_v1", packet) != REMIXAPI_ERROR_CODE_SUCCESS) {
-            if (!m_pusherPublishFailed) {
-                m_pusherPublishFailed = true;
-                Log("Grass pusher bridge rejected by Remix runtime");
-            }
-        } else {
-            m_pusherPublishFailed = false;
-        }
+        if (written >= 0) SendGrassPushers(packet);
     }
 
     bool LoadReferencedModels() {
@@ -982,7 +1011,6 @@ class VegetationIPLPlugin {
         mi->m_pLodModelInfo = nullptr;
         mi->m_nFlags.nMainAtomic = 0;
         mi->m_nFlags.bIsBigBuilding = 0;
-        mi->m_nFlags.b04 = 1; // VegetationIPL marker: NoCull must not rewrite DistanceRing thresholds
         float drawDistance = m.ideDrawDistance;
         if (g_maxDrawDistance > 0.0f && drawDistance > g_maxDrawDistance) {
             Log("Model %s draw distance clamped %.1f -> %.1f ([Limits] MaxDrawDistance)", m.name.c_str(), drawDistance, g_maxDrawDistance);
@@ -993,7 +1021,8 @@ class VegetationIPLPlugin {
         // CRenderer::SetupBigBuildingVisibility for a related-model pair: with no related
         // model it must stay 0 (reVC SimpleModelInfo.cpp uses NEAR_DRAW_DIST = 0), or the
         // entity is reported invisible whenever the camera is closer than it.
-        mi->m_afLodDistances[0] = drawDistance; mi->m_afLodDistances[1] = drawDistance; mi->m_fLodModelDistance = 0.0f;
+        mi->m_afLodDistances[0] = mi->m_afLodDistances[1] = drawDistance * m_nativeDistanceScale;
+        mi->m_fLodModelDistance = 0.0f;
         // IDE flags and CSimpleModelInfo::m_nFlags use different bit layouts.
         mi->m_nFlags.bIsRoad = (m.flags & 0x01) != 0; // IDE wetRoadReflection bit
         mi->m_nFlags.bDoNotFade = (m.flags & 0x02) != 0;
@@ -1078,6 +1107,8 @@ class VegetationIPLPlugin {
         // Own one model reference across streaming restarts; instance references are transient.
         mi->AddRef();
         m.nativeInfo = mi;
+        g_ownedModelInfos.insert(mi);
+        RegisterSmModel(m.id, m.name);
         RegisterStreamedModel(m.id);
         m.loaded = true; Log("Loaded model %s id=%d dff=%s lod=%.1f flags=0x%X", m.name.c_str(), m.id, dff.c_str(), m.lod, m.flags);
         LoadLodModel(m);
@@ -1125,7 +1156,6 @@ class VegetationIPLPlugin {
         mi->m_apAtomics[0] = nullptr;
         mi->m_apAtomics[1] = nullptr;
         mi->m_nFlags.nMainAtomic = 0;
-        mi->m_nFlags.b04 = 1; // VegetationIPL marker: NoCull must not rewrite DistanceRing thresholds
         // A LOD is opaque geometry: no alpha pass, no draw-distance override.
         mi->m_nFlags.bDrawLast = false;
         mi->m_nFlags.bAdditiveRender = false;
@@ -1141,12 +1171,12 @@ class VegetationIPLPlugin {
         //                                                      LOD list instead of the normal
         //                                                      building pass (which stops at
         //                                                      LOD_DISTANCE = 300)
-        // Same units as the IDE draw distance: the engine multiplies both by
-        // TheCamera.m_fLODDistMultiplier, so the handover stays exactly at the near
-        // model's own culling distance (that is what reVC's SetupBigBuilding stores).
-        mi->m_afLodDistances[0] = lodDistance;
-        mi->m_afLodDistances[1] = lodDistance;
-        mi->m_fLodModelDistance = m.drawDistance;
+        // Retail VC multiplies these three model distances by its camera LOD scale.
+        // Keep the engine's streaming reach at least as long as the authored range.
+        // ApplyDistanceVisibility owns the exact world-space outer boundary.
+        mi->m_afLodDistances[0] = mi->m_afLodDistances[1] =
+            (std::max)(lodDistance, lodDistance * m_nativeDistanceScale);
+        mi->m_fLodModelDistance = m.drawDistance * m_nativeDistanceScale;
         CBaseModelInfo* nearInfo = CModelInfo::GetModelInfo(m.id);
         mi->m_pLodModelInfo = (nearInfo && nearInfo->GetModelType() == MODEL_INFO_SIMPLE)
                               ? static_cast<CSimpleModelInfo*>(nearInfo) : nullptr;
@@ -1186,6 +1216,8 @@ class VegetationIPLPlugin {
         }
         mi->AddRef();
         m.lodInfo = mi;
+        g_ownedModelInfos.insert(mi);
+        RegisterSmModel(id, m.name);
         RegisterStreamedModel(id);
         m.lodId = id; m.lodDff = dff; m.lodName = lodName; m.lodLoaded = true;
         m.lodDistanceUsed = lodDistance;
@@ -1239,38 +1271,94 @@ class VegetationIPLPlugin {
         return e;
     }
 
-    void EnforceLodFarCutoff() {
-        const CVector camera = TheCamera.GetPosition();
-        // Keep the renderer's camera multiplier, but make the IDE far distance a
-        // hard visibility boundary for the plugin-owned LOD entity. Native VC
-        // normally keeps a 20-30m fade/stream window after this boundary.
-        float lodMultiplier = TheCamera.m_fLODDistMultiplier;
-        if (!(lodMultiplier > 0.01f) || lodMultiplier > 100.0f) lodMultiplier = 1.0f;
-        for (LodVisibilityPair& pair : m_lodPairs) {
-            CBuilding* nearEntity = pair.nearEntity.Resolve(m_poolEpoch);
-            CBuilding* lodEntity = pair.lodEntity.Resolve(m_poolEpoch);
-            if (!nearEntity || !lodEntity) continue;
-            if (!m_placements[pair.placementIndex].densityVisible) {
-                lodEntity->bIsVisible = false;
-                continue;
+    void UpdateNativeLodDistances() {
+        const float multiplier = TheCamera.m_fLODDistMultiplier;
+        const float scale = std::isfinite(multiplier) && multiplier > 0.0f
+            ? 1.0f / multiplier : 1.0f;
+        if (!std::isfinite(scale) || scale == m_nativeDistanceScale) return;
+        m_nativeDistanceScale = scale;
+        for (const ModelDef& model : m_models) {
+            if (model.nativeInfo && CModelInfo::GetModelInfo(model.id) == model.nativeInfo) {
+                const float nativeNear = model.drawDistance * scale;
+                model.nativeInfo->m_afLodDistances[0] = model.nativeInfo->m_afLodDistances[1] = nativeNear;
             }
-            const CVector delta = camera - nearEntity->pos;
-            const float distanceSquared = delta.x * delta.x + delta.y * delta.y + delta.z * delta.z;
-            const float farDistance = (std::max)(pair.nearDistance, pair.farDistance) * lodMultiplier;
-            const bool beyondFar = distanceSquared >= farDistance * farDistance;
-            if (beyondFar) {
-                pair.farCutoff = true;
-                lodEntity->bIsVisible = false;
-            } else if (pair.farCutoff) {
-                pair.farCutoff = false;
-                lodEntity->bIsVisible = true;
+            if (model.lodInfo && CModelInfo::GetModelInfo(model.lodId) == model.lodInfo) {
+                const float nativeFar = (std::max)(model.lodDistanceUsed, model.lodDistanceUsed * scale);
+                model.lodInfo->m_afLodDistances[0] = model.lodInfo->m_afLodDistances[1] = nativeFar;
+                model.lodInfo->m_fLodModelDistance = model.drawDistance * scale;
             }
         }
+    }
+
+    static void SetLodVisibility(CBuilding* entity, bool visible) {
+        if (entity && entity->bIsVisible != visible) {
+            entity->bEntUFlag35 = true;
+            entity->bIsVisible = visible;
+        }
+    }
+
+    void ApplyPairVisibility(LodVisibilityPair& pair, const CVector& camera) {
+        CBuilding* nearEntity = pair.nearEntity.Resolve(m_poolEpoch);
+        CBuilding* lodEntity = pair.lodEntity.Resolve(m_poolEpoch);
+        const CBuilding* anchor = nearEntity ? nearEntity : lodEntity;
+        if (!anchor) return;
+
+        const float distanceSquared = (camera - anchor->pos).MagnitudeSqr();
+        const bool densityVisible = m_placements[pair.placementIndex].densityVisible;
+        const bool withinNear = pair.nearDistance > 0.0f
+            && distanceSquared < pair.nearDistance * pair.nearDistance;
+        const bool showNear = densityVisible && withinNear;
+        if (nearEntity && nearEntity->bIsVisible != showNear) nearEntity->bIsVisible = showNear;
+        const bool showLod = densityVisible && (!withinNear || !nearEntity)
+            && distanceSquared < pair.farDistance * pair.farDistance;
+        SetLodVisibility(lodEntity, showLod);
+    }
+
+    void AddDistanceCandidate(size_t index) {
+        LodVisibilityPair& pair = m_lodPairs[index];
+        const Placement& placement = m_placements[pair.placementIndex];
+        if (!placement.densityVisible) return;
+
+        const CVector position(placement.px, placement.py, placement.pz);
+        const float distanceSquared = (m_distanceCandidateCenter - position).MagnitudeSqr();
+        if (std::isfinite(distanceSquared) && distanceSquared > pair.candidateDistanceSquared) return;
+        pair.isDistanceCandidate = true;
+        m_distanceCandidates.push_back(index);
+    }
+
+    void RebuildDistanceCandidates(const CVector& camera) {
+        for (const size_t index : m_distanceCandidates) m_lodPairs[index].isDistanceCandidate = false;
+        m_distanceCandidates.swap(m_previousDistanceCandidates);
+        m_distanceCandidates.clear();
+        m_distanceCandidateCenter = camera;
+        m_distanceCandidatesDirty = false;
+        if (m_vegetationEnabled) {
+            for (size_t index = 0; index < m_lodPairs.size(); ++index) AddDistanceCandidate(index);
+        }
+
+        for (const size_t index : m_previousDistanceCandidates) {
+            LodVisibilityPair& pair = m_lodPairs[index];
+            if (pair.isDistanceCandidate) continue;
+            if (CBuilding* nearEntity = pair.nearEntity.Resolve(m_poolEpoch)) nearEntity->bIsVisible = false;
+            SetLodVisibility(pair.lodEntity.Resolve(m_poolEpoch), false);
+        }
+    }
+
+    void ApplyDistanceVisibility() {
+        if (!m_distanceCandidatesDirty && !m_vegetationEnabled) return;
+
+        const CVector camera = TheCamera.GetPosition();
+        const float travelSquared = (camera - m_distanceCandidateCenter).MagnitudeSqr();
+        if (m_distanceCandidatesDirty || !(travelSquared < kVisibilityTravel * kVisibilityTravel)) {
+            RebuildDistanceCandidates(camera);
+        }
+        for (const size_t index : m_distanceCandidates) ApplyPairVisibility(m_lodPairs[index], camera);
     }
 
     bool CreateInstancesBatch(size_t budget) {
         if (!GateAllowsCreation()) return false;
         CVector playerStart = FindPlayerCoors();
+        const CVector camera = TheCamera.GetPosition();
         size_t processed = 0;
         while (m_createIndex < m_placements.size() && processed++ < budget) {
             const size_t placementIndex = m_createIndex++;
@@ -1291,16 +1379,19 @@ class VegetationIPLPlugin {
             if (!e) continue;
             const BuildingRef nearRef = BuildingRef::Capture(e, m_poolEpoch);
             m_entities.push_back(nearRef);
-            m_entityPlacements.push_back(placementIndex);
+            BuildingRef lodRef;
             if (m->lodLoaded) {
-                CBuilding* lodE = SpawnEntity(p, m->lodId, visible, true);
-                if (lodE) {
-                    const BuildingRef lodRef = BuildingRef::Capture(lodE, m_poolEpoch);
+                if (CBuilding* lodEntity = SpawnEntity(p, m->lodId, visible, true)) {
+                    lodRef = BuildingRef::Capture(lodEntity, m_poolEpoch);
                     m_lodEntities.push_back(lodRef);
-                    m_lodEntityPlacements.push_back(placementIndex);
-                    m_lodPairs.push_back(LodVisibilityPair{ nearRef, lodRef, m->drawDistance, m->lodDistanceUsed, placementIndex });
                 }
             }
+            const float candidateDistance = (std::max)(m->drawDistance, std::abs(m->lodDistanceUsed))
+                + kVisibilityPadding;
+            m_lodPairs.push_back({nearRef, lodRef, m->drawDistance, m->lodDistanceUsed, placementIndex,
+                candidateDistance * candidateDistance});
+            ApplyPairVisibility(m_lodPairs.back(), camera);
+            if (!m_distanceCandidatesDirty) AddDistanceCandidate(m_lodPairs.size() - 1);
             if (!g_verbose) continue;
             CVector cameraPos = TheCamera.GetPosition();
             CVector playerPos = FindPlayerCoors();
@@ -1351,6 +1442,8 @@ class VegetationIPLPlugin {
         }
         for (const auto& slot : m_txdSlots) CTxdStore::RemoveRef(slot.second);
         m_txdSlots.clear();
+        g_ownedModelInfos.clear();
+        g_smModelIds.clear();
         Log("Released external model/TXD pins before full model shutdown epoch=%u", m_poolEpoch);
     }
 
@@ -1359,11 +1452,16 @@ class VegetationIPLPlugin {
             m_entities.size(), m_lodEntities.size(), waitingForPools ? 1 : 0);
         m_grassTrailCount = 0;
         m_grassTrailLastTick = 0;
+        m_lastPusherPacket.clear();
         ++m_poolEpoch;
         // Full shutdown already destroyed entities and model infos: never dereference or delete them here.
         m_entities.clear(); m_lodEntities.clear(); m_lodPairs.clear();
-        m_entityPlacements.clear(); m_lodEntityPlacements.clear();
+        m_distanceCandidates.clear();
+        m_previousDistanceCandidates.clear();
+        m_distanceCandidatesDirty = true;
         m_models.clear(); m_placements.clear(); m_colModels.clear(); m_txdSlots.clear();
+        g_ownedModelInfos.clear();
+        g_smModelIds.clear();
         // CachedTexture owns the creation reference; model-material references are independent.
         for (const TextureSlot& slot : g_textureCache) if (slot.tex) RwTextureDestroy(slot.tex);
         g_textureCache.clear();
@@ -1419,19 +1517,17 @@ public:
             ResetWorldState(false);
         }
         if (m_restartPending) RefreshAfterRestart();
+        UpdateNativeLodDistances();
         if (m_visibilityDirty) ApplyVegetationVisibility();
         PublishGrassPushers();
         if (m_loaded) {
-            EnforceLodFarCutoff();
+            ApplyDistanceVisibility();
             return;
         }
         if (m_setupComplete) {
-            EnforceLodFarCutoff();
             if (!m_modelsLoaded) LoadReferencedModels();
-            if (m_modelsLoaded && CreateInstancesBatch(64)) {
-                EnforceLodFarCutoff();
-                m_loaded = true;
-            }
+            if (m_modelsLoaded && CreateInstancesBatch(64)) m_loaded = true;
+            ApplyDistanceVisibility();
             return;
         }
         if (++m_frames < 3) return;
@@ -1510,10 +1606,8 @@ public:
         m_setupComplete = true;
         // F5 may enable deferred model loading on a later process frame.
         LoadReferencedModels();
-        if (m_modelsLoaded && CreateInstancesBatch(64)) {
-            EnforceLodFarCutoff();
-            m_loaded = true;
-        }
+        if (m_modelsLoaded && CreateInstancesBatch(64)) m_loaded = true;
+        ApplyDistanceVisibility();
     }
 };
 

@@ -30,6 +30,7 @@
 #include <stdexcept>
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -49,6 +50,8 @@
 #include "direct_material_state.h"
 #include "core_material_client.h"
 #include "core_host_client.h"
+
+namespace vegetation_ipl { bool owns_sm_model(int id); }
 
 namespace {
 // VC 1.0 does not contain the SDK's ignoredSurfaceProps field.
@@ -148,6 +151,12 @@ class WorldMesh {
   uint64_t orderedGroupsTaken=0,orderedMulti=0,orderedMixed=0,orderedNativeFallback=0;
   ClassifyEntity classifyEntity=nullptr;
   bool directAssets=false,earlySubmit=false,earlyInstalled=false;
+  bool retainedOpaqueStatics=false, opaqueWorldRunning=false;
+  bool vegetationRetained=false;
+  uint64_t vegetationAtomic=0, vegetationSubmitted=0, vegetationNextObserverRetry=0;
+  const volatile LONG* opaqueWorldState=nullptr;
+  HANDLE opaqueWorldProcess=nullptr;
+  uint32_t opaqueWorldInitialState=0;
   using LoadAtomic=bool(__cdecl*)(RwStream*,unsigned);
   LoadAtomic originalLoadAtomic=nullptr;
   bool directFirstVisible=false,directPrewarm=false,preparationInstalled=false;
@@ -425,7 +434,19 @@ class WorldMesh {
     const int preview = getPreview ? getPreview(ini.c_str()) : -1;
     const int next = preview >= 0 && preview <= 3 ? preview :
       std::clamp(int(worldmesh_ini::readIntW(L"WorldMesh", L"Mode", 0, ini.c_str())), 0, 3);
-    if (mode != next) { clear(); mode = next; retainedFault=false; log("mode=" + std::to_string(mode)); }
+    const bool opaqueStatics = next==3 &&
+      worldmesh_ini::readIntW(L"WorldMesh",L"RetainedOpaqueStatics",0,ini.c_str())!=0;
+    const bool wantVegetation = opaqueStatics &&
+      worldmesh_ini::readIntW(L"WorldMesh",L"VegetationRetained",1,ini.c_str())!=0;
+    if (mode != next || retainedOpaqueStatics != opaqueStatics || wantVegetation!=vegetationRetained) {
+      clear();
+      closeOpaqueWorldState();
+      mode=next;
+      retainedOpaqueStatics=opaqueStatics;
+      vegetationRetained=wantVegetation;
+      retainedFault=false;
+      log("mode="+std::to_string(mode)+" retained_opaque_statics="+std::to_string(retainedOpaqueStatics));
+    }
     const bool split=worldmesh_ini::readIntW(L"WorldMesh",L"SplitOpaqueStates",1,ini.c_str())!=0;
     if(groupPolicy.apply(split,[this]{clear();}))
       log("SplitOpaqueStates="+std::to_string(split)+"; mesh/capture/retained caches cleared");
@@ -436,7 +457,8 @@ class WorldMesh {
     earlySubmit=worldmesh_ini::readIntW(L"WorldMesh",L"EarlySubmit",0,ini.c_str())==1;
     orderedBuildingOwnership=worldmesh_ini::readIntW(L"WorldMesh",L"OrderedBuildingOwnership",0,ini.c_str())==1;
     const bool nextFirst=worldmesh_ini::readIntW(L"WorldMesh",L"DirectFirstVisible",0,ini.c_str())==1;
-    const bool nextPrewarm=worldmesh_ini::readIntW(L"WorldMesh",L"DirectPrewarm",0,ini.c_str())==1;
+    const bool nextPrewarm=!retainedOpaqueStatics &&
+      worldmesh_ini::readIntW(L"WorldMesh",L"DirectPrewarm",0,ini.c_str())==1;
     if(nextFirst!=directFirstVisible || nextPrewarm!=directPrewarm) {
       clear();directFirstVisible=nextFirst;directPrewarm=nextPrewarm;
       log("direct_start first_visible="+std::to_string(directFirstVisible)+" prewarm="+std::to_string(directPrewarm));
@@ -482,7 +504,7 @@ class WorldMesh {
         capabilityLogged = true;
       }
     }
-    if (ready && mode >= 2 && !captureReady) {
+    if (ready && mode >= 2 && !retainedOpaqueStatics && !captureReady) {
       captureReady = capture.Initialize(root/L"logs"/L"dff_remix_hashes.csv");
       ready = captureReady;
     }
@@ -598,6 +620,60 @@ class WorldMesh {
           " active="+std::to_string(catalog.visibilityEnabled()));
       log(retainedReady?"retained API ready; changed records only + one frame commit":"retained API unavailable; original rendering retained");
     }
+    if(retainedOpaqueStatics && ready && retainedReady && !opaqueWorldState)openOpaqueWorldState();
+  }
+  void closeOpaqueWorldState() {
+    if(opaqueWorldState)UnmapViewOfFile(const_cast<const LONG*>(opaqueWorldState));
+    if(opaqueWorldProcess)CloseHandle(opaqueWorldProcess);
+    opaqueWorldState=nullptr;
+    opaqueWorldProcess=nullptr;
+  }
+  void openOpaqueWorldState() {
+    char name[96]{};
+    uint32_t actual=0;
+    constexpr std::string_view prefix="Local\\RTXVC.RetainedWorld.v1.";
+    if(api.GetGameValue("vc.api.retainedWorldMapping",name,sizeof(name),&actual)!=REMIXAPI_ERROR_CODE_SUCCESS ||
+       actual<=prefix.size()+1 || actual>sizeof(name) || name[actual-1]!=0 ||
+       !std::string_view(name,actual-1).starts_with(prefix))return;
+    const auto first=name+prefix.size(), last=name+actual-1;
+    DWORD pid=0;
+    const auto parsed=std::from_chars(first,last,pid);
+    if(parsed.ec!=std::errc{} || !pid || parsed.ptr==last || *parsed.ptr!='.' || parsed.ptr+1==last)return;
+    HANDLE mapping=OpenFileMappingA(FILE_MAP_READ,FALSE,name);
+    if(!mapping)return;
+    opaqueWorldState=static_cast<const volatile LONG*>(MapViewOfFile(mapping,FILE_MAP_READ,0,0,sizeof(LONG)));
+    CloseHandle(mapping);
+    if(opaqueWorldState) {
+      opaqueWorldProcess=OpenProcess(SYNCHRONIZE,FALSE,pid);
+      if(!opaqueWorldProcess) {closeOpaqueWorldState();return;}
+      opaqueWorldInitialState=static_cast<uint32_t>(*opaqueWorldState);
+    }
+    if(opaqueWorldState && diagnostics)log("retained_opaque_world status=shared");
+  }
+  bool opaqueWorldReady() {
+    if(!ready || !retainedReady || !catalog.visibilityEnabled() || !compactVisibility.BatchSetVisibility ||
+       !opaqueWorldState)return false;
+    if(WaitForSingleObject(opaqueWorldProcess,0)!=WAIT_TIMEOUT) {closeOpaqueWorldState();return false;}
+    // The Runtime publishes a single aligned 32-bit word. Its timestamp uses
+    // the same system clock on both sides of the Bridge.
+    const uint32_t state=static_cast<uint32_t>(*opaqueWorldState);
+    if(state==opaqueWorldInitialState)return false;
+    constexpr uint32_t clockMask=(1u<<30)-1;
+    const uint32_t age=(GetTickCount()-(state>>2))&clockMask;
+    if(age>500)return false;
+    if(state&2u) {
+      remixapi_RetainedStatus status{};
+      if(retained.GetStatus(&status)!=REMIXAPI_ERROR_CODE_SUCCESS || status.epoch!=epoch || status.lastError) {
+        ++failures;
+        retained.Clear(++epoch);
+        catalog.clear();
+        retainedReady=false;
+        retainedFault=true;
+        log("retained_opaque_world submit fault; original rendering restored");
+      }
+      return false;
+    }
+    return (state&1u)!=0;
   }
   void begin() {
     std::lock_guard<std::recursive_mutex> lock(mutex);
@@ -631,7 +707,11 @@ class WorldMesh {
       }
     }
     pruneSkins();
-    catalog.begin();inScene = installed && mode != 0;
+    catalog.begin();
+    inScene=installed && mode!=0 && (!retainedOpaqueStatics || opaqueWorldReady());
+    if(retainedOpaqueStatics && diagnostics && opaqueWorldRunning!=inScene)
+      log("retained_opaque_world active="+std::to_string(inScene)+" frame="+std::to_string(frame));
+    opaqueWorldRunning=retainedOpaqueStatics && inScene;
     nativeSkinFrame = installed && skinHookInstalled && ready && mode == 0;
     try {prepareDirectAssets();}catch(...){++failures;}
     if(inScene && mode>=2 && ready && explicitCamera)submitCamera();
@@ -663,6 +743,7 @@ class WorldMesh {
         }
       }
       std::string line = "frame=" + std::to_string(frame) + " cached=" + std::to_string(entries.size()) +
+        " vegetation_atomic="+std::to_string(vegetationAtomic)+" vegetation_retained="+std::to_string(vegetationSubmitted)+
         " bytes=" + std::to_string(bytes) + " api_draws=" + std::to_string(drawn) +
         " fallback=" + std::to_string(fallback) + " creates=" + std::to_string(creates) +
         " destroys=" + std::to_string(destroys) + " errors=" + std::to_string(failures)+
@@ -736,7 +817,7 @@ class WorldMesh {
     std::lock_guard<std::recursive_mutex> lock(mutex);
     inScene=false;
     nativeSkinFrame=false;
-    if(mode!=3 || !ready || !retainedReady)return;
+    if(mode!=3 || !ready || !retainedReady || (retainedOpaqueStatics && catalog.size()==0))return;
     CpuTimer timer(cpuProfile?&commitTicks:nullptr);
     try {
       auto delta=catalog.prepare(compactVisibility.BatchSetVisibility!=nullptr);
@@ -993,8 +1074,12 @@ class WorldMesh {
   bool draw(CEntity* entity,DrawSite site=DrawSite::Atomic,bool* orderedAttempt=nullptr) {
     const bool early=site!=DrawSite::Atomic;
     const bool stockOrdered=site==DrawSite::StockOrderedBuilding;
+    const bool vegetation=vegetationRetained && vegetation_ipl::owns_sm_model(entity->m_nModelIndex);
+    if(vegetation && early)return false;
+    if(vegetation)++vegetationAtomic;
     if (!inScene || (entity->m_nType != ENTITY_TYPE_BUILDING &&
         entity->m_nType != ENTITY_TYPE_OBJECT && entity->m_nType != ENTITY_TYPE_DUMMY)) return false;
+    if(retainedOpaqueStatics && (stockOrdered || entity->m_nType!=ENTITY_TYPE_BUILDING))return false;
     if (entity->m_nModelIndex < modelMin || entity->m_nModelIndex > modelMax) return false;
     auto object=entity->m_pRwObject;
     if (!object || RwObjectGetType(object)!=rpATOMIC) { ++reasons[0]; return false; }
@@ -1005,6 +1090,7 @@ class WorldMesh {
     if (entity->m_nModelIndex<0 || entity->m_nModelIndex>=count || !table) return false;
     auto model=table[entity->m_nModelIndex];
     if (!model || (model->m_nType!=MODEL_INFO_SIMPLE && model->m_nType!=MODEL_INFO_TIME)) return false;
+    if(retainedOpaqueStatics && model->m_nType!=MODEL_INFO_SIMPLE)return false;
     auto simple=static_cast<CSimpleModelInfo*>(model);
     if (simple->m_nVisibility!=255 || simple->m_nFlags.bAdditiveRender || simple->m_nFlags.bNoZbufferWrite) {++reasons[2];return false;}
     auto g=reinterpret_cast<GeometryVC*>(atomic->geometry);
@@ -1052,9 +1138,10 @@ class WorldMesh {
     }
     if(e.direct && ((entity->m_nType!=ENTITY_TYPE_BUILDING && entity->m_nType!=ENTITY_TYPE_DUMMY) ||
         (!early && !directPassSupported()) || !directBlendSupported(entity->m_nModelIndex)))return false;
-    if(e.groups.empty() && directAssets && mode==3 && (entity->m_nType==ENTITY_TYPE_BUILDING || entity->m_nType==ENTITY_TYPE_DUMMY) &&
+    if(!vegetation && e.groups.empty() && directAssets && mode==3 && (entity->m_nType==ENTITY_TYPE_BUILDING || entity->m_nType==ENTITY_TYPE_DUMMY) &&
         (early || directPassSupported()) && directBlendSupported(entity->m_nModelIndex))tryBuildDirect(g,e,cull,true,early);
     if(e.direct)e.model=entity->m_nModelIndex;
+    if(retainedOpaqueStatics && !vegetation && (!e.direct || e.needsOrder))return false;
     if(early && e.groups.empty())return false;
     if (e.groups.empty()) {
       if(frame<e.retry || builtThisFrame>=buildBudget || e.capturing) {
@@ -1068,8 +1155,17 @@ class WorldMesh {
         groupedFallbacks.hit(entity->m_nModelIndex,e.failure);return false;
       }
       if(e.captured.empty()) {
+        // Only capture the first real native draw of an owned vegetation geometry.
+        // Its texture, legacy replacement hash, winding and alpha state are read together.
+        if(vegetation && !captureReady) {
+          if(frame<vegetationNextObserverRetry)return false;
+          captureReady=capture.Initialize(root/L"logs"/L"dff_remix_hashes.csv");
+          vegetationNextObserverRetry=frame+300;
+          if(!captureReady)return false;
+        }
         if(!startCapture(g,e,cull)){e.retry=frame+30;e.failure=vcgroup::Failure::ResourceOrAdmission;++reasons[6];}return false;
       }
+      const uint64_t vegetationHash=vegetation?e.captured.front().legacyDrawHash:0;
       vcretry::Result result{vcretry::Failure::Exception};
       try {result=build(g,e);} catch(...) {++failures;}
       if(!result) {
@@ -1093,6 +1189,8 @@ class WorldMesh {
             " capture_bytes="+std::to_string(e.capturedBytes)+" retry="+std::to_string(e.retry));
         ++reasons[6];groupedFallbacks.hit(entity->m_nModelIndex,e.failure);return false;
       }
+      if(vegetation)log("vegetation_mesh model="+std::to_string(entity->m_nModelIndex)+
+          " legacy_hash="+std::to_string(vegetationHash)+" ordered="+std::to_string(e.needsOrder));
     }
     const bool needsOrder=e.needsOrder;
     if(early && needsOrder!=stockOrdered)return false;
@@ -1115,6 +1213,7 @@ class WorldMesh {
           ++failures;return false;
         }
         if(needsOrder)++orderedAlphaDraws;
+        if(vegetation)++vegetationSubmitted;
         ++handledEntityTypes[unsigned(entity->m_nType)&7];
         ++retainedReused;++drawn;e.lastSubmittedFrame=frame;recordDirectDraw(e);return true;
       }
@@ -1186,6 +1285,7 @@ class WorldMesh {
       }
     }
     if(needsOrder)++orderedAlphaDraws;
+    if(vegetation)++vegetationSubmitted;
     ++handledEntityTypes[unsigned(entity->m_nType)&7];
     ++drawn;e.lastSubmittedFrame=frame;recordDirectDraw(e);return true;
   }
@@ -1299,6 +1399,11 @@ class WorldMesh {
     if(!ready)return rejectEarly(origin,vcearly::Gate::Api);
     if(activeEntity)return rejectEarly(origin,vcearly::Gate::Nested);
     if(!entity)return rejectEarly(origin,vcearly::Gate::Entity);
+    // The captured alpha packet is valid at the atomic's actual draw position.
+    if(vegetationRetained && vegetation_ipl::owns_sm_model(entity->m_nModelIndex))
+      return rejectEarly(origin,vcearly::Gate::Draw);
+    if(retainedOpaqueStatics && entity->m_nType!=ENTITY_TYPE_BUILDING)
+      return rejectEarly(origin,vcearly::Gate::Type);
     if(entity->m_nType!=ENTITY_TYPE_BUILDING && entity->m_nType!=ENTITY_TYPE_DUMMY)
       return rejectEarly(origin,vcearly::Gate::Type);
     auto object=entity->m_pRwObject;
@@ -1313,7 +1418,7 @@ class WorldMesh {
       const auto existing=entries.find(reinterpret_cast<GeometryVC*>(atomic->geometry));
       const Entry* entry=existing==entries.end()?nullptr:&existing->second;
       if(!canSubmitEarly(entry)) {
-        if(!orderedBuildingOwnership || !orderedAttempt || origin!=vcearly::Origin::NonRoad || mode!=3 ||
+        if(retainedOpaqueStatics || !orderedBuildingOwnership || !orderedAttempt || origin!=vcearly::Origin::NonRoad || mode!=3 ||
             !retainedReady || !orderedAlpha || !retained.DrawOrdered || !retained.BatchUpsert ||
             entity->m_nType!=ENTITY_TYPE_BUILDING || entity->bImBeingRendered ||
             !vcordered::ownsOrderedGroups(entry,entity->m_nModelIndex))
@@ -1610,9 +1715,9 @@ public:
     };
     plugin::Events::renderSceneEvent.after += []{get().end();};
     plugin::Events::restartGameEvent.before += []{get().validation.restore();get().clear();};
-    plugin::Events::shutdownRwEvent.before += []{get().validation.restore();get().inScene=false;get().clear();};
-    plugin::Events::d3dLostEvent.before += []{get().inScene=false;get().clear();get().ready=false;get().retainedReady=false;get().retainedFault=false;};
-    plugin::Events::d3dResetEvent.after += []{get().clear();get().ready=false;get().retainedReady=false;get().retainedFault=false;};
+    plugin::Events::shutdownRwEvent.before += []{get().validation.restore();get().inScene=false;get().clear();get().closeOpaqueWorldState();};
+    plugin::Events::d3dLostEvent.before += []{get().inScene=false;get().clear();get().closeOpaqueWorldState();get().ready=false;get().retainedReady=false;get().retainedFault=false;};
+    plugin::Events::d3dResetEvent.after += []{get().clear();get().closeOpaqueWorldState();get().ready=false;get().retainedReady=false;get().retainedFault=false;};
   }
 };
 #if !defined(REMIXCORE_EMBEDDED_WORLDMESH)

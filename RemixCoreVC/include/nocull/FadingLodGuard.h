@@ -23,7 +23,7 @@ static void __cdecl guardedFade(void* atomic,float distance) {
         void* lod=fadeLookup(mi,distance-*fadeDistance);
         // Leave every valid native fade (including its alpha curve) untouched.
         // Recover only the missing-LOD path exposed by the temporary ring range.
-        if(!lod && ringEnabled && !(*(unsigned short*)(mi+0x42)&0x10)) {
+        if(!lod && ringEnabled && !ringVegetationModel(mi) && !(*(unsigned short*)(mi+0x42)&0x10)) {
             float multiplier=*fadeMultiplier;
             float minimum=(distance+64.0f)/multiplier;
             if(_finite(multiplier) && multiplier>0.0001f && _finite(minimum)) {
