@@ -1,4 +1,5 @@
 ﻿#pragma once
+#include "FlaggedFadeAlpha.h"
 // VC 1.0: delayed fading render must not dereference a missing LOD atomic.
 static void* (__thiscall* fadeLookup)(void*,float)=(void*(__thiscall*)(void*,float))0x56F690;
 static void (__cdecl* fadeRender)(void*,float)=(void(__cdecl*)(void*,float))0x582560;
@@ -47,5 +48,6 @@ static bool installFadeGuard() {
         logText("FADE guard unavailable: fading CALL modified; distance ring disabled.\r\n");return false;
     }
     if(!makeBranch(0x5813BD,(void*)guardedFade,0xE8))return false;
+    installFlaggedFadeAlpha();
     logText("FADE guard installed at 0x5813BD.\r\n");return true;
 }
