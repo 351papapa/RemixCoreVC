@@ -3,6 +3,7 @@
 #include "CCamera.h"
 #include "CClock.h"
 #include "CMenuManager.h"
+#include "CSimpleModelInfo.h"
 #include "CStreaming.h"
 #include "CTimer.h"
 #include "CWorld.h"
@@ -49,6 +50,8 @@ static void* scanResume = (void*)0x4C8F59;
 static void* originalOcclusion = (void*)0x634AE0;
 static bool skipOcclusion = true, diagnostics = true;
 static unsigned scanFrames, scanCandidates, forcedVisibility, bypassedOcclusion;
+static float rearStaticCullDistance;
+static unsigned rearStaticRetained, rearStaticFallbacks;
 static unsigned verdicts[4];
 static float maxVisibleSq, maxRequestSq;
 static float nearScanRadius = 350.0f;
@@ -999,10 +1002,45 @@ static unsigned char* staticModel(void* entity) {
         (*(const unsigned short*)(mi + 0x42) & 0x64D8) || ringVegetationModel(mi)) return nullptr;
     return mi;
 }
+constexpr unsigned rearRefreshFrames = 2 * groupCount;
+
+// Back-facing, resident statics may use a longer native refresh interval when
+// WorldMesh can keep their complete instance group visible for the current scan.
+struct RearStaticCull {
+    const float* camera = reinterpret_cast<const float*>(0x7E46B8);
+    const float* forward = reinterpret_cast<const float*>(0x7E4698);
+    bool enabled;
+
+    explicit RearStaticCull(bool supplementalPlayerCircle) : enabled(false) {
+        if (!supplementalPlayerCircle || rearStaticCullDistance <= 0.0f) return;
+        const float lengthSq = forward[0]*forward[0] + forward[1]*forward[1] + forward[2]*forward[2];
+        enabled = aerialWorldBounds(camera[0], camera[1]) && _finite(camera[2]) &&
+            lengthSq >= 0.99f && lengthSq <= 1.01f;
+    }
+
+    bool qualifies(CEntity* entity, const CSimpleModelInfo& model, float playerX, float playerY) const {
+        if (!enabled) return false;
+        if (entity->m_nAreaCode != 0 || model.m_nFlags.bIsRoad || model.m_nFlags.bIsBigBuilding) return false;
+        const auto* bound = RpAtomicGetWorldBoundingSphere(entity->m_pRwAtomic);
+        constexpr float rearMargin = 12.0f;
+        if (!bound || !(bound->radius > 0.0f)) return false;
+        const float dx = bound->center.x - camera[0];
+        const float dy = bound->center.y - camera[1];
+        const float dz = bound->center.z - camera[2];
+        const float depth = dx*forward[0] + dy*forward[1] + dz*forward[2];
+        if (!(depth < -rearMargin - 1.01f*bound->radius)) return false;
+        const float minCentreDistance = rearStaticCullDistance + bound->radius;
+        const float minDistanceSq = minCentreDistance * minCentreDistance;
+        const float playerDx = bound->center.x - playerX, playerDy = bound->center.y - playerY;
+        return dx*dx + dy*dy > minDistanceSq && playerDx*playerDx + playerDy*playerDy > minDistanceSq;
+    }
+};
 // Null history means immediate native submission. A deferred entry never
 // writes the game's scan code, preserving later independent native scans.
-static bool shouldDefer(void* entity, History*& track, unsigned& groupIndex) {
-    if (!scheduling || !staticModel(entity)) {
+static bool shouldDefer(void* entity, History*& track, unsigned& groupIndex, const RearStaticCull& rearCull,
+                        float playerX, float playerY) {
+    const auto* model = scheduling ? reinterpret_cast<const CSimpleModelInfo*>(staticModel(entity)) : nullptr;
+    if (!model) {
         if (statsEnabled) ++stats.bypass;
         return false;
     }
@@ -1023,14 +1061,18 @@ static bool shouldDefer(void* entity, History*& track, unsigned& groupIndex) {
                  (const float*)(e + 4), generation, frame);
     if (track->deferredScan == scanFrames && scanFrames) return true;
     if (statsEnabled) ++stats.eligible;
-    if (!track->ready(frame)) {
-        if (statsEnabled) ++stats.warm;
+    const bool ready = track->ready(frame);
+    const bool normalDefer = ready && groupIndex != phase;
+    const bool rearDefer = !normalDefer && track->streak == 2 && frame - track->lastAccepted < rearRefreshFrames &&
+        rearCull.qualifies(static_cast<CEntity*>(entity), *model, playerX, playerY);
+    if (!normalDefer && !rearDefer) {
+        if (statsEnabled && !ready) ++stats.warm;
         return false;
     }
-    if (groupIndex == phase) return false;
 #ifdef REMIXCORE_EMBEDDED
     if (!worldmesh::DeferOutdoorStatic(static_cast<CEntity*>(entity))) {
         if (statsEnabled) ++stats.retainedBypass;
+        if (diagnostics && rearDefer) ++rearStaticFallbacks;
         return false;
     }
 #else
@@ -1038,7 +1080,19 @@ static bool shouldDefer(void* entity, History*& track, unsigned& groupIndex) {
 #endif
     track->deferredScan = scanFrames;
     if (statsEnabled) ++stats.deferred;
+    if (diagnostics && rearDefer) ++rearStaticRetained;
     return true;
+}
+
+static void recordNative(History& track, bool accepted, const RearStaticCull& rearCull) {
+    const unsigned age = frame - track.lastAccepted;
+    const bool verifiedThroughPreviousScan = rearCull.enabled && accepted && track.streak == 2 &&
+        age > groupCount && age <= rearRefreshFrames && track.deferredScan != 0 &&
+        scanFrames - track.deferredScan == 1;
+    track.record(frame, accepted);
+    // Consecutive WorldMesh reservations kept the group live until this
+    // successful native refresh. History::visit clears the proof on a reset.
+    if (verifiedThroughPreviousScan) track.streak = 2;
 }
 struct NativeProbe {
     NativeContext context{};
@@ -1109,7 +1163,8 @@ static void finishNativeProbe(void* entity, History& track, unsigned before, con
     }
 }
 }
-static bool scanOneSector(int sx, int sy, unsigned short code, bool playerCircle, float x, float y) {
+static bool scanOneSector(int sx, int sy, unsigned short code, bool playerCircle, float x, float y,
+                          const sectorfeed::RearStaticCull& rearCull) {
     void*** sector = (void***)(0x792D30 + 40 * (sy * 80 + sx));
     for (int list=0;list<10;++list) {
         if(playerCircle && list>=2 && list<8)continue;
@@ -1126,7 +1181,7 @@ static bool scanOneSector(int sx, int sy, unsigned short code, bool playerCircle
             sectorfeed::History* track = nullptr;
             unsigned groupIndex = 0;
             if ((sectorfeed::scheduling || sectorfeed::statsEnabled) &&
-                sectorfeed::shouldDefer(ent, track, groupIndex)) continue;
+                sectorfeed::shouldDefer(ent, track, groupIndex, rearCull, x, y)) continue;
             sectorfeed::NativeProbe nativeProbe;
             const bool predicted = track && sectorfeed::nativeMode != sectorfeed::NativeMode::Off &&
                 sectorfeed::prepareNativeProbe(ent, *track, groupIndex, playerCircle, nativeProbe);
@@ -1141,7 +1196,7 @@ static bool scanOneSector(int sx, int sy, unsigned short code, bool playerCircle
             }
             if (track) {
                 const bool accepted = *(const unsigned*)0xA0D1E4 > before;
-                track->record(sectorfeed::frame, accepted);
+                sectorfeed::recordNative(*track, accepted, rearCull);
                 if (sectorfeed::statsEnabled) {
                     ++sectorfeed::stats.feeds[groupIndex];
                     if (accepted) ++sectorfeed::stats.accepted[groupIndex];
@@ -1165,6 +1220,7 @@ static void __cdecl scanExtra() {
     float x = *(float*)0x7E46B8, y = *(float*)0x7E46BC;
     float playerX,playerY;
     const bool playerCircle=collectPlayerCircle(playerX,playerY);
+    const sectorfeed::RearStaticCull rearCull(playerCircle);
     const float scale = *(float*)0x690230;
     // Far scenery uses native BigBuilding lists. Do not revisit the whole
     // world's ordinary entities every frame merely to obtain distant LODs.
@@ -1198,7 +1254,7 @@ static void __cdecl scanExtra() {
             int step=(ring && sy!=cy-ring && sy!=cy+ring)?2*ring:1;
             for(int sx=cx-ring;sx<=cx+ring;sx+=step) {
                 if(sx<x0 || sx>x1)continue;
-                if(!scanOneSector(sx,sy,code,playerCircle,x,y))goto finishScan;
+                if(!scanOneSector(sx,sy,code,playerCircle,x,y,rearCull))goto finishScan;
             }
         }
         if(cx-ring<=x0 && cx+ring>=x1 && cy-ring<=y0 && cy+ring>=y1)break;
@@ -1278,6 +1334,11 @@ static void reportScan() {
         aerialProbeCount,aerialProbeMisses,probeUs,aerialView.groundSource?aerialView.groundSource:"none");
     logText(b);
     supplementalVisible=aerialTrimmedScans=aerialProbeCount=aerialProbeMisses=0;
+    if (rearStaticCullDistance > 0.0f) {
+        sprintf_s(b,"REAR_STATIC_CULL frame=%u skipped=%u retained=%u fallback=%u\r\n",
+            scanFrames,rearStaticRetained,rearStaticRetained,rearStaticFallbacks);
+        logText(b);
+    }
     aerialLongestProbe=0;
     sprintf_s(b,"FRESH_INSTANCE promotions=%u diagnostics=%u tracked=%u frame=%u\r\n",s_freshPromotions,s_freshDiagnostics,s_freshCount,scanFrames);logText(b);
     sprintf_s(b,"LOD_GATE forced=%u promoted=%u candidates=%u rwReady=%u instantiated=%u frame=%u\r\n",s_lodGateForced,s_lodGatePromoted,s_lodGateCandidates,s_lodGateRwReady,s_lodGateInstantiated,scanFrames);logText(b);
@@ -1575,6 +1636,18 @@ static void installRuntime(HMODULE module) {
     airborneTrimSupplemental=nocull_ini::readIntA("Culling","AirborneTrimSupplemental",0,ini)!=0;
     extraScan=nocull_ini::readIntA("Culling","ExtraSectorScan",1,ini)!=0;
     sectorfeed::configure(ini);
+    rearStaticCullDistance=readRadius(ini,"RearStaticCullDistance",0.0f);
+    char rearOverride[16]{};
+    const DWORD rearOverrideSize=GetEnvironmentVariableA("VC_REAR_STATIC_CULL_DISTANCE",rearOverride,sizeof(rearOverride));
+    if (rearOverrideSize && rearOverrideSize < sizeof(rearOverride)) {
+        char* end=nullptr;
+        const float distance=strtof(rearOverride,&end);
+        if (end!=rearOverride && !*end && _finite(distance) && distance>=0.0f) rearStaticCullDistance=distance;
+    }
+    if (rearStaticCullDistance > 0.0f) rearStaticCullDistance=std::clamp(rearStaticCullDistance,50.0f,5000.0f);
+    sprintf_s(msg,"REAR_STATIC_CULL distance=%.1f supplementalOnly=1 retainedOnly=1 refresh=%u\r\n",
+        rearStaticCullDistance,sectorfeed::rearRefreshFrames);
+    logText(msg);
     skipOcclusion=nocull_ini::readIntA("Culling","DisableOcclusionInRadius",1,ini)!=0;
     diagnostics=nocull_ini::readIntA("Culling","Diagnostics",1,ini)!=0;
     offscreenPedAnimation=nocull_ini::readIntA("Culling","AnimateOffscreenPeds",1,ini)!=0;
