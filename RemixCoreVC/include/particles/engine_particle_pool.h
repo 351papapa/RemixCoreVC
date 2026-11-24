@@ -58,6 +58,8 @@ constexpr PresetSpec specs[] = {
     {106, {1.f,.7f,.25f}, .95f, {5,2}, {.12f,.30f}, 180,320,-650,50,.12f},
     // Real rotor contact only; preserve tangent direction from the native event.
     {107, {1.f,.75f,.3f}, .95f, {7,3}, {.12f,.35f}, 240,450,-650,65,.15f},
+    // Low, slow-expanding smoke from the thermal haze sprite source in stock VC.
+    {23, {.78f,.82f,.73f}, .55f, {46,260}, {2.2f,3.4f}, 18,32,-8,50,.10f},
 };
 inline bool usesSeparateFireTimeline(int type) {
     return type==27 || type==59;
@@ -74,6 +76,41 @@ inline bool hidesNative(int type) {
     return type == 33 || type == 57 || type == 58 || type == 68 || type == 69 || type == 4 || type == 39 || (type>=42 && type<=45);
 }
 constexpr int presetCount = sizeof(specs)/sizeof(specs[0]);
+constexpr int tearGasPreset = presetCount - 1;
+static_assert(specs[tearGasPreset].type == 23, "The teargas preset must match the native particle ID");
+
+struct TearGasSource {
+    float x{}, y{}, z{}, distanceSq{};
+};
+
+struct TearGasSources {
+    std::array<TearGasSource, 4> entries{};
+    uint32_t frame{};
+    unsigned count{};
+
+    void clear() { count = 0; }
+
+    void observe(TearGasSource source, uint32_t currentFrame) {
+        if (!std::isfinite(source.distanceSq)) return;
+        if (frame != currentFrame) {
+            frame = currentFrame;
+            count = 0;
+        }
+        unsigned farthest = 0;
+        for (unsigned i = 0; i < count; ++i) {
+            const auto& entry = entries[i];
+            const float dx = entry.x - source.x, dy = entry.y - source.y, dz = entry.z - source.z;
+            if (dx * dx + dy * dy + dz * dz < .10f * .10f) return;
+            if (entry.distanceSq > entries[farthest].distanceSq) farthest = i;
+        }
+        if (count < entries.size()) {
+            entries[count++] = source;
+        } else if (source.distanceSq < entries[farthest].distanceSq) {
+            entries[farthest] = source;
+        }
+    }
+};
+
 struct Emitter {
     float x{}, y{}, z{};
     uint32_t time{};
@@ -83,6 +120,7 @@ struct Emitter {
     uint8_t variant{};
     float launchSpeed{};
     bool hullLocalAzimuth{}; // Verified left/right hull event; do not add slot-random yaw.
+    bool sternWash{};
     // Per-source width/height multiplier.  This is intentionally kept on the
     // short-lived emitter entry instead of mutating the shared particle
     // descriptor, so ordinary traffic and the other wheels remain unchanged.
@@ -100,7 +138,7 @@ struct Pool {
         return uint8_t(randomState & 15);
     }
     void clear() { for (auto& e : entries) e.kind = -1; }
-    void observe(int kind, float x, float y, float z, uint32_t now, uint32_t frame = 0, float vx = 0, float vy = 0, float vz = 1, bool hullLocalAzimuth = false) {
+    void observe(int kind, float x, float y, float z, uint32_t now, uint32_t frame = 0, float vx = 0, float vy = 0, float vz = 1, bool hullLocalAzimuth = false, bool sternWash = false) {
         if (kind < 0 || kind >= presetCount) return;
         if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) return;
         Emitter* free = nullptr;
@@ -114,7 +152,7 @@ struct Pool {
             }
             const float dx = x-e.x, dy = y-e.y, dz = z-e.z;
             const float d = dx*dx + dy*dy + dz*dz;
-            if (e.kind == kind && e.hullLocalAzimuth == hullLocalAzimuth && d < nearestSq) { nearest = &e; nearestSq = d; }
+            if (e.kind == kind && e.hullLocalAzimuth == hullLocalAzimuth && e.sternWash == sternWash && d < nearestSq) { nearest = &e; nearestSq = d; }
         }
         auto* e = nearest ? nearest : free;
         if (e) {
@@ -123,6 +161,7 @@ struct Pool {
             *e = {x, y, z, now, kind, frame};
             e->variant = variant;
             e->hullLocalAzimuth = hullLocalAzimuth;
+            e->sternWash = sternWash;
             const float len = std::sqrt(vx*vx + vy*vy + vz*vz);
             if(isFountain(specs[kind].type)) e->launchSpeed=fountainSpeed(len);
             if (std::isfinite(len) && len > .00001f) {

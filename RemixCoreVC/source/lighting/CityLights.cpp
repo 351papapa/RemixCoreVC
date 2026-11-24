@@ -35,6 +35,7 @@
 #include <cstdlib>
 #include <cerrno>
 #include <algorithm>
+#include <new>
 #include <cstdarg>
 #include <unordered_map>
 #include <unordered_set>
@@ -1146,6 +1147,89 @@ bool CityLights_SuppressesPointLight(int index) {
 // ============================================================
 // World-anchored additional_coronas
 // ============================================================
+
+namespace {
+constexpr float kNativeCellSize = 4.0f;
+constexpr std::size_t kMinIndexedLights = 128;
+
+struct NativeLightCell {
+    uint64_t cell;
+    float x, y, z;
+};
+using NativeLightGrid = std::vector<NativeLightCell>;
+NativeLightGrid g_cityPointGrid;
+NativeLightGrid g_cityCoronaGrid;
+
+bool gridCoordinate(float value) {
+    return std::isfinite(value) && value >= -100000.0f && value <= 100000.0f;
+}
+
+int nativeCell(float value) {
+    return int(std::floor(value / kNativeCellSize));
+}
+
+uint64_t nativeCellKey(int x, int y) {
+    return (uint64_t(uint32_t(x)) << 32) | uint32_t(y);
+}
+
+template<class Lights>
+void rebuildGrid(NativeLightGrid& grid, const Lights& lights) {
+    grid.clear();
+    if (lights.size() < kMinIndexedLights)
+        return;
+    try {
+        grid.reserve(lights.size());
+        for (const auto& light : lights) {
+            if (!gridCoordinate(light.x) || !gridCoordinate(light.y)) {
+                grid.clear();
+                return;
+            }
+            grid.push_back({nativeCellKey(nativeCell(light.x), nativeCell(light.y)), light.x, light.y, light.z});
+        }
+        std::sort(grid.begin(), grid.end(),
+            [](const auto& first, const auto& second) { return first.cell < second.cell; });
+    } catch (const std::bad_alloc&) {
+        grid.clear();
+    }
+}
+
+void rebuildCityNativeGrids() {
+    static const bool enabled = coreini::readIntA(
+        "RTXLights.CityLights", "NativeDedupGrid", 0, ".\\VCRTXRemix\\RemixCore.ini") != 0;
+    if (!enabled)
+        return;
+    rebuildGrid(g_cityPointGrid, g_collectedLights);
+    rebuildGrid(g_cityCoronaGrid, g_collectedCoronas);
+}
+
+bool nearGrid(const NativeLightGrid& grid, float x, float y, float z,
+              float radius, float limit, bool (*fallback)(float, float, float)) {
+    if (grid.empty() || !gridCoordinate(x) || !gridCoordinate(y))
+        return fallback(x, y, z);
+    for (int cy = nativeCell(y - radius); cy <= nativeCell(y + radius); ++cy) {
+        for (int cx = nativeCell(x - radius); cx <= nativeCell(x + radius); ++cx) {
+            const uint64_t key = nativeCellKey(cx, cy);
+            auto light = std::lower_bound(grid.begin(), grid.end(), key,
+                [](const auto& item, uint64_t cell) { return item.cell < cell; });
+            for (; light != grid.end() && light->cell == key; ++light) {
+                const float dx = x - light->x, dy = y - light->y, dz = z - light->z;
+                if (dx * dx + dy * dy + dz * dz < limit)
+                    return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool cityNearPoint(float x, float y, float z) {
+    return nearGrid(g_cityPointGrid, x, y, z, 0.2f, 0.04f, NearAL);
+}
+
+bool cityNearCorona(float x, float y, float z) {
+    return nearGrid(g_cityCoronaGrid, x, y, z, 3.0f, 9.0f, NearNativeCorona);
+}
+}
+
 static void CitySubmitAdditional(const RwV3d& cam, float farClip, float timeAlpha, unsigned int ms,
     int curArea, bool gateOutdoor) {
     if (!g_cityAdditionalCoronas) return;
@@ -1204,8 +1288,8 @@ static void CitySubmitAdditional(const RwV3d& cam, float farClip, float timeAlph
         // suppressed, and the moved light is deliberately output at its new
         // position. Degraded (original-not-found) lines keep the dedup.
         if (!relocated && !diskTakeover && dist < kCityDedupNearDist) {
-            if (NearNativeCorona(c.x, c.y, c.z)) continue;
-            if (NearAL(c.x, c.y, c.z)) continue;
+            if (cityNearCorona(c.x, c.y, c.z)) continue;
+            if (cityNearPoint(c.x, c.y, c.z)) continue;
         }
 
         // Per-corona tobj window from the dat. (19, 7) keeps the legacy
@@ -1378,6 +1462,7 @@ void CityLights_Submit() {
         // the area gate; must run before CitySubmitAdditional).
         CityDiskTakeoverPass(curArea, gateOutdoor);
         BridgeNativeTakeover(curArea, gateOutdoor);
+        rebuildCityNativeGrids();
 
         unsigned int nTime = (unsigned int)CClock::ms_nGameClockHours * 60u + (unsigned int)CClock::ms_nGameClockMinutes;
         bool gateNight = CClock::GetIsTimeInRange(19, 7);
@@ -1423,8 +1508,8 @@ void CityLights_Submit() {
                 // Skip lamps already covered by a native corona / pointlight near
                 // the player to avoid doubling.
                 if (dist < kCityDedupNearDist) {
-                    if (NearNativeCorona(lamp.x, lamp.y, lamp.z)) { cNearCor++; continue; }
-                    if (NearAL(lamp.x, lamp.y, lamp.z)) { cNearAL++; continue; }
+                    if (cityNearCorona(lamp.x, lamp.y, lamp.z)) { cNearCor++; continue; }
+                    if (cityNearPoint(lamp.x, lamp.y, lamp.z)) { cNearAL++; continue; }
                 }
 
                 auto dit = g_cityDefs.find(lamp.modelIndex);
@@ -1489,8 +1574,8 @@ void CityLights_Submit() {
                 BridgeKey(static_cast<uint32_t>(lamp.entity), lamp.modelIndex,
                           static_cast<uint32_t>(lamp.defIndex))) != 0;
             if (!nativeTakeover && dist < kCityDedupNearDist) {
-                if (NearNativeCorona(lamp.x, lamp.y, lamp.z)) { cNearCor++; continue; }
-                if (NearAL(lamp.x, lamp.y, lamp.z)) { cNearAL++; continue; }
+                if (cityNearCorona(lamp.x, lamp.y, lamp.z)) { cNearCor++; continue; }
+                if (cityNearPoint(lamp.x, lamp.y, lamp.z)) { cNearAL++; continue; }
             }
 
             auto dit = g_cityDefs.find(lamp.modelIndex);

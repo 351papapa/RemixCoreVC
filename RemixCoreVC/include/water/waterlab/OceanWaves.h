@@ -6,8 +6,8 @@ namespace waterlab {
 struct WaveOffset { float x=0,y=0,z=0; };
 inline WaveOffset oceanWave(float x,float y,float time,float amplitude,float wavelength,float steepness) {
   constexpr float directions[4][2]={{0.96f,0.28f},{-0.6f,0.8f},{0.28f,-0.96f},{0.8f,0.6f}};
-  constexpr float weights[4]={1.0f,0.48f,0.24f,0.3f};
-  constexpr float lengths[4]={1.0f,0.61f,0.37f,1.73f};
+  constexpr float weights[4]={.92f,.43f,.22f,.54f};
+  constexpr float lengths[4]={1.f,.61f,.37f,1.95f};
   WaveOffset out;
   amplitude=std::clamp(amplitude,0.0f,2.0f);wavelength=std::clamp(wavelength,6.0f,40.0f);
   float slope=0;

@@ -40,6 +40,7 @@ inline constexpr const char* engineSections[]={
     "BoatSplash","HeliDust","HeliWaterMist","GunFlash","GunFlashNoAnim","GunSmoke","GunSmoke2","RocketSmoke",
     "ImpactSparks","ImpactDebris","WheelSpray","WakeSplash","Blood","BloodSmall","BloodSpurt","BloodMist","ChainsawSparks","FootSplash",
     "LiveFire","LiveFireSmoke","ExplosionMedium","ExplosionLarge","ExplosionMediumFast","ExplosionLargeFast",
-    "VehicleExplosionFire","VehicleExplosionSmoke","VehicleExplosionSparks","FountainVertical","FountainHorizontal","SeawaysSplash","BurstTyreSparks","RotorCollisionSparks"
+    "VehicleExplosionFire","VehicleExplosionSmoke","VehicleExplosionSparks","FountainVertical","FountainHorizontal","SeawaysSplash","BurstTyreSparks","RotorCollisionSparks",
+    "TearGas"
 };
 }

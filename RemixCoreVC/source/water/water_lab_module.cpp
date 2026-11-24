@@ -11,6 +11,7 @@
 #include <cstring>
 #include <cstdlib>
 #include <vector>
+#include <new>
 #include "CPed.h"
 #include "CCamera.h"
 #include "CBoat.h"
@@ -18,6 +19,10 @@
 #include "CSimpleModelInfo.h"
 #include "CPools.h"
 #include "CStreaming.h"
+#include "CProjectileInfo.h"
+#include "CBulletTraces.h"
+#include "CWorld.h"
+#include "CTimer.h"
 #include "enums/eModelID.h"
 #include "enums/eVehicleType.h"
 #include <remixapi/bridge_remix_api.h>
@@ -27,6 +32,7 @@
 #include "OceanWaves.h"
 #include "WaterContact.h"
 #include "FootWake.h"
+#include "waterlab/WeaponWaterEffects.h"
 #include "eWeather.h"
 #include "CColPoint.h"
 #include "SurfaceFoam.h"
@@ -38,6 +44,8 @@ namespace waterlab {
 using SceneFn = void(__cdecl*)();
 SceneFn originalScene = nullptr;
 SceneFn originalFarWater=nullptr,originalNearWater=nullptr;
+unsigned weaponTraceHooks=0,weaponDetonationHooks=0;
+bool weaponSniperHook=false,weaponProjectileHook=false;
 template<class T> T& at(uintptr_t address) { return *reinterpret_cast<T*>(address); }
 
 bool readable(const void* p, size_t bytes) {
@@ -67,8 +75,106 @@ bool nativeWater(float x,float y,float& level) {
   level=at<float>(0x78D658+4*id);return std::isfinite(level);
 }
 
+// Find the first descending crossing in a wet cell, even if the muzzle and
+// the endpoint are both above dry cells. Long shots advance by native 32 m
+// water cell boundaries, not by repeating a physics raycast.
+bool waterCrossing(const CVector& from,const CVector& to,CVector& hit) {
+  const CVector delta=to-from;
+  if(!std::isfinite(from.x+from.y+from.z+delta.x+delta.y+delta.z)||
+     std::abs(from.x)>8192.f||std::abs(from.y)>8192.f||
+     delta.z>=-.001f||std::abs(delta.x)+std::abs(delta.y)>1024.f)return false;
+  struct Axis {
+    int cell,step;
+    float next,interval;
+  };
+  const auto axis=[](float start,float movement,float mapOffset) {
+    const float coordinate=(start+mapOffset)/32.f;
+    int cell=static_cast<int>(std::floor(coordinate));
+    if(std::abs(movement)<.00001f)return Axis{cell,0,2.f,2.f};
+    const int step=movement>0.f?1:-1;
+    if(step<0&&coordinate==float(cell))--cell;
+    const float interval=32.f/std::abs(movement);
+    const float edge=float(step>0?cell+1:cell);
+    return Axis{cell,step,std::abs(edge-coordinate)*interval,interval};
+  };
+  auto x=axis(from.x,delta.x,2448.f),y=axis(from.y,delta.y,2048.f);
+  float cursor=0.f;
+  for(unsigned cell=0;cell<48&&cursor<1.f;++cell){
+    const float next=std::min(1.f,std::min(x.next,y.next));
+    float level=0.f;
+    if(nativeWater((x.cell+.5f)*32.f-2448.f,(y.cell+.5f)*32.f-2048.f,level)){
+      const float t=(level-from.z)/delta.z;
+      if(t>=cursor&&t<=next){
+        const CVector contact(from.x+delta.x*t,from.y+delta.y*t,level);
+        float contactLevel=0.f;
+        if(nativeWater(contact.x,contact.y,contactLevel)&&contactLevel==level){
+          hit=contact;
+          return true;
+        }
+      }
+    }
+    if(x.next<=next){x.cell+=x.step;x.next+=x.interval;}
+    if(y.next<=next){y.cell+=y.step;y.next+=y.interval;}
+    cursor=next;
+  }
+  return false;
+}
+
+struct WeaponWaterContact {
+  WeaponSpray spray{};
+  DWORD time=0;
+  bool pending=false,sprayPending=false,reboundPending=false,seen=false;
+};
+
 class WaterLab {
 public:
+  bool weaponEffectsActive() const {
+    return weaponEffects&&enabled&&controls.enabled&&mode==2&&placed&&oceanReady&&
+      !failed&&!testFreezeWater&&!testSkipWaterDraw&&snapshotMs<0&&
+      !CTimer::m_UserPause&&!CTimer::m_CodePause&&at<int>(0x978810)==0;
+  }
+  bool weaponTrace(const CVector& from,const CVector& to,WeaponWaterEvent kind){
+    if(!weaponEffectsActive())return false;
+    CVector hit{};
+    if(!waterCrossing(from,to,hit))return false;
+    queueWeaponImpact(hit,kind,1.f);
+    return true;
+  }
+  void weaponExplosion(const CVector& pos,float radius){
+    if(!weaponEffectsActive()||!std::isfinite(pos.z)||!std::isfinite(radius)||radius<=0.f)return;
+    float water=0.f;
+    if(!nativeWater(pos.x,pos.y,water))return;
+    const float depth=water-pos.z;
+    if(depth<-1.35f||depth>7.f)return;
+    const float gain=std::clamp(radius/7.f,.35f,1.f)*(1.f-std::max(depth,0.f)/8.f);
+    if(gain>.08f)queueWeaponImpact(CVector(pos.x,pos.y,water),WeaponWaterEvent::Explosion,gain);
+  }
+  size_t collectWeaponSprays(std::array<WeaponSpray,kWeaponSprayCount>& sprays){
+    if(!weaponEffectsActive())return 0;
+    size_t count=0;
+    const DWORD now=GetTickCount();
+    for(auto it=weaponContacts.rbegin();it!=weaponContacts.rend();++it){
+      if(!it->sprayPending)continue;
+      it->sprayPending=false;
+      if (now-it->time >= 120) continue;
+      auto spray = it->spray;
+      float surfaceZ = spray.z;
+      float gradientX = 0.f, gradientY = 0.f;
+      if (foamHeight(spray.x, spray.y, surfaceZ, gradientX, gradientY) &&
+          std::isfinite(surfaceZ) && std::abs(surfaceZ - spray.z) <= 0.8f) {
+        spray.z = surfaceZ;
+      }
+      sprays[count++] = spray;
+    }
+    return count;
+  }
+  bool sternWashSurface(float x,float y,float z,float& level) const {
+    // The nozzle must be near the native water surface. This suppresses spray
+    // when the boat is airborne or the stern has reached dry land.
+    return boatPropWash&&enabled&&controls.enabled&&mode==2&&oceanReady&&!failed&&
+      !testFreezeWater&&!testSkipWaterDraw&&snapshotMs<0&&at<int>(0x978810)==0&&
+      std::isfinite(z)&&nativeWater(x,y,level)&&z>=level-.9f&&z<=level+.42f;
+  }
   bool replacesNativeWater() const { return !testSkipWaterDraw&&hideNativeWater&&enabled&&controls.enabled&&(snapshotMs>=0||gpuSurfaceFrame)&&mode==2&&placed&&oceanReady&&!failed&&at<int>(0x978810)==0; }
   void prepareFrame() {
     if (!initialized) initialize();
@@ -80,6 +186,7 @@ public:
     const bool active=enabled&&controls.enabled;
     if(active!=wasActive){
       placed=false;oceanReady=false;lastTime=0;ballActive=false;
+      weaponContacts={};
       field.reset();const float life=footWake.lifetime;footWake={};footWake.lifetime=life;pedWaterImpact={};pedWakeTime=0;
       objectContacts.clear();vehicleContacts.clear();
       if(!active&&apiReady){
@@ -171,6 +278,7 @@ public:
       interactWorld(dt);
       footWake.advance(dt);
       interactFeet(ped,dt);
+      applyWeaponImpacts();
       updateBall(dt);
       waveTime+=dt*controls.speed;
       field.propagationSpeed=controls.propagationSpeed;field.dampingRate=controls.damping;
@@ -192,6 +300,11 @@ public:
         now,mode,originX,originY,baseZ,ped->pos.x,ped->pos.y,ped->pos.z,lo,hi,impactCount,drawCount,lastStatus,surfaceFoam.alive);
       log("Foam: shore=%u wake=%u alive=%u contact=%u objectContact=%u",surfaceFoam.shoreCount,surfaceFoam.wakeCount,surfaceFoam.alive,surfaceFoam.contactCount,objectFoamContacts);
       log("Contact pools objects=%u vehicles=%u sampled=%u lastObjectBottom=%.3f feet=%u footRadius=%.3f footStrength=%.3f soleOffset=%.3f",unsigned(objectContacts.size()),unsigned(vehicleContacts.size()),objectsSampled,lastObjectBottom,footImpactCount,footRadius,footStrength,footSoleOffset);
+      if(weaponImpactCounts[0]||weaponImpactCounts[1]||weaponImpactCounts[2]){
+        log("Weapon water impacts: bullets=%u entries=%u explosions=%u",
+            weaponImpactCounts[0],weaponImpactCounts[1],weaponImpactCounts[2]);
+        weaponImpactCounts={};
+      }
       float surfaceLo=0,surfaceHi=0;for(const auto& p:surfacePositions){surfaceLo=std::min(surfaceLo,p.z);surfaceHi=std::max(surfaceHi,p.z);}
       log("Water controls live=%d amplitude=%.2f wavelength=%.2f interaction=%.2f radius=%.2f surface=%.3f..%.3f solverHz=%d",sharedControls&&GetTickCount()-controls.tick<2000,controls.amplitude,controls.wavelength,controls.interactionStrength,controls.interactionRadius,surfaceLo,surfaceHi,controls.reduceOffscreen&&!inExpandedView()?30:120);
       log("WaterLab CPU including API submission: average=%.3f ms max=%.3f ms samples=%u",cpuTotalMs/std::max(cpuSamples,1u),cpuMaxMs,cpuSamples);
@@ -203,6 +316,97 @@ public:
     }
   }
 private:
+  bool weaponEffects=true;
+  bool boatPropWash=true;
+  std::array<WeaponWaterContact,kWeaponSprayCount> weaponContacts{};
+  std::array<unsigned,3> weaponImpactCounts{};
+
+  void queueWeaponImpact(const CVector& hit,WeaponWaterEvent kind,float gain){
+    const auto* camera=TheCamera.m_pRwCamera;
+    auto* frame=camera?RwCameraGetFrame(camera):nullptr;
+    if(!frame)return;
+    const auto& view=*RwFrameGetLTM(frame);
+    const float x=hit.x-view.pos.x,y=hit.y-view.pos.y,z=hit.z-view.pos.z;
+    const float maxDistance=kind==WeaponWaterEvent::Explosion?70.f:45.f;
+    if(x*x+y*y+z*z>maxDistance*maxDistance)return;
+    const float depth=x*view.at.x+y*view.at.y+z*view.at.z;
+    const float margin=kind==WeaponWaterEvent::Explosion?11.f:3.f;
+    if(depth<-margin||
+       std::abs(x*view.right.x+y*view.right.y+z*view.right.z)>std::max(depth,0.f)*camera->viewWindow.x+margin||
+       std::abs(x*view.up.x+y*view.up.y+z*view.up.z)>std::max(depth,0.f)*camera->viewWindow.y+margin)return;
+
+    constexpr size_t slotEnd[]={0,6,9,kWeaponSprayCount};
+    const size_t group=static_cast<size_t>(kind);
+    const DWORD now=GetTickCount();
+    const DWORD interval=kind==WeaponWaterEvent::Explosion?340:175;
+    const float mergeDistance=kind==WeaponWaterEvent::Bullet?.65f:.22f;
+    WeaponWaterContact* available=nullptr;
+    for(size_t i=slotEnd[group];i<slotEnd[group+1];++i){
+      auto& entry=weaponContacts[i];
+      if(!entry.seen||now-entry.time>=interval){
+        if(!available)available=&entry;
+        continue;
+      }
+      const float dx=hit.x-entry.spray.x,dy=hit.y-entry.spray.y,dz=hit.z-entry.spray.z;
+      if(dx*dx+dy*dy+dz*dz<mergeDistance*mergeDistance)return;
+    }
+    if(available){
+      const auto slot=static_cast<uint8_t>(available-weaponContacts.data());
+      *available={{hit.x,hit.y,hit.z,gain,kind,slot},now,true,false,false,true};
+    }
+  }
+
+  void applyWeaponImpacts(){
+    if(!weaponEffectsActive())return;
+    const DWORD now=GetTickCount();
+    const float master=std::clamp(controls.interactionStrength,0.f,1.f);
+    for(auto it=weaponContacts.rbegin();it!=weaponContacts.rend();++it){
+      if(!it->pending&&!it->reboundPending)continue;
+      const auto& spray=it->spray;
+      const DWORD age=now-it->time;
+      const float x=spray.x-originX,y=spray.y-originY;
+      const bool inField=x>0&&y>0&&x<field.extent&&y<field.extent;
+      if(it->reboundPending&&age>=145){
+        it->reboundPending=false;
+        if(age<300&&inField&&master>0.f){
+          field.impulse(x,y,1.4f+1.9f*spray.gain,(1.2f+3.2f*spray.gain)*master);
+        }
+      }
+      if(!it->pending)continue;
+      it->pending=false;
+      if(age>=120)continue;
+      const bool blast=spray.kind==WeaponWaterEvent::Explosion;
+      if(blast){
+        // The wet grid can reach under a dock or shoreline terrain. Reject a
+        // solid surface between the explosion's spray and the water plane.
+        CColPoint point{};
+        CEntity* entity=nullptr;
+        if(CWorld::ProcessVerticalLine(CVector(spray.x,spray.y,spray.z+1.1f),spray.z-.06f,
+             point,entity,true,false,false,true,true,false,nullptr))continue;
+      }
+      it->sprayPending=true;
+      ++weaponImpactCounts[static_cast<size_t>(spray.kind)];
+      if(master<=0.f)continue;
+      const float nearStart=fineStart(),nearEnd=nearStart+90*fineSpacing();
+      if(blast&&inField){
+        // Give the depression time to spread before the water rises back.
+        field.impulse(x,y,2.3f+3.2f*spray.gain,-(2.2f+5.6f*spray.gain)*master);
+        it->reboundPending=true;
+        emitFoam(x,y,0,0,spray.gain);
+        ++impactCount;
+      }
+      if(x<nearStart||y<nearStart||x>nearEnd||y>nearEnd)continue;
+      // Weapon rings may use an idle analytic splash slot. Pedestrian and
+      // object splashes still own their existing overwrite and lifetime rules.
+      for(auto& ring:footWake.splashes){
+        if(ring.age<2.f&&ring.gain>0.f)continue;
+        const float gain=blast?1.8f:spray.kind==WeaponWaterEvent::Projectile?.49f:.23f;
+        ring={spray.x,spray.y,0.f,gain*spray.gain*master};
+        break;
+      }
+    }
+  }
+
   WaveField field;
   GpuWaterBridge gpuBridge;
   bool gpuSurfaceFrame=false;
@@ -314,6 +518,10 @@ private:
   std::array<std::vector<uint32_t>,tileCount> meshTopology{};
   float meshSpacing=-1,meshFineStart=-1;
   uint64_t nearSeaContentHash=0,farSeaContentHash=0;
+  std::vector<remixapi_HardcodedVertex> seaVertices;
+  std::vector<uint32_t> seaIndices;
+  bool seaBuffersReady=false,seaRetryPending=false;
+  DWORD seaFailureTime=0;
   std::array<remixapi_Transform,256> bones{};
   // Caustics: a scrolling emissive sheet a little under the water plane.
   //
@@ -358,6 +566,14 @@ private:
   DWORD lastConfig=0,lastLog=0,lastApiAttempt=0;
   unsigned lastTime=0,impactCount=0,drawCount=0;
   float originX=0,originY=0,baseZ=0,elapsed=0,nextImpulse=1;
+  struct CoverageKey {
+    float x=0.f,y=0.f,spacing=0.f,fineBase=0.f,fineStep=0.f;
+    int mode=-1;
+    bool operator==(const CoverageKey&) const=default;
+  };
+  CoverageKey coverageKey{};
+  std::array<uint8_t,128*128> coverageCells{};
+  std::array<float,48> coverageLevels{};
 
 
 
@@ -380,10 +596,16 @@ private:
     strcpy_s(logPath,GameLogPath("WaterLab.log"));
     strcat_s(iniPath,"WaterLab.ini"); initialized=true;
     readConfig(); log("WaterLab GPU bridge surface-v1/simulation-v3; Runtime master switch, original water fallback, five-second pedestrian wake; native buoyancy unchanged.");
+    log("Weapon water hooks: traces=%u/6 sniper=%d projectile=%d detonations=%u/2",
+        weaponTraceHooks,weaponSniperHook,weaponProjectileHook,weaponDetonationHooks);
   }
   void readConfig() {
     const bool wasEnabled=enabled;
     enabled=coreini::readIntA("WaterLab","Enabled",0,iniPath)!=0;
+    const bool nextWeaponEffects=coreini::readIntA("WaterLab","WeaponWaterEffects",1,iniPath)!=0;
+    if(weaponEffects!=nextWeaponEffects)weaponContacts={};
+    weaponEffects=nextWeaponEffects;
+    boatPropWash=coreini::readIntA("WaterLab","BoatPropWash",1,iniPath)!=0;
     const int newMode=coreini::readIntA("WaterLab","Mode",0,iniPath);
     if(newMode!=mode || (enabled&&!wasEnabled)) { placed=false;lastTime=0;oceanReady=false; }
     mode=std::clamp(newMode,0,2);
@@ -733,6 +955,11 @@ private:
     ++shiftCount;log("Domain shift %u: cells %d %d; origin %.3f %.3f",shiftCount,sx,sy,originX,originY);
   }
   bool spawnTestBoat(CPed* ped) {
+    auto enterTestVehicle = [ped](CVehicle* vehicle) {
+      // WarpPedIntoCar needs the driver objective before it grants player control.
+      reinterpret_cast<void(__thiscall*)(CPed*,int,void*)>(0x521F10)(ped,18,vehicle);
+      reinterpret_cast<void(__thiscall*)(CPed*,CVehicle*)>(0x4EF8B0)(ped,vehicle);
+    };
     auto readCoordinate=[&](const char* key,float fallback,float& out){
       char value[64]{};coreini::readStringA("WaterLab",key,"",value,sizeof(value),iniPath);
       char* end=nullptr;const float parsed=std::strtof(value,&end);
@@ -777,7 +1004,7 @@ private:
     if(testBoat){
       testBoat->Teleport(CVector(testX,testY,testZ));
       testBoat->m_vecMoveSpeed=CVector(0,0,0);testBoat->m_vecTurnSpeed=CVector(0,0,0);
-      if(ped->m_pVehicle!=testBoat)reinterpret_cast<void(__thiscall*)(CPed*,CVehicle*)>(0x4EF8B0)(ped,testBoat);
+      if (ped->m_pVehicle != testBoat) enterTestVehicle(testBoat);
       if(testBoat->m_pDriver!=ped){
         for(auto& passenger:testBoat->m_passengers)if(passenger==ped)passenger=nullptr;
         reinterpret_cast<void(__thiscall*)(CVehicle*,CPed*)>(0x5B89F0)(testBoat,ped);
@@ -820,8 +1047,7 @@ private:
     if(coreini::readIntA("WaterLab","TestNoon",0,iniPath)){
       at<unsigned char>(0xA10B6B)=12;at<unsigned char>(0xA10B92)=0;
     }
-    reinterpret_cast<void(__thiscall*)(CPed*,int,void*)>(0x521F10)(ped,18,testBoat);
-    reinterpret_cast<void(__thiscall*)(CPed*,CVehicle*)>(0x4EF8B0)(ped,testBoat);
+    enterTestVehicle(testBoat);
     for(auto& passenger:testBoat->m_passengers)if(passenger==ped)passenger=nullptr;
     reinterpret_cast<void(__thiscall*)(CVehicle*,CPed*)>(0x5B89F0)(testBoat,ped);
     placed=false;
@@ -937,57 +1163,96 @@ private:
         if(entity->m_nType==ENTITY_TYPE_VEHICLE&&vehicleFoam)surfaceFoam.impact(wx,wy,footprint.radius,5);
       }
       if(entity->m_nModelIndex==526)lastObjectBottom=bottom;
-      // Every vehicle straddling the waterline drags the same directional V wake
-      // the pedestrian uses, so a car or boat entering water leaves a triangular
-      // trail. The old branch emitted two opposed radial craters
-      // (disturb(..., force*side): +force on one side, -force on the other),
-      // which is a dipole - it never formed a V, and because it was a radial
-      // Gaussian on the 3.2-unit coarse grid it drew as a blocky blob.
       const bool vehicle=entity->m_nType==ENTITY_TYPE_VEHICLE;
-      float waterZ;
+      float waterZ=0;
       const bool wet=nativeWater(wx,wy,waterZ)&&bottom<waterZ&&wz+hz>waterZ;
       const bool boat=vehicle&&static_cast<CVehicle*>(entity)->m_nVehicleClass==VEHICLE_BOAT;
       // Objects use runtime intersection foam only; the wake field is reserved for vehicles.
       if(foamEnabled&&vehicle&&vehicleFoam&&!boat&&wet&&state.valid)bodyFoamLine(entity,state,wx,wy,waterZ,speed,dt);
       else {state.contactTime=0;state.contactFade=0;}
-      const bool canWake=state.valid&&vehicle&&wet&&speed>.2f&&std::isfinite(dx+dy)&&field.contains(wx-originX,wy-originY);
+      const bool canWake=state.valid&&vehicle&&wet&&speed>(boat?.45f:.2f)&&std::isfinite(dx+dy)&&field.contains(wx-originX,wy-originY);
       if(canWake){
-        const float ux=dx/std::max(speed*dt,.001f),uy=dy/std::max(speed*dt,.001f);
-        const float halfLength=std::abs(ux*entity->right.x+uy*entity->right.y)*h.x
-          +std::abs(ux*entity->up.x+uy*entity->up.y)*h.y;
-        gpuBridge.addForce(wx-ux*halfLength,wy-uy*halfLength,dx/dt,dy/dt,
-          std::clamp(h.x,.35f,3.f),std::max(halfLength,.6f));
+        const float distance=std::max(speed*dt,.001f);
+        const float ux=dx/distance,uy=dy/distance;
+        const float along=ux*entity->up.x+uy*entity->up.y;
+        const float halfLength=std::abs(ux*entity->right.x+uy*entity->right.y)*h.x+std::abs(along)*h.y;
+        const float forceLength=std::max(halfLength,.6f);
+        const float forceOffset=boat?forceLength:halfLength;
+        const float immersion=boat?std::clamp((waterZ-bottom)/std::max(hz,.25f),0.f,1.f):1.f;
+        const float forceGain=boat?.45f+.55f*immersion:1.f;
+        // The hull pass reconstructs its pressure center one force length ahead.
+        gpuBridge.addForce(wx-ux*forceOffset,wy-uy*forceOffset,dx/dt*forceGain,dy/dt*forceGain,
+          std::clamp(h.x,.35f,3.f),forceLength,boat);
+        const float shoulderAlong=boat?.34f*h.y*std::clamp(2.f*along,-1.f,1.f):0.f;
+        const float shoulderX=wx+entity->up.x*shoulderAlong;
+        const float shoulderY=wy+entity->up.y*shoulderAlong;
+        const float boatMotion=boat?std::clamp((speed-.45f)/5.5f,0.f,1.f):1.f;
         state.wakeTime+=dt;
         if(state.wakeTime>=.1f){
           state.wakeTime=0;
           const float halfWidth=std::clamp((std::max)(h.x,0.0f),.3f,3.0f);
-          footWake.emit(wx,wy,dx,dy,halfWidth,
-            std::clamp(footprint.impactGain()*.8f,.25f,1.0f),speed,halfWidth,3.0f);
+          const float gain=std::clamp(footprint.impactGain()*.8f,.25f,1.0f);
+          if(boat){
+            const float fallback=(gpuBridge.flowFlags&watersim::kHullWater)?.48f:.80f;
+            footWake.emit(shoulderX,shoulderY,dx,dy,halfWidth*(.65f+.27f*immersion),
+              gain*fallback*boatMotion*immersion,speed,halfWidth,3.0f);
+          }else{
+            footWake.emit(wx,wy,dx,dy,halfWidth,gain,speed,halfWidth,3.0f);
+          }
         }
-      } else state.wakeTime=0;
-      if(vehicle&&vehicleFoam&&foamEnabled){
-        if(canWake){
+        if(vehicleFoam&&foamEnabled){
           state.submergedTime=0;state.foamTime+=dt;
           if(state.foamTime>=.1f){
             state.foamTime=std::fmod(state.foamTime,.1f);
-            const float inv=1/std::max(std::sqrt(dx*dx+dy*dy),.001f),ux=dx*inv,uy=dy*inv;
             const float width=std::clamp(h.x,.35f,3.0f);
-            const float length=std::abs(ux*entity->right.x+uy*entity->right.y)*h.x+std::abs(ux*entity->up.x+uy*entity->up.y)*h.y;
-            const float tx=wx-ux*length,ty=wy-uy*length;
-            for(float side:{-1.0f,0.0f,1.0f}){
-              const float spread=(side*.85f+(foamRandom(surfaceFoam.wakeCount+11)-.5f)*.7f)*width;
-              surfaceFoam.emit(false,tx-uy*spread,ty+ux*spread,-uy*side*.55f-ux*.7f,ux*side*.55f-uy*.7f,
-                std::clamp(.55f+speed*.06f,.6f,1.35f),surfaceFoam.lifetime*(.8f+.4f*foamRandom(surfaceFoam.wakeCount)));
+            if(boat){
+              const float throttle=std::clamp(std::abs(static_cast<CVehicle*>(entity)->m_fGasPedal),0.f,1.f);
+              const float sternAlong=-h.y*.96f;
+              const float scatter=(foamRandom(surfaceFoam.wakeCount+11)-.5f)*width*.42f;
+              const float sternX=wx+entity->up.x*sternAlong+entity->right.x*scatter;
+              const float sternY=wy+entity->up.y*sternAlong+entity->right.y*scatter;
+              const float sternBottom=wz+entity->up.z*sternAlong-entity->at.z*h.z*.88f;
+              float level=0;
+              if(boatMotion>.04f&&nativeWater(sternX,sternY,level)&&std::abs(level-waterZ)<.1f&&sternBottom<level){
+                const float churn=boatMotion*immersion*(.23f+.77f*throttle);
+                surfaceFoam.emit(false,sternX,sternY,-ux*(.35f+.73f*churn),-uy*(.35f+.73f*churn),
+                  std::clamp(width*(.25f+.55f*churn),.20f,1.3f),surfaceFoam.lifetime);
+              }
+              for(float side:{-1.f,1.f}){
+                const float sideOffset=(.80f+.15f*foamRandom(surfaceFoam.wakeCount+2))*h.x*side;
+                const float x=shoulderX+entity->right.x*sideOffset;
+                const float y=shoulderY+entity->right.y*sideOffset;
+                const float bottomZ=wz+entity->up.z*shoulderAlong+entity->right.z*sideOffset-entity->at.z*h.z*.88f;
+                if(!nativeWater(x,y,level)||std::abs(level-waterZ)>=.1f)continue;
+                const float edgeWet=std::clamp((level-bottomZ)/std::max(h.z,.25f),0.f,1.f);
+                const float aeration=boatMotion*edgeWet;
+                if(aeration<.10f)continue;
+                const float lateral=side*(.36f+.60f*aeration);
+                surfaceFoam.emit(false,x,y,entity->right.x*lateral-ux*.34f,entity->right.y*lateral-uy*.34f,
+                  std::clamp(width*(.14f+.29f*aeration),.18f,.82f),surfaceFoam.lifetime);
+              }
+            }else{
+              const float tx=wx-ux*halfLength,ty=wy-uy*halfLength;
+              for(float side:{-1.0f,0.0f,1.0f}){
+                const float spread=(side*.85f+(foamRandom(surfaceFoam.wakeCount+11)-.5f)*.7f)*width;
+                surfaceFoam.emit(false,tx-uy*spread,ty+ux*spread,-uy*side*.55f-ux*.7f,ux*side*.55f-uy*.7f,
+                  std::clamp(.55f+speed*.06f,.6f,1.35f),surfaceFoam.lifetime*(.8f+.4f*foamRandom(surfaceFoam.wakeCount)));
+              }
             }
           }
-        } else if(state.valid&&nativeWater(wx,wy,waterZ)&&wz+hz<waterZ&&waterZ-wz<8){
-          state.submergedTime+=dt;state.foamTime+=dt;
-          if(state.submergedTime<6&&state.foamTime>.2f){
-            state.foamTime=0;
-            const float a=foamRandom(surfaceFoam.wakeCount)*6.2831853f;
-            surfaceFoam.emit(false,wx+std::cos(a)*h.x,wy+std::sin(a)*h.x,.03f*std::cos(a),.03f*std::sin(a),.18f+.15f*foamRandom(surfaceFoam.wakeCount+2),3);
-          }
-        } else {state.foamTime=0;state.submergedTime=0;}
+        }
+      }else{
+        state.wakeTime=0;
+        if(vehicle&&vehicleFoam&&foamEnabled){
+          if(state.valid&&nativeWater(wx,wy,waterZ)&&wz+hz<waterZ&&waterZ-wz<8){
+            state.submergedTime+=dt;state.foamTime+=dt;
+            if(state.submergedTime<6&&state.foamTime>.2f){
+              state.foamTime=0;
+              const float a=foamRandom(surfaceFoam.wakeCount)*6.2831853f;
+              surfaceFoam.emit(false,wx+std::cos(a)*h.x,wy+std::sin(a)*h.x,.03f*std::cos(a),.03f*std::sin(a),.18f+.15f*foamRandom(surfaceFoam.wakeCount+2),3);
+            }
+          }else{state.foamTime=0;state.submergedTime=0;}
+        }
       }
       state.x=entity->pos.x;state.y=entity->pos.y;state.valid=true;
     }
@@ -1093,9 +1358,23 @@ private:
     }
     footBlock=0;footDiag();
   }
-  bool buildSeaMesh(bool ring,int bx,int by,remixapi_MeshHandle& handle) {
-    std::vector<remixapi_HardcodedVertex> vertices;
-    std::vector<uint32_t> indices;
+  bool buildSeaMesh(bool ring,int bx,int by,remixapi_MeshHandle& handle) try {
+    auto& vertices=seaVertices;
+    auto& indices=seaIndices;
+    vertices.clear();indices.clear();
+    if(!seaBuffersReady){
+      // Count the static wet cells once. Four extra quads extend to the horizon.
+      size_t maxQuads=4;
+      for(int x=0;x<128;++x)for(int y=0;y<128;++y){
+        float level;
+        if(nativeWater(x*32.0f-2432,y*32.0f-2032,level))++maxQuads;
+      }
+      // Two clipping edges per axis can add at most two rows and columns.
+      maxQuads=std::max(maxQuads,size_t{18*18});
+      vertices.reserve(4*maxQuads);
+      indices.reserve(6*maxQuads);
+      seaBuffersReady=true;
+    }
     auto quad=[&](float x0,float y0,float x1,float y1,float z){
       const uint32_t n=uint32_t(vertices.size());
       for(auto p:std::array<std::array<float,2>,4>{{{x0,y0},{x1,y0},{x1,y1},{x0,y1}}}){
@@ -1110,11 +1389,12 @@ private:
       const float wx=x*32.0f-2448,wy=y*32.0f-2048;
       float z;if(!nativeWater(wx+16,wy+16,z))continue;
       if(!ring){quad(wx,wy,wx+32,wy+32,z);continue;}
-      std::vector<float> xs{wx,wx+32},ys{wy,wy+32};
-      for(float edge:{originX,originX+field.extent})if(edge>wx&&edge<wx+32)xs.push_back(edge);
-      for(float edge:{originY,originY+field.extent})if(edge>wy&&edge<wy+32)ys.push_back(edge);
-      std::sort(xs.begin(),xs.end());std::sort(ys.begin(),ys.end());
-      for(size_t i=1;i<xs.size();++i)for(size_t j=1;j<ys.size();++j){
+      std::array<float,4> xs{wx,wx+32},ys{wy,wy+32};
+      size_t nx=2,ny=2;
+      for(float edge:{originX,originX+field.extent})if(edge>wx&&edge<wx+32)xs[nx++]=edge;
+      for(float edge:{originY,originY+field.extent})if(edge>wy&&edge<wy+32)ys[ny++]=edge;
+      std::sort(xs.begin(),xs.begin()+nx);std::sort(ys.begin(),ys.begin()+ny);
+      for(size_t i=1;i<nx;++i)for(size_t j=1;j<ny;++j){
         const float cx=(xs[i-1]+xs[i])/2,cy=(ys[j-1]+ys[j])/2;
         if(cx>=originX&&cx<originX+field.extent&&cy>=originY&&cy<originY+field.extent)continue;
         quad(xs[i-1],ys[j-1],xs[i],ys[j],z);
@@ -1139,6 +1419,12 @@ private:
     if(lastStatus!=REMIXAPI_ERROR_CODE_SUCCESS){log("Sea mesh failed %d",lastStatus);failed=true;return false;}
     if(handle)api.DestroyMesh(handle);handle=next;previousHash=content;
     return true;
+  } catch(const std::bad_alloc&){
+    seaRetryPending=true;seaFailureTime=GetTickCount();
+    gpuBridge.deactivate();updateCameraMedium(false);
+    log("Sea mesh allocation failed (%s cell %d %d); retrying with native water fallback",
+        ring?"near":"far",bx,by);
+    return false;
   }
   // --- caustics -------------------------------------------------------------
   static float clamp01(float v){return v<0?0:(v>1?1:v);}
@@ -1281,11 +1567,16 @@ private:
     ++drawCount;
   }
   bool buildOcean() {
+    if(seaRetryPending){
+      if(GetTickCount()-seaFailureTime<1000)return false;
+      seaRetryPending=false;
+    }
     const int cx=int((originX+field.center+2448)/32),cy=int((originY+field.center+2048)/32);
     const bool rebase=!distantSea||cx<seaBlockX+3||cx>seaBlockX+12||cy<seaBlockY+3||cy>seaBlockY+12;
     if(rebase){
-      seaBlockX=cx-8;seaBlockY=cy-8;
-      if(!buildSeaMesh(false,seaBlockX,seaBlockY,distantSea))return false;
+      const int nextX=cx-8,nextY=cy-8;
+      if(!buildSeaMesh(false,nextX,nextY,distantSea))return false;
+      seaBlockX=nextX;seaBlockY=nextY;
       log("Distant sea rebuilt around water cell %d %d",cx,cy);
     }
     if(!buildSeaMesh(true,seaBlockX,seaBlockY,nearSea))return false;
@@ -1300,6 +1591,34 @@ private:
     lastStatus=api.DrawInstance(&instance);
     if(lastStatus!=REMIXAPI_ERROR_CODE_SUCCESS){failed=true;log("Sea draw failed %d",lastStatus);}
   }
+  void updatePublishedCoverage(float* frame) {
+    // The CPU-owned transport frame persists across submissions. Sample each
+    // coarse cell and fine vertex only when the geometry or coverage changes.
+    // Compare the native tables exactly so a level reload also invalidates it.
+    const CoverageKey key{originX,originY,field.spacing,fineStart(),fineSpacing(),mode};
+    const auto* cells=reinterpret_cast<const void*>(0x864C70);
+    const auto* levels=reinterpret_cast<const void*>(0x78D658);
+    const bool unchanged=mode==0||
+        (!std::memcmp(coverageCells.data(),cells,sizeof(coverageCells))&&
+         !std::memcmp(coverageLevels.data(),levels,sizeof(coverageLevels)));
+    if(coverageKey==key&&unchanged)return;
+    coverageKey=key;
+    if(mode!=0&&!unchanged){
+      std::memcpy(coverageCells.data(),cells,sizeof(coverageCells));
+      std::memcpy(coverageLevels.data(),levels,sizeof(coverageLevels));
+    }
+    for(int y=0;y<60;++y)for(int x=0;x<60;++x){
+      float level;
+      frame[watergpu::kCoarseMask+y*60+x]=mode==0||
+          nativeWater(originX+(x+.5f)*key.spacing,originY+(y+.5f)*key.spacing,level)?1.f:0.f;
+    }
+    for(int y=0;y<91;++y)for(int x=0;x<91;++x){
+      float level;
+      frame[watergpu::kFineWet+y*91+x]=mode==0||
+          nativeWater(originX+key.fineBase+x*key.fineStep,originY+key.fineBase+y*key.fineStep,level)?1.f:0.f;
+    }
+  }
+
   bool publishGpuSurface(float dt) {
     if(testSkipWaterDraw){gpuBridge.deactivate();return false;}
     auto& frame=gpuBridge.frame;
@@ -1314,15 +1633,8 @@ private:
       f[watergpu::kWet+i]=field.wet[i]?1.f:0.f;
       f[watergpu::kFade+i]=field.fade[i];
     }
-    for(int y=0;y<60;++y)for(int x=0;x<60;++x){
-      float level;
-      f[watergpu::kCoarseMask+y*60+x]=mode==0||nativeWater(originX+(x+.5f)*field.spacing,originY+(y+.5f)*field.spacing,level)?1.f:0.f;
-    }
+    updatePublishedCoverage(f);
     for(uint32_t i=0;i<90u*90u;++i)f[watergpu::kFineMask+i]=fineMask[i]?1.f:0.f;
-    for(int y=0;y<91;++y)for(int x=0;x<91;++x){
-      float level;
-      f[watergpu::kFineWet+y*91+x]=mode==0||nativeWater(originX+fineStart()+x*fineSpacing(),originY+fineStart()+y*fineSpacing(),level)?1.f:0.f;
-    }
     static_assert(sizeof(FootWake::Section)==8*sizeof(float)&&sizeof(FootWake::Splash)==4*sizeof(float));
     std::memcpy(f+watergpu::kSections,footWake.sections.data(),sizeof(footWake.sections));
     std::memcpy(f+watergpu::kSplashes,footWake.splashes.data(),sizeof(footWake.splashes));
@@ -1431,6 +1743,103 @@ private:
   }
 };
 WaterLab lab;
+
+#if defined(VC_WATER_QA)
+// Test candidates only. Exercise the real water-effects queue independently
+// of the game's downstream bullet tracer and native explosion visuals.
+extern "C" void __cdecl RemixCoreVC_QAWaterTrace(
+    int projectile,float fromX,float fromY,float fromZ,float toX,float toY,float toZ) {
+  lab.weaponTrace(CVector(fromX,fromY,fromZ),CVector(toX,toY,toZ),
+      projectile?WeaponWaterEvent::Projectile:WeaponWaterEvent::Bullet);
+}
+
+extern "C" void __cdecl RemixCoreVC_QAWaterBlast(
+    float x,float y,float z,float radius) {
+  lab.weaponExplosion(CVector(x,y,z),radius);
+}
+#endif
+
+size_t takeWeaponSprays(std::array<WeaponSpray,kWeaponSprayCount>& sprays){
+  return lab.collectWeaponSprays(sprays);
+}
+
+bool boatSternWashSurface(float x,float y,float z,float& level){
+  return lab.sternWashSurface(x,y,z,level);
+}
+
+void __cdecl weaponTrace(CVector* from,CVector* to,int weapon,CEntity* shooter){
+  if(from&&to)lab.weaponTrace(*from,*to,WeaponWaterEvent::Bullet);
+  CBulletTraces::AddTrace(from,to,weapon,shooter);
+}
+
+bool __cdecl sniperTrace(const CVector& from,const CVector& to,CColPoint& point,CEntity*& entity,
+    bool buildings,bool vehicles,bool peds,bool objects,bool dummies,bool seeThrough,
+    bool cameraIgnore,bool shootThrough){
+  const bool hit=CWorld::ProcessLineOfSight(from,to,point,entity,buildings,vehicles,peds,
+    objects,dummies,seeThrough,cameraIgnore,shootThrough);
+  lab.weaponTrace(from,hit?point.m_vecPoint:to,WeaponWaterEvent::Bullet);
+  return hit;
+}
+
+void __cdecl weaponProjectiles(){
+  // Compare the native 32-slot array's saved positions before and after it
+  // steps, so a projectile blocked by collision does not splash beyond it.
+  static std::array<bool,32> entered{};
+  if(!lab.weaponEffectsActive()){
+    entered={};
+    CProjectileInfo::Update();
+    return;
+  }
+  std::array<CProjectileInfo,32> before{};
+  for(size_t i=0;i<before.size();++i)
+    before[i]=CProjectileInfo::ms_apProjectile[i];
+  CProjectileInfo::Update();
+  for(size_t i=0;i<before.size();++i){
+    const auto& old=before[i];
+    const auto& next=CProjectileInfo::ms_apProjectile[i];
+    if(!old.bInUse||!next.bInUse||old.nWeaponId!=next.nWeaponId||
+       old.pSource!=next.pSource||old.dwTimer!=next.dwTimer){
+      entered[i]=false;
+      continue;
+    }
+    if(entered[i]||next.nWeaponId==WEAPONTYPE_TEARGAS)continue;
+    entered[i]=lab.weaponTrace(old.vecPos,next.vecPos,WeaponWaterEvent::Projectile);
+  }
+}
+
+void __cdecl weaponDetonation(const CVector& pos,float radius,float power,CEntity* source,bool triggerBombs){
+  const CVector effectPosition=pos;
+  CWorld::TriggerExplosion(pos,radius,power,source,triggerBombs);
+  lab.weaponExplosion(effectPosition,radius);
+}
+
+bool installWeaponCall(uintptr_t site,uintptr_t expected,uintptr_t hook){
+  auto* call=reinterpret_cast<uint8_t*>(site);
+  if(!readable(call,5)||*call!=0xe8)return false;
+  int32_t target=0;
+  std::memcpy(&target,call+1,sizeof(target));
+  if(site+5+target!=expected)return false;
+  DWORD protection=0;
+  if(!VirtualProtect(call,5,PAGE_EXECUTE_READWRITE,&protection))return false;
+  const int32_t displacement=static_cast<int32_t>(hook-site-5);
+  std::memcpy(call+1,&displacement,sizeof(displacement));
+  FlushInstructionCache(GetCurrentProcess(),call,5);
+  DWORD ignored=0;
+  VirtualProtect(call,5,protection,&ignored);
+  return true;
+}
+
+void installWeaponEffects(){
+  // Only the retail game's weapon call sites. Other users of the native
+  // world LOS routine and trace API keep their original behavior.
+  for(uintptr_t site:{0x5cbb9e,0x5cbf59,0x5ce162,0x5ced6c,0x5cf1d5,0x5d0097})
+    weaponTraceHooks+=installWeaponCall(site,0x573d40,reinterpret_cast<uintptr_t>(&weaponTrace));
+  weaponSniperHook=installWeaponCall(0x5c3f8d,0x4d92d0,reinterpret_cast<uintptr_t>(&sniperTrace));
+  weaponProjectileHook=installWeaponCall(0x5d4dba,0x5c6a20,reinterpret_cast<uintptr_t>(&weaponProjectiles));
+  for(uintptr_t site:{0x5c4c65,0x5c6661})
+    weaponDetonationHooks+=installWeaponCall(site,0x4d82d0,reinterpret_cast<uintptr_t>(&weaponDetonation));
+}
+
 void __cdecl farWater(){if(!lab.replacesNativeWater())originalFarWater();}
 void __cdecl nearWater(){if(!lab.replacesNativeWater())originalNearWater();}
 void __cdecl renderScene() {
@@ -1492,6 +1901,7 @@ bool install() {
     DWORD ignored=0;
     VirtualProtect(reinterpret_cast<void*>(patch.address),5,patch.protection,&ignored);
   }
+  if(ready)installWeaponEffects();
   return ready;
 }
 }

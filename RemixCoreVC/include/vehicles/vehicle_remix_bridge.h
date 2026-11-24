@@ -16,6 +16,7 @@
 
 #include <bridge_remix_api.h>
 #include <remix_c.h>
+#include <cstdint>
 #include <cstring>
 #include <cstdio>
 #include <cmath>
@@ -31,6 +32,7 @@
 #pragma comment(lib, "ole32.lib")
 
 #include "game_vc/rw/rwcore.h"
+#include "game_vc/enums/eModelID.h"
 
 namespace vehremix {
     // Flare eligibility uses the same resolved switches as the bulb textures.
@@ -116,6 +118,10 @@ namespace vehremix {
     static float s_hlConeAngle = 70.0f;
     static float s_hlConeSoftness = 0.2f;
     static float s_hlFocusExponent = 2.0f;
+    static bool s_hlGoboEnabled = true;
+    static bool s_hlGoboChecked = false;
+    static bool s_hlGoboSupported = false;
+    static bool s_hlGoboTrace = false;
 
     // --- Special vehicle taillight sphere ---
     static float s_tlRadianceScale = 50.0f;
@@ -296,6 +302,8 @@ namespace vehremix {
         s_hlConeAngle = ReadFloatINI("RTXLights", "HeadlightShapingConeAngle", s_hlConeAngle, ini);
         s_hlConeSoftness = ReadFloatINI("RTXLights", "HeadlightShapingConeSoftness", s_hlConeSoftness, ini);
         s_hlFocusExponent = ReadFloatINI("RTXLights", "HeadlightShapingFocusExponent", s_hlFocusExponent, ini);
+        s_hlGoboEnabled = ReadIntINI("RTXLights", "HeadlightGobo", 1, ini) != 0;
+        s_hlGoboTrace = s_hlGoboEnabled && GetEnvironmentVariableA("REMIXCORE_HEADLIGHT_GOBO_TRACE", nullptr, 0) != 0;
 
         s_tlRadianceScale = ReadFloatINI("RTXLights", "TaillightRadianceScale", s_tlRadianceScale, ini);
         s_tlSphereRadius = ReadFloatINI("RTXLights", "TaillightSphereRadius", s_tlSphereRadius, ini);
@@ -1244,6 +1252,70 @@ mat.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_INFO;
         DrawSphereLight(v, id, px, py, pz, r, g, b, a, s_radianceScale, s_sphereRadius);
     }
 
+    enum class HeadlightGoboProfile : uint8_t {
+        None, ClassicSquare, AntiqueRound, Utility, BikeRound, BikeSquare, BikeSport
+    };
+
+    inline HeadlightGoboProfile HeadlightProfile(const CVehicle& vehicle) {
+        using Profile = HeadlightGoboProfile;
+        const short model = vehicle.m_nModelIndex;
+        if (vehicle.m_nVehicleClass == VEHICLE_BIKE) {
+            switch (model) {
+            case MODEL_PCJ600: return Profile::BikeSport;
+            case MODEL_SANCHEZ: return Profile::BikeSquare;
+            default: return Profile::BikeRound;
+            }
+        }
+        if (vehicle.m_nVehicleClass != VEHICLE_AUTOMOBILE) return Profile::None;
+
+        switch (model) {
+        case MODEL_RCBANDIT: case MODEL_RCBARON: case MODEL_RCRAIDER: case MODEL_RCGOBLIN:
+        case MODEL_CADDY: case MODEL_BAGGAGE:
+            return Profile::None;
+        case MODEL_IDAHO: case MODEL_VOODOO: case MODEL_BFINJECT: case MODEL_CUBAN:
+        case MODEL_CABBIE: case MODEL_STALLION: case MODEL_GLENDALE: case MODEL_OCEANIC:
+        case MODEL_HERMES: case MODEL_SABRE: case MODEL_SABRETUR: case MODEL_COMET:
+            return Profile::AntiqueRound;
+        case MODEL_LANDSTAL: case MODEL_LINERUN: case MODEL_FIRETRUCK: case MODEL_TRASH:
+        case MODEL_PONY: case MODEL_MULE: case MODEL_AMBULAN: case MODEL_MOONBEAM: case MODEL_BOBCAT:
+        case MODEL_MRWHOOP: case MODEL_ENFORCER: case MODEL_SECURICA: case MODEL_BUS: case MODEL_RHINO:
+        case MODEL_BARRACKS: case MODEL_COACH: case MODEL_PACKER: case MODEL_GANGBUR: case MODEL_FLATBED:
+        case MODEL_YANKEE: case MODEL_TOPFUN: case MODEL_PATRIOT: case MODEL_WALTON: case MODEL_BURRITO:
+        case MODEL_RANCHER: case MODEL_FBIRANCH: case MODEL_SANDKING: case MODEL_BOXVILLE:
+        case MODEL_BENSON: case MODEL_MESA:
+            return Profile::Utility;
+        default:
+            return Profile::ClassicSquare;
+        }
+    }
+
+    inline bool HeadlightGobosSupported() {
+        if (!s_ready || s_apiUnavailable || !s_iface.GetGameValue) return false;
+        if (s_hlGoboChecked) return s_hlGoboSupported;
+
+        s_hlGoboChecked = true;
+        char version[2]{};
+        uint32_t size = 0;
+        s_hlGoboSupported = s_iface.GetGameValue("__remix.lightGobos.apiProfileVersion",
+            version, sizeof(version), &size) == REMIXAPI_ERROR_CODE_SUCCESS &&
+            size == sizeof(version) && version[0] == '1' && version[1] == '\0';
+        return s_hlGoboSupported;
+    }
+
+    inline void TraceHeadlightGobo(const CVehicle& vehicle, unsigned id, HeadlightGoboProfile profile, uint64_t hash) {
+        static unsigned seenProfiles = 0;
+        const auto number = static_cast<unsigned>(profile);
+        const unsigned bit = 1u << number;
+        if ((seenProfiles & bit) != 0) return;
+        FILE* file = nullptr;
+        if (fopen_s(&file, GameLogPath("VehLights_HeadlightGobo.log"), "a") != 0) return;
+        std::fprintf(file, "frame=%u model=%d role=%u profile=%u hash=%016llx\n",
+            CTimer::m_FrameCounter, int(vehicle.m_nModelIndex), id, number,
+            static_cast<unsigned long long>(hash));
+        std::fclose(file);
+        seenProfiles |= bit;
+    }
+
     // -------------------------------------------------------
     // Disc light �� for headlights (directional cone)
     // direction : disc surface normal (forward, points toward target)
@@ -1256,7 +1328,7 @@ mat.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_INFO;
         float r, float g, float b, float a,
         float radianceScale, float xRadius, float yRadius,
         float coneAngle, float coneSoftness, float focusExponent,
-        float volumetricScale = 1.0f)
+        float volumetricScale = 1.0f, bool roadHeadlight = false)
     {
         {
             static int s_logCounter = 0;
@@ -1282,14 +1354,49 @@ mat.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_INFO;
         float radG = (g / 255.0f) * (a / 255.0f) * radianceScale;
         float radB = (b / 255.0f) * (a / 255.0f) * radianceScale;
 
+        lightbasis::Basis basis;
+        if (!lightbasis::Build({dirX, dirY, dirZ}, {axX, axY, axZ}, basis)) return;
+
+        remixapi_LightInfo info{};
+        info.sType = REMIXAPI_STRUCT_TYPE_LIGHT_INFO;
+        info.isDynamic = true;
+        info.hash = hash;
+        info.radiance = {radR, radG, radB};
+
+        if (roadHeadlight && s_hlGoboEnabled && v && (id == 5100u || id == 5101u) && xRadius > 0.f && yRadius > 0.f) {
+            const auto profile = HeadlightProfile(*v);
+            const auto vehicleAddress = reinterpret_cast<uintptr_t>(v);
+            static_assert(sizeof(vehicleAddress) == sizeof(uint32_t), "Headlight light IDs use 32-bit vehicle addresses");
+            if (profile != HeadlightGoboProfile::None && (vehicleAddress & 1u) == 0 && HeadlightGobosSupported()) {
+                remixapi_LightInfoSphereEXT sphere;
+                memset(&sphere, 0, sizeof(sphere));
+                sphere.sType = REMIXAPI_STRUCT_TYPE_LIGHT_INFO_SPHERE_EXT;
+                sphere.position = {px, py, pz};
+                // Match the existing disk's projected emitter area looking into the beam.
+                sphere.radius = std::sqrt(xRadius * yRadius);
+                sphere.shaping_hasvalue = 1;
+                sphere.shaping_value.direction = {basis.direction.x, basis.direction.y, basis.direction.z};
+                sphere.shaping_value.coneAngleDegrees = coneAngle;
+                sphere.shaping_value.coneSoftness = coneSoftness;
+                sphere.shaping_value.focusExponent = focusExponent;
+                sphere.volumetricRadianceScale = volumetricScale;
+
+                constexpr uint64_t profileMarker = 0x4C4742ull << 40;
+                const uint32_t lamp = static_cast<uint32_t>(vehicleAddress) | (id - 5100u);
+                info.hash = profileMarker | (static_cast<uint64_t>(profile) << 32) | lamp;
+                info.pNext = &sphere;
+                SubmitLight(info.hash, &info, px, py, pz, radR, radG, radB, sphere.radius);
+                if (s_hlGoboTrace) TraceHeadlightGobo(*v, id, profile, info.hash);
+                return;
+            }
+        }
+
         remixapi_LightInfoDiskEXT disk;
         memset(&disk, 0, sizeof(disk));
         disk.sType = REMIXAPI_STRUCT_TYPE_LIGHT_INFO_DISK_EXT;
         disk.position.x = px;
         disk.position.y = py;
         disk.position.z = pz;
-        lightbasis::Basis basis;
-        if (!lightbasis::Build({dirX, dirY, dirZ}, {axX, axY, axZ}, basis)) return;
         disk.direction = {basis.direction.x, basis.direction.y, basis.direction.z};
         disk.xAxis = {basis.xAxis.x, basis.xAxis.y, basis.xAxis.z};
         disk.xRadius = xRadius;
@@ -1317,16 +1424,7 @@ mat.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_INFO;
             }
         }
 
-        remixapi_LightInfo info;
-        memset(&info, 0, sizeof(info));
-        info.sType = REMIXAPI_STRUCT_TYPE_LIGHT_INFO;
-        info.isDynamic = true;
-        info.ignoreViewModel = false;
         info.pNext = &disk;
-        info.hash = hash;
-        info.radiance.x = radR;
-        info.radiance.y = radG;
-        info.radiance.z = radB;
 
         SubmitLight(hash, &info, px, py, pz, radR, radG, radB, xRadius);
     }

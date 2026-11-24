@@ -8,10 +8,12 @@
 #include "boat_particle_context.h"
 #include "particle_effect_settings.h"
 #include "fire_core_geometry.h"
+#include "waterlab/WeaponWaterEffects.h"
 #include "CParticle.h"
 #include "CWeapon.h"
 #include "CColPoint.h"
 #include "CWorld.h"
+#include "enums/eVehicleType.h"
 #include <cstdio>
 
 // Included after vehicle_remix_bridge.h. Reuses the existing bridge and the
@@ -21,6 +23,8 @@ namespace wallblood { inline void Hit(const CVector&,const CVector&); inline voi
 
 namespace engineparticles {
 inline Pool pool;
+inline TearGasSources tearGasSources;
+inline bool tearGasDrawFailed = false;
 inline thread_local bool chainsawContact=false;
 inline bool (__thiscall* originalMelee)(CWeapon*,CEntity*,CVector&)=nullptr;
 inline bool __fastcall Melee(CWeapon* weapon,void*,CEntity* firing,CVector& source) {
@@ -195,7 +199,9 @@ inline bool BuildAssets() {
         const auto& spec = specs[k];
         const auto* section=particlecfg::engineSections[k];
         const auto& ini=particlecfg::settings();
-        p.range=ini.value(section,"Distance",spec.range,1,1000);
+        const bool tearGas = k == tearGasPreset;
+        if (tearGas && !ini.boolean(section, "Enabled", false)) continue;
+        p.range=ini.value(section,"Distance",spec.range,1,tearGas ? 60.f : 1000.f);
         p.meshScale=ini.value(section,"SizeScale",1,.001f,100);
         p.nativeSpeedScale=ini.value(section,"NativeSpeedScale",1,0,100);
         p.useNativeSpeed=ini.boolean(section,"UseNativeSpeed",true);
@@ -234,7 +240,10 @@ inline bool BuildAssets() {
             if(explosion) {mat.spriteSheetRow=4;mat.spriteSheetCol=8;}
             particlecfg::material(ini,section,mat,opaque,selectedTexture.c_str(),flash);
             p.material = vehremix::CreateMaterial(&mat);
-            if (!p.material) return false;
+            if (!p.material) {
+                if (tearGas) continue;
+                return false;
+            }
         }
         for (int tile = 0; tile < (flash ? 16 : isFountain(spec.type) ? 4 : 1); ++tile) {
             auto& meshHandle = flash || isFountain(spec.type) ? p.flashMeshes[tile] : p.mesh;
@@ -264,7 +273,7 @@ inline bool BuildAssets() {
             if(isFountain(spec.type)) mesh.hash=0x5643464f55000000ULL+k*4+tile;
             mesh.surfaces_values = &surf; mesh.surfaces_count = 1;
             meshHandle = vehremix::CreateMesh(&mesh);
-            if (!meshHandle) return false;
+            if (!meshHandle && !tearGas) return false;
         }
         if (flash || isFountain(spec.type)) p.mesh = p.flashMeshes[0];
         for (int i = 0; i < 9; ++i) p.color[i] = {spec.tint[0], spec.tint[1], spec.tint[2], alphaEnvelope[i] * spec.opacity};
@@ -287,7 +296,21 @@ inline bool BuildAssets() {
         d.billboardType = 2; // FaceCamera_Position
         d.spriteSheetMode = 1; // OverrideMaterial_Lifetime
         d.randomFlipAxis = 1;
+        if (tearGas) {
+            d.maxNumParticles = 256;
+            d.initialVelocityConeAngleDegrees = 62.f;
+            d.dragCoefficient = .45f;
+        }
         particlecfg::particle(ini,section,d,p.configuredCurves);
+        if (tearGas) {
+            // All canisters share this descriptor and one runtime particle pool.
+            d.maxNumParticles = (std::min)(d.maxNumParticles, 256u);
+            d.spawnRatePerSecond = (std::min)(d.spawnRatePerSecond, float((std::min)(d.maxNumParticles - 1, 22u)));
+            d.spawnBurstDuration = 0.f;
+            d.maxTimeToLive = (std::min)(d.maxTimeToLive, 4.f);
+            d.minTimeToLive = (std::min)(d.minTimeToLive, d.maxTimeToLive);
+            d.enableCollisionDetection = false;
+        }
     }
     // Immutable atlas-frame resources, shared by every source and layer.
     // Frame opacity supplies gradual birth/death without an alpha threshold.
@@ -418,6 +441,20 @@ inline bool DrawFireWave(float x,float y,float z,uint32_t ageMs) {
 }
 inline void Observe(int type, const CVector* pos, const CVector* dir, uintptr_t caller) {
     if (!enabled || !installed || !ready || !pos || CTimer::m_UserPause || CTimer::m_CodePause) return;
+    if (type == specs[tearGasPreset].type) {
+        const auto& preset = presets[tearGasPreset];
+        if (!preset.mesh || tearGasDrawFailed || !Scene.m_pCamera) return;
+        auto* frame = RwCameraGetFrame(Scene.m_pCamera);
+        if (!frame) return;
+        const auto& camera = RwFrameGetLTM(frame)->pos;
+        const float dx = pos->x - camera.x, dy = pos->y - camera.y, dz = pos->z - camera.z;
+        const float cameraDistanceSq = dx * dx + dy * dy + dz * dz;
+        if (cameraDistanceSq <= (std::min)(distanceSq, preset.range * preset.range)) {
+            tearGasSources.observe({pos->x, pos->y, pos->z, cameraDistanceSq}, CTimer::m_FrameCounter);
+            ++observed[tearGasPreset];
+        }
+        return;
+    }
     // Automobile contacts supply the exact tyre position and outward direction.
     // Bikes also emit WATERSPRAY without this hook; retain their native event
     // position/direction so hiding the shared native list has a GPU replacement.
@@ -473,9 +510,146 @@ inline void LogCameraTelemetry(uint32_t now, const RwMatrix& camera, const CVect
         camera.up.x, camera.up.y, camera.up.z, camera.at.x, camera.at.y, camera.at.z);
 }
 
+inline void RenderWeaponWaterSprays() {
+    std::array<waterlab::WeaponSpray,waterlab::kWeaponSprayCount> sprays{};
+    const size_t count=waterlab::takeWeaponSprays(sprays);
+    if(!count)return;
+    constexpr int waterDroplets=7;
+    static_assert(specs[waterDroplets].type==47);
+    const auto& source=presets[waterDroplets];
+    if (!source.mesh) {
+        static bool reportedMissingSpray = false;
+        if (!reportedMissingSpray) {
+            reportedMissingSpray = true;
+            Log("Weapon water spray asset is unavailable.");
+        }
+        return;
+    }
+    struct SprayStyle {
+        uint32_t capacity;
+        float rate, minLife, maxLife, speed, cone, gravity, drag, width, height;
+    };
+    constexpr SprayStyle bullet{32, 58.f, .28f, .55f, 390.f, 28.f, -940.f, .16f, 40.f, 64.f};
+    constexpr SprayStyle entry{64, 96.f, .43f, .85f, 650.f, 39.f, -980.f, .15f, 55.f, 88.f};
+    constexpr SprayStyle column{80, 145.f, 1.02f, 1.68f, 1520.f, 21.f, -980.f, .10f, 90.f, 152.f};
+    constexpr SprayStyle crown{48, 105.f, .54f, 1.18f, 925.f, 68.f, -980.f, .22f, 44.f, 67.f};
+    remixapi_Float4D sprayColor[] = {
+        {0.93f, 0.98f, 1.f, 0.85f},
+        {0.93f, 0.98f, 1.f, 0.95f},
+        {0.93f, 0.98f, 1.f, 0.78f},
+        {0.93f, 0.98f, 1.f, 0.40f},
+        {0.93f, 0.98f, 1.f, 0.0f},
+    };
+    auto submit = [&](const waterlab::WeaponSpray& spray, const SprayStyle& style, float strength) {
+        auto desc = source.desc;
+        // Keep separate reusable GPU pools for the bounded impact slots.
+        desc.maxNumParticles = style.capacity + spray.slot;
+        desc.spawnRatePerSecond = style.rate;
+        desc.spawnBurstDuration = .17f;
+        desc.minTimeToLive = style.minLife * strength;
+        desc.maxTimeToLive = style.maxLife * strength;
+        desc.initialVelocityFromNormal = style.speed * strength;
+        desc.initialVelocityConeAngleDegrees = style.cone;
+        desc.gravityForce = style.gravity;
+        desc.dragCoefficient = style.drag;
+        remixapi_Float2D sizes[] = {
+            {style.width * strength, style.height * strength},
+            {style.width * .47f * strength, style.height * .50f * strength},
+        };
+        desc.minSize = desc.maxSize = {sizes, 2};
+        desc.minColor = desc.maxColor = {sprayColor, 5};
+        remixapi_InstanceInfo instance{};
+        instance.sType = REMIXAPI_STRUCT_TYPE_INSTANCE_INFO;
+        instance.pNext = &desc;
+        instance.mesh = source.mesh;
+        instance.doubleSided = true;
+        instance.transform.matrix[0][0] = instance.transform.matrix[1][1] = instance.transform.matrix[2][2] = 1.f;
+        instance.transform.matrix[0][3] = spray.x;
+        instance.transform.matrix[1][3] = spray.y;
+        instance.transform.matrix[2][3] = spray.z + .12f;
+        return vehremix::DrawInstance(&instance);
+    };
+    for(size_t i=0;i<count;++i){
+        const auto& spray=sprays[i];
+        if(spray.kind==waterlab::WeaponWaterEvent::Explosion){
+            const float strength = spray.gain >= .7f ? 1.f : spray.gain >= .35f ? .79f : .58f;
+            // The column rises above a wider, shorter crown of water.
+            if (submit(spray, column, strength) && submit(spray, crown, strength)) continue;
+        }else{
+            const auto& style = spray.kind==waterlab::WeaponWaterEvent::Projectile ? entry : bullet;
+            if (submit(spray, style, 1.f)) continue;
+        }
+        static bool reportedFailedSpray = false;
+        if (!reportedFailedSpray) {
+            reportedFailedSpray = true;
+            Log("Weapon water spray submission failed.");
+        }
+    }
+}
+
+inline void ObservePlayerSternWash(uint32_t now) {
+    CPed* const ped=FindPlayerPed();
+    CVehicle* const vehicle=ped&&ped->m_bInVehicle?ped->m_pVehicle:nullptr;
+    if(!vehicle||vehicle->m_nVehicleClass!=VEHICLE_BOAT||vehicle->m_pDriver!=ped||vehicle->m_fGasPedal<=.08f)return;
+    const auto* boat=static_cast<CBoat*>(vehicle);
+    const auto& velocity=boat->m_vecMoveSpeed;
+    if(velocity.x*velocity.x+velocity.y*velocity.y<.06f*.06f)return; // VC speed is in 50 Hz tick units.
+    const auto* col=vehicle->GetColModel();
+    const auto* handling=boat->m_pBoatHandling;
+    if(!col||!handling)return;
+    const auto& aft=col->m_boundBox.m_vecMin;
+    // The vehicle's thrust point determines prop immersion; spray clears the aft hull.
+    const CVector propeller=vehicle->TransformFromObjectSpace(
+        CVector(0.f,aft.y*handling->m_fThrustY,aft.z*handling->m_fThrustZ));
+    const CVector outlet=vehicle->TransformFromObjectSpace(CVector(0.f,aft.y-.12f,aft.z+.3f));
+    float level=0.f;
+    if(!waterlab::boatSternWashSurface(outlet.x,outlet.y,outlet.z,level))return;
+    const float depth=level-propeller.z;
+    if(!std::isfinite(depth)||depth<=-.42f||depth>=1.35f)return;
+    const float immersion=std::clamp((depth+.42f)/.65f,0.f,1.f)*std::clamp((1.35f-depth)/.45f,0.f,1.f);
+    const float load=std::clamp(boat->m_fGasPedal,0.f,1.f)*immersion;
+    const float steering=std::clamp(boat->m_fSteerAngle,-.7f,.7f);
+    const float aftThrow=.65f+.50f*load;
+    const float side=-std::sin(steering)*aftThrow;
+    constexpr int waterDroplets=7;
+    static_assert(specs[waterDroplets].type==47);
+    if(!presets[waterDroplets].mesh)return;
+    pool.observe(waterDroplets,outlet.x,outlet.y,level+.07f,now,CTimer::m_FrameCounter,
+        boat->right.x*side-boat->up.x*aftThrow,boat->right.y*side-boat->up.y*aftThrow,
+        .48f+.50f*load,true,true);
+}
+
+inline void RenderTearGas(uint32_t frame) {
+    if (tearGasSources.frame != frame || !tearGasSources.count || tearGasDrawFailed) return;
+    auto& preset = presets[tearGasPreset];
+    if (!preset.mesh) return;
+
+    remixapi_InstanceInfo inst{};
+    inst.sType = REMIXAPI_STRUCT_TYPE_INSTANCE_INFO;
+    inst.pNext = &preset.desc;
+    inst.mesh = preset.mesh;
+    inst.doubleSided = true;
+    inst.transform.matrix[0][0] = inst.transform.matrix[1][1] = inst.transform.matrix[2][2] = 1.f;
+    for (unsigned i = 0; i < tearGasSources.count; ++i) {
+        const auto& source = tearGasSources.entries[i];
+        inst.transform.matrix[0][3] = source.x;
+        inst.transform.matrix[1][3] = source.y;
+        inst.transform.matrix[2][3] = source.z + .12f;
+        if (!vehremix::DrawInstance(&inst)) {
+            tearGasDrawFailed = true;
+            Log("Teargas emitter submission failed; the native particle path remains active.");
+            return;
+        }
+        ++submittedTotal[tearGasPreset];
+    }
+}
+
 inline void __cdecl Render() {
     if (!enabled || CTimer::m_UserPause || CTimer::m_CodePause || !BuildAssets()) {
-        pool.clear(); screenlens::Render(originalRender, systems); return;
+        pool.clear();
+        tearGasSources.clear();
+        screenlens::Render(originalRender, systems);
+        return;
     }
     // Hide only these lists during drawing; retain the simulation, allocation,
     // return values and caller edits. Restore even on an SEH exception.
@@ -496,6 +670,9 @@ inline void __cdecl Render() {
         LogCameraTelemetry(now, camera, playerPos);
     }
     const auto& camera = RwFrameGetLTM(frame)->pos;
+    RenderTearGas(CTimer::m_FrameCounter);
+    RenderWeaponWaterSprays();
+    ObservePlayerSternWash(now);
     for(auto& burst:bursts) if(burst.active) {
         const uint32_t age=now-burst.time;
         if(age<120) {Observe(100,&burst.pos,nullptr);Observe(102,&burst.pos,nullptr);}
@@ -549,6 +726,19 @@ inline void __cdecl Render() {
         inst.sType = REMIXAPI_STRUCT_TYPE_INSTANCE_INFO;
         inst.pNext = flash ? nullptr : &presets[e.kind].desc;
         auto fountainDesc=presets[e.kind].desc;
+        static remixapi_Float2D sternWashSizes[2]={{11.f,19.f},{29.f,42.f}};
+        if(e.sternWash) {
+            fountainDesc.maxNumParticles=80;
+            fountainDesc.spawnRatePerSecond=42.f;
+            fountainDesc.spawnBurstDuration=0.f;
+            fountainDesc.minTimeToLive=.19f;
+            fountainDesc.maxTimeToLive=.46f;
+            fountainDesc.initialVelocityFromNormal=235.f;
+            fountainDesc.initialVelocityConeAngleDegrees=28.f;
+            fountainDesc.gravityForce=-620.f;
+            fountainDesc.minSize=fountainDesc.maxSize={sternWashSizes,2};
+            inst.pNext=&fountainDesc;
+        }
         if(isFountain(specs[e.kind].type)) {
             if(presets[e.kind].useNativeSpeed)fountainDesc.initialVelocityFromNormal=e.launchSpeed*presets[e.kind].nativeSpeedScale;
             fountainDesc.spawnRatePerSecond*=.25f; // Split existing rate across four arms.

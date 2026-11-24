@@ -2051,6 +2051,7 @@ static bool IsOriginalNativeLightCall(uintptr_t caller, uintptr_t returnAddress,
 }
 
 #include "LighthouseBeam.inc"
+#include "GSpotlight.inc"
 
 static void __cdecl HookedAddLight(uint8_t t, float px, float py, float pz,
     float dx, float dy, float dz, float rad,
@@ -2280,6 +2281,7 @@ public:
             BuildAdditionalCoronaDB();
             CityLights_LoadDat();
             lighthouse::Install();
+            gspotlight::Install();
             if (corebench::enabled(corebench::Preload)) PreloadLODs_Init();
 
             if (g_minHookLoaded) {
@@ -2317,10 +2319,15 @@ public:
             OutputDebugStringA(buf);
             };
 
-        Events::shutdownRwEvent += []() { CP_ReleasePickupStar(); lighthouse::Reset(); };
+        Events::shutdownRwEvent += []() {
+            CP_ReleasePickupStar();
+            lighthouse::Reset();
+            gspotlight::Reset();
+        };
 
         Events::restartGameEvent += []() {
             lighthouse::Reset();
+            gspotlight::Reset();
             WeatherBridge_ResetForLoad();
             WindowLightBridge_ResetForLoad();
             s_moonLinkSmoothedInit = false;
@@ -2333,7 +2340,10 @@ public:
             if (corebench::enabled(corebench::SunMoon)) MoonLink_Update();
             };
 
-        Events::renderSceneEvent.before += []() { lighthouse::Submit(); };
+        Events::renderSceneEvent.before += []() {
+            lighthouse::Submit();
+            gspotlight::Submit();
+        };
 
         Events::drawingEvent.before += []() {
             LightCulling_BeginFrame();

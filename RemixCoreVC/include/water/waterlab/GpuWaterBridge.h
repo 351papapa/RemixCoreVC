@@ -87,9 +87,10 @@ public:
     if(surface.data&&surface.lock()){surface.data->active=0;surface.data->tick=GetTickCount();surface.unlock();}
     if(simulation.data&&simulation.lock()){simulation.data->active=0;simulation.data->tick=GetTickCount();simulation.unlock();}
   }
-  void addForce(float x,float y,float vx,float vy,float radius,float length) {
+  void addForce(float x,float y,float vx,float vy,float radius,float length,bool boat=false) {
     if(!simulationReady||!std::isfinite(x+y+vx+vy+radius+length)||forceCount>=forces.size())return;
-    forces[forceCount++]={x,y,vx,vy,radius,length,0,0};
+    // The v3 packet already reserves this float. Older runtimes ignore it.
+    forces[forceCount++]={x,y,vx,vy,radius,length,boat?1.f:0.f,0.f};
   }
   template<class NativeWater> void uploadWaterMap(NativeWater nativeWater) {
     if(!simulation.data||!simulation.lock())return;

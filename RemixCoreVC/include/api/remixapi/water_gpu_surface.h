@@ -32,8 +32,9 @@ struct Frame {
 static_assert(offsetof(Frame, data) == 28);
 static_assert(sizeof(Frame) == 28 + kFloatCount * sizeof(float));
 inline void prepareWaveConstants(float* f) {
-  constexpr float weights[4] = {1.f,.48f,.24f,.3f};
-  constexpr float lengths[4] = {1.f,.61f,.37f,1.73f};
+  // Shift energy into the long swell without increasing total wave energy.
+  constexpr float weights[4] = {.92f,.43f,.22f,.54f};
+  constexpr float lengths[4] = {1.f,.61f,.37f,1.95f};
   const float amplitude = std::clamp(f[5],0.f,2.f), wavelength = std::clamp(f[6],6.f,40.f);
   float slope = 0;
   for (uint32_t i=0;i<4;++i) {

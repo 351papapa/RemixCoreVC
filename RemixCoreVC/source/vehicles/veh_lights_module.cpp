@@ -3285,6 +3285,7 @@ public:
 
             // Headlight disc lights (dHeadlights, dHeadlights1, dHeadlights2)
             if (!isBlownUp && (baseFrontOn || alarmBlinkOn)) {
+                const bool roadHeadlight = roadLamps && CGame::currArea == 0;
                 // dHeadlights (custom "headlights" dummy) — ����������������
                 // ������������ (Problem 6)
                 auto drawGroup=[&](const std::vector<RwFrame*>& positions,unsigned idBase,bool meshFallback) {
@@ -3321,7 +3322,7 @@ public:
                             255.f,255.f,210.f,255.f,vehremix::s_hlRadianceScale,
                             vehremix::s_hlDiscXRadius,vehremix::s_hlDiscYRadius,
                             vehremix::s_hlConeAngle,vehremix::s_hlConeSoftness,vehremix::s_hlFocusExponent,
-                            vehremix::s_vol_Headlight);
+                            vehremix::s_vol_Headlight, roadHeadlight && idBase == 5100u);
                     }
                 };
                 if (!d.headlightPositions.empty() || !d.headlightsL.empty() || !d.headlightsR.empty()) {
@@ -3342,7 +3343,7 @@ public:
                             vehremix::s_hlRadianceScale,
                             vehremix::s_hlDiscXRadius, vehremix::s_hlDiscYRadius,
                             vehremix::s_hlConeAngle, vehremix::s_hlConeSoftness, vehremix::s_hlFocusExponent,
-                            vehremix::s_vol_Headlight);
+                            vehremix::s_vol_Headlight, roadHeadlight);
                     if (!isBike && hlR && dummyAllowed(nullptr,MeshHead,true)) {
                         vehremix::DrawDiscLight(v, 5101u,
                             posR.x, posR.y, posR.z,
@@ -3352,7 +3353,7 @@ public:
                             vehremix::s_hlRadianceScale,
                             vehremix::s_hlDiscXRadius, vehremix::s_hlDiscYRadius,
                             vehremix::s_hlConeAngle, vehremix::s_hlConeSoftness, vehremix::s_hlFocusExponent,
-                            vehremix::s_vol_Headlight);
+                            vehremix::s_vol_Headlight, roadHeadlight);
                     }
                 }
                 // dHeadlights1/dHeadlights2 — custom dummies, use FrameWorldPos directly
