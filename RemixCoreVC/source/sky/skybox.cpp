@@ -48,6 +48,7 @@ static CVector* GetCamPos()
 // ============================================================================
 extern int16_t& GetNewWeatherType();
 extern void GetSunColor(float& outR, float& outG, float& outB);
+extern float GetVcMoonSizeScale();
 
 static const char* SkyModeName(int mode)
 {
@@ -693,19 +694,35 @@ static void RenderDiscAt(const RwV3d& center, float radius, RwTexture* tex, RwUI
     RwRenderStateSet(rwRENDERSTATETEXTUREADDRESS, oldAddr);
 }
 
-static void RenderSunMoonDiscs()
+static bool GetDiscSunDirection(RwV3d& sunDir)
 {
-    if (!IsDiscWeatherVisible())
-        return;
-
     int tcIdx = *(int*)0xA0CFF8;
     tcIdx = std::clamp(tcIdx, 0, 15);
 
     RwV3d* vecToSunArr = (RwV3d*)0x792C70;
-    RwV3d sunDir = vecToSunArr[tcIdx];
+    sunDir = vecToSunArr[tcIdx];
     if (Length3(sunDir) < 0.01f)
-        return;
+        return false;
     sunDir = Normalize3(sunDir);
+    return true;
+}
+
+bool GetClassicMoonAimDirection(CVector& direction)
+{
+    RwV3d sunDir;
+    if (!gSkyEnabled || !corebench::enabled(corebench::SkyDome) || !IsDiscWeatherVisible() ||
+        !IsMoonDiscVisible(GetSkyTimeOfDay()) || g_moonDiscRadius <= 0.0f ||
+        g_moonDiscDistance <= 0.0f || !GetDiscSunDirection(sunDir))
+        return false;
+    direction = CVector(-sunDir.x, -sunDir.y, -sunDir.z);
+    return true;
+}
+
+static void RenderSunMoonDiscs()
+{
+    RwV3d sunDir;
+    if (!IsDiscWeatherVisible() || !GetDiscSunDirection(sunDir))
+        return;
 
     BuildDiscIndices();
 
@@ -734,7 +751,7 @@ static void RenderSunMoonDiscs()
             camPos->y - sunDir.y * g_moonDiscDistance,
             camPos->z - sunDir.z * g_moonDiscDistance
         };
-        RenderDiscAt(moonCenter, g_moonDiscRadius, gMoonTexture, 201, 192, 149);
+        RenderDiscAt(moonCenter, g_moonDiscRadius * GetVcMoonSizeScale(), gMoonTexture, 201, 192, 149);
     }
 }
 

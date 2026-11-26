@@ -1,8 +1,9 @@
 #include "GameLogPath.h"
 #include "CoreIni.h"
 #include "config.h"
-#include "../../include/core/VcPluginConfigPath.h"
+#include "VcPluginConfigPath.h"
 #include "VegetationControl.h"
+#include "VegetationCol.h"
 #include "settings_panel/VegetationParameters.h"
 #include <plugin.h>
 #include <windows.h>
@@ -14,11 +15,15 @@
 #include <cstdlib>
 #include <cmath>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <map>
+#include <unordered_map>
 #include <unordered_set>
 #include <algorithm>
 #include <cctype>
+#include <fstream>
+#include <optional>
 
 #include <CFileLoader.h>
 #include <CModelInfo.h>
@@ -105,6 +110,43 @@ static float ReadFloat(const std::string& ini, const char* section, const char* 
     return s.empty() ? def : static_cast<float>(atof(s.c_str()));
 }
 
+// The physical DFF filename does not change the model's native identity.
+static std::string ResolveMappedDff(const std::string& modelDir, const std::string& value) {
+    if (value.find_first_of("<>:\"|?*") != std::string::npos ||
+        std::any_of(value.begin(), value.end(), [](unsigned char ch) { return ch < 32; }))
+        return {};
+    const std::filesystem::path relative(value);
+    if (relative.empty() || relative.has_root_path() ||
+        _wcsicmp(relative.extension().c_str(), L".dff") != 0)
+        return {};
+
+    for (const auto& component : relative) {
+        const auto& name = component.native();
+        if (name.empty() || name.back() == L'.' || name.back() == L' ')
+            return {};
+    }
+
+    std::error_code error;
+    const auto root = std::filesystem::canonical(modelDir, error);
+    if (error) return {};
+    const auto file = std::filesystem::canonical(root / relative, error);
+    if (error || !std::filesystem::is_regular_file(file, error) || error)
+        return {};
+
+    auto child = file.begin();
+    for (const auto& parent : root) {
+        if (child == file.end() || _wcsicmp(child->c_str(), parent.c_str()) != 0)
+            return {};
+        ++child;
+    }
+    if (child == file.end()) return {};
+    return file.string();
+}
+
+
+// VegetationIPL-only IDE bit. The game's flags are mapped separately.
+static constexpr unsigned kFixedRenderRange = 0x800;
+
 struct ModelDef {
     std::string name;
     std::string txd;
@@ -118,10 +160,12 @@ struct ModelDef {
     float ideLodDistance = -1.0f;    // <LOD_draw_distance> column, <=0 = not given
     float lod = 500.0f;              // kept for the old accessor name
     unsigned flags = 0x20;
+    bool UsesFixedRenderRange() const { return (flags & kFixedRenderRange) != 0; }
     int id = -1;
     int txdSlot = -1;                // TXD slot the model uses (shared with its LOD)
     float drawDistance = 200.0f;     // final draw distance written into the model info
     bool loaded = false;
+    bool hasCollisionGeometry = false;
     CSimpleModelInfo* nativeInfo = nullptr;
     CSimpleModelInfo* lodInfo = nullptr;
     float maxScale = 1.0f;
@@ -133,8 +177,36 @@ struct ModelDef {
     bool lodLoaded = false;
 };
 
+static constexpr std::string_view kDensityGroupField = "group=";
+
+static std::string NormalizeDensityGroup(std::string_view name) {
+    std::string key(name);
+    std::transform(key.begin(), key.end(), key.begin(), density::lower);
+    if (key.ends_with(".dff")) key.resize(key.size() - 4);
+    if (key == "." || key == ".." ||
+        key.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_.-") != std::string::npos) return {};
+    return key;
+}
+
+static void ReadDensityExemptions(std::string_view text,
+    std::vector<std::string>& models, std::vector<std::string>& groups) {
+    models.clear();
+    groups.clear();
+    for (auto& token : density::tokens(text)) {
+        const bool groupOnly = token.starts_with(kDensityGroupField);
+        std::string_view name(token);
+        if (groupOnly) name.remove_prefix(kDensityGroupField.size());
+        std::string group = NormalizeDensityGroup(name);
+        if (!group.empty() && std::find(groups.begin(), groups.end(), group) == groups.end()) {
+            groups.push_back(std::move(group));
+        }
+        if (!groupOnly) models.push_back(std::move(token));
+    }
+}
+
 struct Placement {
     std::string model;
+    std::string densityGroup;
     int area = 0;
     float px = 0, py = 0, pz = 0;
     float sx = 1, sy = 1, sz = 1;
@@ -193,6 +265,18 @@ struct BuildingRef {
 // Model flags are updated by the native renderer, so NoCull queries ownership directly.
 static std::unordered_set<const void*> g_ownedModelInfos;
 static std::vector<bool> g_smModelIds;
+static std::vector<bool> g_fixedRenderRangeModelIds;
+
+static void RegisterFixedRenderRangeModel(int id, const ModelDef& model) {
+    if (!model.UsesFixedRenderRange()) return;
+    if (static_cast<size_t>(id) >= g_fixedRenderRangeModelIds.size())
+        g_fixedRenderRangeModelIds.resize(id + 1);
+    g_fixedRenderRangeModelIds[id] = true;
+}
+
+bool uses_fixed_render_range(unsigned id) {
+    return id < g_fixedRenderRangeModelIds.size() && g_fixedRenderRangeModelIds[id];
+}
 
 static void RegisterSmModel(int id, const std::string& name) {
     if (id < 0 || id > 65535 || _strnicmp(name.c_str(), "SM_", 3) != 0) return;
@@ -216,6 +300,8 @@ struct LodVisibilityPair {
     size_t placementIndex = 0;
     float candidateDistanceSquared = 0.0f;
     bool isDistanceCandidate = false;
+    bool hasNearCollision = false;
+    bool fixedRenderRange = false;
 };
 
 static constexpr float kVisibilityTravel = 32.0f;
@@ -469,6 +555,7 @@ class VegetationIPLPlugin {
     std::vector<BuildingRef> m_entities;
     std::vector<BuildingRef> m_lodEntities;   // big-building entities of the LOD models
     std::vector<LodVisibilityPair> m_lodPairs;
+    std::unordered_map<const CBuilding*, size_t> m_offscreenLodPairs;
     std::vector<size_t> m_distanceCandidates;
     std::vector<size_t> m_previousDistanceCandidates;
     CVector m_distanceCandidateCenter{0.0f, 0.0f, 0.0f};
@@ -476,7 +563,7 @@ class VegetationIPLPlugin {
     std::vector<CColModel*> m_colModels;
     std::map<std::string, int> m_txdSlots;   // TXD name -> slot, loaded once per run
     bool m_loaded = false;
-    CdeclEvent<AddressList<0x4A4A8F, H_CALL>, PRIORITY_BEFORE, ArgPickNone, void()> m_beforeModelShutdown;
+    CdeclEvent<AddressList<0x4A4A8F, H_CALL>, PRIORITY_BEFORE, ArgPickNone, void()> m_modelShutdown;
     unsigned m_poolEpoch = 0;
     bool m_waitingForPools = false;
     bool m_restartPending = false;
@@ -487,6 +574,7 @@ class VegetationIPLPlugin {
     bool m_vegetationEnabled = true;
     float m_density = 1.0f;
     std::vector<std::string> m_densityExemptModels;
+    std::vector<std::string> m_densityExemptGroups;
     bool m_initialStateRead = false;
     HWND m_inputWindow = nullptr;
     bool m_pendingToggle = false;
@@ -495,6 +583,8 @@ class VegetationIPLPlugin {
     bool m_setupComplete = false;
     bool m_modelsLoaded = false;
     float m_nativeDistanceScale = 1.0f;
+    bool m_nearDistanceFade = false;
+    bool m_offscreenLod = false;
     size_t m_createIndex = 0;
     size_t m_skippedRadius = 0;
     size_t m_skippedCap = 0;
@@ -510,8 +600,15 @@ class VegetationIPLPlugin {
 
     void ApplyVegetationVisibility() {
         for (Placement& p : m_placements) {
+            const bool groupExempt = !p.densityGroup.empty()
+                && std::find(m_densityExemptGroups.begin(), m_densityExemptGroups.end(), p.densityGroup) != m_densityExemptGroups.end();
             p.densityVisible = density::visible(m_vegetationEnabled, m_density, p.densitySample,
-                density::exempt(p.model, m_densityExemptModels));
+                groupExempt || density::exempt(p.model, m_densityExemptModels));
+        }
+        for (auto& pair : m_lodPairs) {
+            if (!pair.hasNearCollision) continue;
+            if (CBuilding* entity = pair.nearEntity.Resolve(m_poolEpoch))
+                entity->bUsesCollision = m_placements[pair.placementIndex].densityVisible;
         }
         m_visibilityDirty = false;
         m_distanceCandidatesDirty = true;
@@ -652,7 +749,9 @@ class VegetationIPLPlugin {
         // Defer asset loading while vegetation is toggled off.
         if (!GateAllowsCreation()) return false;
 
+        ReadCollisions();
         for (auto& m : m_models) if (IsReferenced(m)) LoadModel(m);
+        m_collisions.clear();
         size_t lodModels = 0, loadedModels = 0;
         for (auto& m : m_models) { if (m.loaded) ++loadedModels; if (m.lodLoaded) ++lodModels; }
         Log("LOD summary: enabled=%d distance=%.1f, %zu of %zu loaded model(s) have a _lod companion",
@@ -697,6 +796,81 @@ class VegetationIPLPlugin {
         } while (FindNextFileA(h, &fd));
         FindClose(h);
         std::sort(out.begin(), out.end());
+    }
+
+    struct CollisionDefinition {
+        col::Record record;
+        std::string file;
+    };
+    std::map<std::string, std::optional<CollisionDefinition>> m_collisions;
+
+    void ReadCollisions() {
+        m_collisions.clear();
+        std::vector<std::string> files;
+        ListFolder(m_modelDir, ".col", files);
+        for (const auto& path : files) {
+            std::ifstream stream(path, std::ios::binary | std::ios::ate);
+            const auto size = stream.tellg();
+            if (size <= 0 || size > 64 * 1024 * 1024) {
+                Log("COL cannot read %s", path.c_str());
+                continue;
+            }
+            std::vector<unsigned char> bytes(static_cast<size_t>(size));
+            stream.seekg(0);
+            if (!stream.read(reinterpret_cast<char*>(bytes.data()), size)) {
+                Log("COL read failed %s", path.c_str());
+                continue;
+            }
+            std::vector<col::Record> records;
+            col::ParseError error{};
+            if (!col::Parse(bytes, records, &error)) {
+                Log("COL rejected %s at byte %zu: %s", path.c_str(), error.offset, error.message);
+                continue;
+            }
+            for (auto& record : records) {
+                const std::string key = record.modelName;
+                if (record.hasUnsupportedGeometry)
+                    Log("COL %s: version %u geometry skipped; keeping bounds only", key.c_str(),
+                        static_cast<unsigned>(record.version));
+                auto [slot, inserted] = m_collisions.try_emplace(key);
+                if (inserted) {
+                    slot->second.emplace(CollisionDefinition{std::move(record), path});
+                } else {
+                    slot->second.reset();
+                    Log("COL name '%s' duplicated; using DFF bounds", key.c_str());
+                }
+            }
+        }
+    }
+
+    const CollisionDefinition* FindCollision(const std::string& name) const {
+        std::string key = name;
+        std::transform(key.begin(), key.end(), key.begin(), density::lower);
+        const auto match = m_collisions.find(key);
+        return match == m_collisions.end() || !match->second ? nullptr : &*match->second;
+    }
+
+    bool SetCollisionBounds(CColModel& model, float maxScale, const CollisionDefinition& definition, bool loadGeometry) {
+        const auto& source = definition.record;
+        const auto& bounds = source.bounds;
+        if (loadGeometry && source.hasSolidPrimitives) {
+            // The stock loader expects the classic payload following the 24-byte model name.
+            auto payload = source.nativePayload;
+            char name[25]{};
+            strncpy_s(name, sizeof(name), source.modelName.c_str(), _TRUNCATE);
+            CFileLoader::LoadCollisionModel(payload.data(), model, name);
+        }
+        float radius = bounds.radius;
+        radius *= (std::max)(1.0f, maxScale);
+        model.m_boundSphere.Set(radius, CVector(bounds.center.x, bounds.center.y, bounds.center.z), 0, 0);
+        model.m_boundBox.m_vecMin = CVector(bounds.min.x, bounds.min.y, bounds.min.z);
+        model.m_boundBox.m_vecMax = CVector(bounds.max.x, bounds.max.y, bounds.max.z);
+        const bool solid = model.m_nNumSpheres || model.m_nNumBoxes || model.m_nNumTriangles;
+        Log("COL bounds %s %s min=(%.6f,%.6f,%.6f) max=(%.6f,%.6f,%.6f) sphere=%.6f solid=%d file=%s",
+            loadGeometry ? "near" : "LOD", source.modelName.c_str(),
+            bounds.min.x, bounds.min.y, bounds.min.z, bounds.max.x, bounds.max.y, bounds.max.z,
+            radius, solid ? 1 : 0, definition.file.c_str());
+        return solid;
     }
 
     unsigned ParseIdeFile(const std::string& path) {
@@ -763,7 +937,7 @@ class VegetationIPLPlugin {
         Log("IDE: %zu file(s), %u definition(s) in total", list.size(), total);
     }
 
-    // 12 tokens, two field orders are in use:
+    // 12 placement fields with an optional final group=<original DFF basename>.
     //   A: model area x y z sx sy sz qx qy qz qw     (stock VC / GTA III DAT)
     //   B: model x y z sx sy sz qx qy qz qw area     (the *.canon.dat variants)
     // The area id is an integer while the coordinates are floats, so the second
@@ -782,7 +956,14 @@ class VegetationIPLPlugin {
         std::vector<std::string> tok; char* ctx = nullptr; char raw[1024]{};
         strncpy_s(raw, s.c_str(), _TRUNCATE);
         for (char* t = strtok_s(raw, " \t", &ctx); t; t = strtok_s(nullptr, " \t", &ctx)) tok.emplace_back(t);
-        if (tok.size() != 12) return false;
+        if (tok.size() != 12 && tok.size() != 13) return false;
+        p.densityGroup.clear();
+        if (tok.size() == 13) {
+            const std::string& field = tok.back();
+            if (_strnicmp(field.c_str(), kDensityGroupField.data(), kDensityGroupField.size()) != 0) return false;
+            p.densityGroup = NormalizeDensityGroup(std::string_view(field).substr(kDensityGroupField.size()));
+            if (p.densityGroup.empty()) return false;
+        }
         const bool secondIsInt = IsIntToken(tok[1]);
         const bool lastIsInt = IsIntToken(tok[11]);
         int schema = 0;
@@ -806,7 +987,7 @@ class VegetationIPLPlugin {
     void ParseDatFile(const std::string& path) {
         FILE* f = nullptr; fopen_s(&f, path.c_str(), "rb");
         if (!f) { Log("placement file missing: %s", path.c_str()); return; }
-        char line[1024]; unsigned count = 0, rowsA = 0, rowsB = 0, skipped = 0;
+        char line[1024]; unsigned count = 0, rowsA = 0, rowsB = 0, skipped = 0, grouped = 0;
         while (fgets(line, sizeof(line), f)) {
             std::string probe = Trim(line);
             if (probe.empty() || probe[0] == '#') continue;
@@ -814,7 +995,8 @@ class VegetationIPLPlugin {
             if (ParsePlacementLine(line, p, schema)) {
                 ModelDef& m = EnsureModel(p.model);
                 m.maxScale = (std::max)(m.maxScale, (std::max)(fabsf(p.sx), (std::max)(fabsf(p.sy), fabsf(p.sz))));
-                m_placements.push_back(p);
+                grouped += !p.densityGroup.empty();
+                m_placements.push_back(std::move(p));
                 ++count;
                 if (schema == 1) ++rowsA; else ++rowsB;
             } else {
@@ -824,6 +1006,7 @@ class VegetationIPLPlugin {
         fclose(f);
         Log("placements %u loaded (%u with the area field second, %u with it last, %u line(s) skipped): %s",
             count, rowsA, rowsB, skipped, path.c_str());
+        if (grouped != 0) Log("placement groups %u tagged row(s): %s", grouped, path.c_str());
     }
 
     // [Paths] DAT lists files explicitly; when it is empty every *.dat and *.ipl in
@@ -978,6 +1161,8 @@ class VegetationIPLPlugin {
             if (empty >= 0) CTxdStore::Create(empty);   // new slot: build an empty dictionary
         }
         if (empty >= 0) {
+            // Protect the fallback dictionary through model teardown just like a loaded TXD.
+            if (m_txdSlots.try_emplace(name, empty).second) CTxdStore::AddRef(empty);
             Log("No .txd file for %s (name '%s'); using EMPTY TXD slot %d so the renderer has a valid dictionary",
                 m.name.c_str(), name.c_str(), empty);
             return empty;
@@ -987,17 +1172,33 @@ class VegetationIPLPlugin {
         return -1;
     }
 
+    // An empty optional means no mapping. An empty path means an explicit
+    // mapping could not be used and must not silently open another variant.
+    std::optional<std::string> ReadMappedDff(const std::string& alias) const {
+        char buffer[1024]{};
+        const auto copied = coreini::readStringA("ModelFileMap", alias.c_str(), "", buffer, sizeof(buffer), m_ini.c_str());
+        if (copied == 0) return std::nullopt;
+        auto path = copied < sizeof(buffer) - 1 ? ResolveMappedDff(m_modelDir, Trim(buffer)) : std::string();
+        if (path.empty())
+            Log("Invalid or missing ModelFileMap DFF for %s: %s", alias.c_str(), buffer);
+        return path;
+    }
+
     bool LoadModel(ModelDef& m) {
         if (m.loaded) return true;
-        // Do not reserve a model slot for USD-only/missing assets. Otherwise a
-        // later real DFF could be pushed into an unsafe extended-table ID.
-        std::string probeDff = Join(m_modelDir, m.name + ".dff");
-        std::string probeExternalDff = ReadString(m_ini, "Test", "Dff", "");
-        std::string probeTestModel = ReadString(m_ini, "Test", "Model", "");
-        if (_stricmp(m.name.c_str(), probeTestModel.c_str()) == 0 &&
-            !probeExternalDff.empty() && Exists(probeExternalDff))
-            probeDff = probeExternalDff;
-        if (!Exists(probeDff)) { Log("DFF missing for %s: %s", m.name.c_str(), probeDff.c_str()); return false; }
+        // Do not reserve a model slot for an absent DFF.
+        std::string dff;
+        const auto testModel = ReadString(m_ini, "Test", "Model", "");
+        if (_stricmp(m.name.c_str(), testModel.c_str()) == 0) {
+            const auto externalDff = ReadString(m_ini, "Test", "Dff", "");
+            if (!externalDff.empty() && Exists(externalDff)) dff = externalDff;
+        }
+        if (dff.empty()) {
+            auto mapped = ReadMappedDff(m.name);
+            if (mapped && mapped->empty()) return false;
+            dff = mapped ? std::move(*mapped) : Join(m_modelDir, m.name + ".dff");
+        }
+        if (!Exists(dff)) { Log("DFF missing for %s: %s", m.name.c_str(), dff.c_str()); return false; }
         m.id = AllocateId(); if (m.id < 0) { Log("No free model ID for %s", m.name.c_str()); return false; }
         CSimpleModelInfo* mi = CModelInfo::AddSimpleModel(m.id);
         if (!mi) { Log("AddSimpleModel failed for %s id=%d", m.name.c_str(), m.id); return false; }
@@ -1038,12 +1239,6 @@ class VegetationIPLPlugin {
         emptyCol->m_nNumSpheres = emptyCol->m_nNumBoxes = emptyCol->m_nNumTriangles = emptyCol->m_nNumLines = 0;
         emptyCol->m_bLoaded = true; mi->m_pColModel = emptyCol; mi->m_bDoWeOwnTheColModel = true; m_colModels.push_back(emptyCol);
 
-        std::string dff = Join(m_modelDir, m.name + ".dff");
-        std::string externalDff = ReadString(m_ini, "Test", "Dff", "");
-        if (_stricmp(m.name.c_str(), ReadString(m_ini, "Test", "Model", "").c_str()) == 0) {
-            if (!externalDff.empty() && Exists(externalDff)) dff = externalDff;
-        }
-        if (!Exists(dff)) { Log("DFF missing for %s: %s", m.name.c_str(), dff.c_str()); return false; }
         // Per-material texture names as stored in the DFF. Only needed by the
         // optional image-file fallback below; the TXD path resolves materials
         // through RenderWare itself.
@@ -1090,7 +1285,9 @@ class VegetationIPLPlugin {
             Log("Model %s has no TXD; textures come from the file fallback only", m.name.c_str());
         }
         ApplyModelTextures(m, mi);
-        if (mi->m_apAtomics[0]) {
+        if (const auto* collision = FindCollision(m.name)) {
+            m.hasCollisionGeometry = SetCollisionBounds(*emptyCol, m.maxScale, *collision, true);
+        } else if (mi->m_apAtomics[0]) {
             RwSphere* bs = RpAtomicGetBoundingSphere(mi->m_apAtomics[0]);
             if (bs) {
                 CVector c(bs->center.x, bs->center.y, bs->center.z);
@@ -1108,6 +1305,7 @@ class VegetationIPLPlugin {
         mi->AddRef();
         m.nativeInfo = mi;
         g_ownedModelInfos.insert(mi);
+        RegisterFixedRenderRangeModel(m.id, m);
         RegisterSmModel(m.id, m.name);
         RegisterStreamedModel(m.id);
         m.loaded = true; Log("Loaded model %s id=%d dff=%s lod=%.1f flags=0x%X", m.name.c_str(), m.id, dff.c_str(), m.lod, m.flags);
@@ -1128,9 +1326,14 @@ class VegetationIPLPlugin {
         if (!g_lodEnabled) return false;
         static const char* kSuffixes[] = { "_lod", "_Lod", "_LOD", "_lod1", "_lod2", "_lod3" };
         std::string dff;
-        for (size_t i = 0; i < sizeof(kSuffixes) / sizeof(kSuffixes[0]); ++i) {
-            std::string probe = Join(m_modelDir, m.name + kSuffixes[i] + ".dff");
-            if (Exists(probe)) { dff = probe; break; }
+        if (auto mapped = ReadMappedDff(m.name + "_lod")) {
+            if (mapped->empty()) return false;
+            dff = std::move(*mapped);
+        } else {
+            for (const char* suffix : kSuffixes) {
+                std::string probe = Join(m_modelDir, m.name + suffix + ".dff");
+                if (Exists(probe)) { dff = std::move(probe); break; }
+            }
         }
         if (dff.empty()) {
             Log("Model %s: no LOD companion (%s_lod.dff not found), draw distance %.1f only",
@@ -1202,7 +1405,9 @@ class VegetationIPLPlugin {
         if (stream) RwStreamClose(stream, nullptr);
         if (pushedTxd) CTxdStore::PopCurrentTxd();
         if (!ok) { Log("Model %s: LOD DFF load failed: %s", m.name.c_str(), dff.c_str()); return false; }
-        if (mi->m_apAtomics[0]) {
+        if (const auto* collision = FindCollision(lodName)) {
+            SetCollisionBounds(*emptyCol, m.maxScale, *collision, false);
+        } else if (mi->m_apAtomics[0]) {
             RwSphere* bs = RpAtomicGetBoundingSphere(mi->m_apAtomics[0]);
             if (bs) {
                 CVector c(bs->center.x, bs->center.y, bs->center.z);
@@ -1217,6 +1422,7 @@ class VegetationIPLPlugin {
         mi->AddRef();
         m.lodInfo = mi;
         g_ownedModelInfos.insert(mi);
+        RegisterFixedRenderRangeModel(id, m);
         RegisterSmModel(id, m.name);
         RegisterStreamedModel(id);
         m.lodId = id; m.lodDff = dff; m.lodName = lodName; m.lodLoaded = true;
@@ -1250,7 +1456,7 @@ class VegetationIPLPlugin {
     // CFileLoader::LoadObjectInstance does for mi->m_isBigBuilding models. That is
     // what puts the entity into the world's LOD list; the normal building pass is
     // limited by Renderer.h's LOD_DISTANCE (300) and would drop it there.
-    CBuilding* SpawnEntity(const Placement& p, int modelId, bool visible, bool bigBuilding) {
+    CBuilding* SpawnEntity(const Placement& p, int modelId, bool visible, bool bigBuilding, bool collision = false) {
         auto* e = new CBuilding(); if (!e) return nullptr;
         e->SetModelIndexNoCreate(static_cast<unsigned>(modelId));
         QuaternionBasis(p.qx,p.qy,p.qz,p.qw,e->right,e->up,e->at);
@@ -1258,10 +1464,8 @@ class VegetationIPLPlugin {
         e->pos = CVector(p.px,p.py,p.pz);
         e->m_nAreaCode = static_cast<unsigned char>((std::max)(0, (std::min)(255, p.area)));
         e->m_nLevel = static_cast<char>(CTheZones::GetLevelFromPosition(&e->pos));
-        // Match the native IPL CBuilding defaults. Foliage has no collision,
-        // but all other entity flags stay at their constructor values so an
-        // unknown retail flag cannot accidentally hide it from the renderer.
-        e->bIsStatic = 1; e->bIsVisible = visible ? 1 : 0; e->bUsesCollision = 0;
+        // The bound model is used for visibility even without physical collision.
+        e->bIsStatic = 1; e->bIsVisible = visible ? 1 : 0; e->bUsesCollision = collision && visible;
         if (bigBuilding) {
             // sets bIsBIGBuilding, bStreamingDontDelete, bUsesCollision = false and
             // m_level from the model's farthest distance (reVC Entity.cpp:626)
@@ -1307,7 +1511,16 @@ class VegetationIPLPlugin {
         const bool densityVisible = m_placements[pair.placementIndex].densityVisible;
         const bool withinNear = pair.nearDistance > 0.0f
             && distanceSquared < pair.nearDistance * pair.nearDistance;
-        const bool showNear = densityVisible && withinNear;
+        bool withinNearFade = false;
+        if (!pair.fixedRenderRange && m_nearDistanceFade && densityVisible && !withinNear && nearEntity && lodEntity &&
+            pair.nearDistance > 0.0f && pair.farDistance > pair.nearDistance &&
+            owns_sm_model(nearEntity->m_nModelIndex) && owns_sm_model(lodEntity->m_nModelIndex)) {
+            // Retail VC fades the near model for 20 m past the normal draw distance.
+            constexpr float kNativeFadeDistance = 20.0f;
+            const float end = (std::min)(pair.nearDistance + kNativeFadeDistance, pair.farDistance);
+            withinNearFade = distanceSquared < end * end;
+        }
+        const bool showNear = densityVisible && (withinNear || withinNearFade);
         if (nearEntity && nearEntity->bIsVisible != showNear) nearEntity->bIsVisible = showNear;
         const bool showLod = densityVisible && (!withinNear || !nearEntity)
             && distanceSquared < pair.farDistance * pair.farDistance;
@@ -1375,7 +1588,12 @@ class VegetationIPLPlugin {
             //   LOD entity : a big building (its own entity, own model), which the
             //                engine shows from draw_distance up to LOD_draw_distance
             //                through SetupBigBuildingVisibility + the related model.
-            CBuilding* e = SpawnEntity(p, m->id, visible, false);
+            // Vice City collision queries invert an orthonormal placement matrix.
+            const bool hasCollision = m->hasCollisionGeometry &&
+                std::abs(p.sx - 1.0f) < 0.0001f &&
+                std::abs(p.sy - 1.0f) < 0.0001f &&
+                std::abs(p.sz - 1.0f) < 0.0001f;
+            CBuilding* e = SpawnEntity(p, m->id, visible, false, hasCollision);
             if (!e) continue;
             const BuildingRef nearRef = BuildingRef::Capture(e, m_poolEpoch);
             m_entities.push_back(nearRef);
@@ -1389,7 +1607,9 @@ class VegetationIPLPlugin {
             const float candidateDistance = (std::max)(m->drawDistance, std::abs(m->lodDistanceUsed))
                 + kVisibilityPadding;
             m_lodPairs.push_back({nearRef, lodRef, m->drawDistance, m->lodDistanceUsed, placementIndex,
-                candidateDistance * candidateDistance});
+                candidateDistance * candidateDistance, false, hasCollision, m->UsesFixedRenderRange()});
+            if (nearRef.ref >= 0 && lodRef.ref >= 0)
+                m_offscreenLodPairs.insert_or_assign(e, m_lodPairs.size() - 1);
             ApplyPairVisibility(m_lodPairs.back(), camera);
             if (!m_distanceCandidatesDirty) AddDistanceCandidate(m_lodPairs.size() - 1);
             if (!g_verbose) continue;
@@ -1440,11 +1660,32 @@ class VegetationIPLPlugin {
             model.nativeInfo = nullptr;
             model.lodInfo = nullptr;
         }
-        for (const auto& slot : m_txdSlots) CTxdStore::RemoveRef(slot.second);
-        m_txdSlots.clear();
         g_ownedModelInfos.clear();
         g_smModelIds.clear();
-        Log("Released external model/TXD pins before full model shutdown epoch=%u", m_poolEpoch);
+        g_fixedRenderRangeModelIds.clear();
+        Log("Released external model pins before full model shutdown epoch=%u; held TXD pins=%zu",
+            m_poolEpoch, m_txdSlots.size());
+    }
+
+    void ReleaseTxdPinsAfterModelShutdown() {
+        // Each model's atomic releases a dictionary ref during CModelInfo::ShutDown.
+        // Keep our refs until then to keep file-loaded dictionaries out of CStreaming.
+        // The native CTxdStore::GameShutdown sweep owns destruction of zero-ref slots.
+        const auto* const pool = CTxdStore::ms_pTxdPool;
+        size_t released = 0, zeroRefs = 0;
+        for (const auto& pin : m_txdSlots) {
+            const int slot = pin.second;
+            if (!pool || slot < 0 || slot >= pool->m_nSize ||
+                pool->m_byteMap[slot].bEmpty) continue;
+            const int refs = CTxdStore::GetNumRefs(slot);
+            if (refs <= 0) continue;
+            CTxdStore::RemoveRefWithoutDelete(slot);
+            ++released;
+            if (refs == 1) ++zeroRefs;
+        }
+        Log("Released external TXD pins after full model shutdown epoch=%u: %zu/%zu released, %zu zero-ref slots for TXD store cleanup",
+            m_poolEpoch, released, m_txdSlots.size(), zeroRefs);
+        m_txdSlots.clear();
     }
 
     void ResetWorldState(bool waitingForPools) {
@@ -1456,12 +1697,14 @@ class VegetationIPLPlugin {
         ++m_poolEpoch;
         // Full shutdown already destroyed entities and model infos: never dereference or delete them here.
         m_entities.clear(); m_lodEntities.clear(); m_lodPairs.clear();
+        m_offscreenLodPairs.clear();
         m_distanceCandidates.clear();
         m_previousDistanceCandidates.clear();
         m_distanceCandidatesDirty = true;
         m_models.clear(); m_placements.clear(); m_colModels.clear(); m_txdSlots.clear();
         g_ownedModelInfos.clear();
         g_smModelIds.clear();
+        g_fixedRenderRangeModelIds.clear();
         // CachedTexture owns the creation reference; model-material references are independent.
         for (const TextureSlot& slot : g_textureCache) if (slot.tex) RwTextureDestroy(slot.tex);
         g_textureCache.clear();
@@ -1491,11 +1734,112 @@ class VegetationIPLPlugin {
     }
 
 public:
+    bool OffscreenLodEnabled() const { return g_lodEnabled && m_offscreenLod; }
+
+    static bool OffscreenCameraReady(RwCamera* camera) {
+        // The caller validates once for the scan and again after BeginUpdate for drawing.
+        if (!camera || camera->projectionType != rwPERSPECTIVE || !camera->frameBuffer ||
+            !RwCameraGetFrame(camera) || !std::isfinite(camera->nearPlane) ||
+            !std::isfinite(camera->farPlane) ||
+            !(camera->nearPlane > 0.0f && camera->farPlane > camera->nearPlane))
+            return false;
+        for (const auto& frustumPlane : camera->frustumPlanes) {
+            const auto& normal = frustumPlane.plane.normal;
+            const float lengthSquared = normal.x * normal.x + normal.y * normal.y + normal.z * normal.z;
+            if (!(lengthSquared > 0.98f && lengthSquared < 1.02f) || !std::isfinite(frustumPlane.plane.distance))
+                return false;
+        }
+        return true;
+    }
+
+    CBuilding* OffscreenLodFor(CBuilding* nearEntity, RwCamera* camera, size_t& pairIndex) {
+        if (!CanChooseOffscreenLod(nearEntity, camera)) return nullptr;
+        const auto found = m_offscreenLodPairs.find(nearEntity);
+        if (found == m_offscreenLodPairs.end()) return nullptr;
+        pairIndex = found->second;
+        return CheckOffscreenLodPair(nearEntity, camera, m_lodPairs[pairIndex]);
+    }
+
+    bool OffscreenLodStillMatches(CBuilding* nearEntity, CBuilding* lod, RwCamera* camera, size_t pairIndex) {
+        return CanChooseOffscreenLod(nearEntity, camera) && pairIndex < m_lodPairs.size() &&
+            CheckOffscreenLodPair(nearEntity, camera, m_lodPairs[pairIndex]) == lod;
+    }
+
+private:
+    bool CanChooseOffscreenLod(CBuilding* nearEntity, RwCamera* camera) const {
+        return OffscreenLodEnabled() && m_vegetationEnabled && !m_visibilityDirty &&
+            !m_waitingForPools && !m_restartPending && nearEntity &&
+            camera && camera == TheCamera.m_pRwCamera;
+    }
+
+    static bool AtomicOutsideFrustum(RwCamera* camera, RwObject* object) {
+        if (!object || object->type != rpATOMIC) return false;
+        auto* atomic = reinterpret_cast<RpAtomic*>(object);
+        if (!RpAtomicGetFrame(atomic)) return false;
+        const auto* bound = RpAtomicGetWorldBoundingSphere(atomic);
+        if (!bound || !std::isfinite(bound->center.x) || !std::isfinite(bound->center.y) ||
+            !std::isfinite(bound->center.z) || !std::isfinite(bound->radius) || !(bound->radius > 0.0f))
+            return false;
+        constexpr float kFrustumPadding = 1.0f;
+        RwSphere padded = *bound;
+        padded.radius += kFrustumPadding;
+        return RwCameraFrustumTestSphere(camera, &padded) == rwSPHEREOUTSIDE;
+    }
+
+    CBuilding* CheckOffscreenLodPair(CBuilding* nearEntity, RwCamera* camera, LodVisibilityPair& pair) {
+        if (pair.nearEntity.Resolve(m_poolEpoch) != nearEntity || !nearEntity->bIsVisible ||
+            nearEntity->bIsBigBuilding || !m_placements[pair.placementIndex].densityVisible)
+            return nullptr;
+
+        // Only replace the regular near representation, never either draw in the fade band.
+        const float distanceSquared = (TheCamera.GetPosition() - nearEntity->pos).MagnitudeSqr();
+        if (!(pair.nearDistance > 0.0f && distanceSquared < pair.nearDistance * pair.nearDistance))
+            return nullptr;
+
+        CBuilding* lod = pair.lodEntity.Resolve(m_poolEpoch);
+        if (!lod || !lod->bIsBigBuilding || lod->m_nAreaCode != nearEntity->m_nAreaCode || lod->bIsVisible ||
+            (lod->m_pRwObject && lod->m_pRwObject->type != rpATOMIC))
+            return nullptr;
+        CBaseModelInfo* info = CModelInfo::GetModelInfo(lod->m_nModelIndex);
+        if (!info || !owns_model(info) || info->GetModelType() != MODEL_INFO_SIMPLE)
+            return nullptr;
+        const auto* model = static_cast<CSimpleModelInfo*>(info);
+        if (!model->m_apAtomics[0] || !RpAtomicGetGeometry(model->m_apAtomics[0]) || model->m_nFlags.bDrawLast ||
+            model->m_nFlags.bAdditiveRender || model->m_nFlags.bNoZbufferWrite)
+            return nullptr;
+
+        // The bounds use the live frustum, including any rotation since scanning.
+        if (!AtomicOutsideFrustum(camera, nearEntity->m_pRwObject) ||
+            (lod->m_pRwObject && !AtomicOutsideFrustum(camera, lod->m_pRwObject)))
+            return nullptr;
+
+        // The alternate submission omits the native PreRender pass for these entities.
+        // Keep the original path for models that depend on its matrix or light effects.
+        const auto* nearInfo = CModelInfo::GetModelInfo(nearEntity->m_nModelIndex);
+        if (!nearInfo || nearInfo->m_nNum2dEffects || info->m_nNum2dEffects ||
+            nearEntity->HasPreRenderEffects() || lod->HasPreRenderEffects())
+            return nullptr;
+        return lod;
+    }
+
+public:
+    void VisitFixedRangeNear(bool (*visit)(CBuilding*)) {
+        if (g_fixedRenderRangeModelIds.empty()) return;
+        for (const size_t index : m_distanceCandidates) {
+            LodVisibilityPair& pair = m_lodPairs[index];
+            if (!pair.fixedRenderRange) continue;
+            CBuilding* entity = pair.nearEntity.Resolve(m_poolEpoch);
+            if (entity && entity->bIsVisible && !visit(entity)) return;
+        }
+    }
+
     void ReloadEnabled() {
         const auto ini = IniPath();
         m_vegetationEnabled = IsTrue(ReadString(ini, "Settings", "Enabled", "on").c_str(), true);
+        m_offscreenLod = IsTrue(ReadString(ini, "Lod", "OffscreenLod", "off").c_str());
         m_density = density::clamp(ReadFloat(ini, "Settings", "Density", 1.0f));
-        m_densityExemptModels = density::tokens(ReadString(ini, "Settings", "DensityExemptModels", ""));
+        ReadDensityExemptions(ReadString(ini, "Settings", "DensityExemptModels", ""),
+            m_densityExemptModels, m_densityExemptGroups);
         m_grassPushersEnabled = IsTrue(ReadString(ini, "Interaction", "Enabled", "on").c_str(), true);
         m_grassTrailIntervalMs = static_cast<DWORD>((std::max)(1, ReadInt(ini, "Interaction", "TrailIntervalMs", 120)));
         m_grassTrailLifeSeconds = (std::max)(0.05f, ReadFloat(ini, "Interaction", "TrailLifeSeconds", 1.2f));
@@ -1503,7 +1847,8 @@ public:
         m_visibilityDirty = true;
     }
     VegetationIPLPlugin() {
-        m_beforeModelShutdown += [this] { ReleaseModelPins(); };
+        m_modelShutdown.before += [this] { ReleaseModelPins(); };
+        m_modelShutdown.after += [this] { ReleaseTxdPinsAfterModelShutdown(); };
         Events::shutdownPoolsEvent += [this] { ResetWorldState(true); };
         Events::initPoolsEvent += [this] { ResetWorldState(false); };
         Events::restartGameEvent += [this] { m_restartPending = true; };
@@ -1566,6 +1911,8 @@ public:
         g_maxInstances = ReadInt(m_ini, "Limits", "MaxInstances", 0);
         g_instanceRadius = static_cast<float>(ReadFloat(m_ini, "Limits", "InstanceRadius", 0.0f));
         g_lodEnabled = IsTrue(ReadString(m_ini, "Lod", "Enabled", "on").c_str(), true);
+        m_nearDistanceFade = g_lodEnabled && IsTrue(ReadString(m_ini, "Lod", "NearDistanceFade", "off").c_str(), false);
+        Log("Near distance fade: %s", m_nearDistanceFade ? "native 20 m band" : "off");
         g_lodDistance = static_cast<float>(ReadFloat(m_ini, "Lod", "Distance", 300.0f));
         if (g_lodDistance < 1.0f) g_lodDistance = 1.0f;
         if (g_maxDrawDistance > 0.0f && g_lodDistance > g_maxDrawDistance) {
@@ -1715,6 +2062,19 @@ void install() {
     embedded=&plugin;
 }
 bool available() { return embedded!=nullptr; }
+bool offscreen_lod_enabled() { return embedded && embedded->OffscreenLodEnabled(); }
+bool offscreen_lod_camera_ready(RwCamera* camera) {
+    return VegetationIPLPlugin::OffscreenCameraReady(camera);
+}
+CBuilding* offscreen_lod_for(CBuilding* nearEntity, RwCamera* camera, size_t& pairIndex) {
+    return embedded ? embedded->OffscreenLodFor(nearEntity, camera, pairIndex) : nullptr;
+}
+bool offscreen_lod_still_matches(CBuilding* nearEntity, CBuilding* lod, RwCamera* camera, size_t pairIndex) {
+    return embedded && embedded->OffscreenLodStillMatches(nearEntity, lod, camera, pairIndex);
+}
+void visit_fixed_range_near(bool (*visit)(CBuilding*)) {
+    if (embedded) embedded->VisitFixedRangeNear(visit);
+}
 void reloadSettings() { if (embedded) embedded->ReloadEnabled(); }
 void reloadEnabled() { reloadSettings(); }
 }

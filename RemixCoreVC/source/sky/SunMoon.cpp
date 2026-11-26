@@ -1,6 +1,10 @@
 #include "CoreIni.h"
 #include "CoreBisection.h"
+#include "CCamera.h"
 #include "CClock.h"
+#include "CPlayerPed.h"
+#include "CWeapon.h"
+#include "common.h"
 #include "GameLogPath.h"
 #include "ModuleLogSwitch.h"
 #include "sun_clock_snap.h"
@@ -21,7 +25,10 @@
 #include "rw/rwcore.h"
 #include "rw/rpworld.h"
 
+#include <charconv>
 #include <cstring>
+#include <optional>
+#include <string_view>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -43,6 +50,10 @@ static bool g_remixInitAttempted = false;
 static bool g_remixApiUnavailable = false;
 static bool s_moon0EnabledState = false;
 static bool s_moon0EnabledStateValid = false;
+static int s_lastPublishedMoonSizeStep = -1;
+static bool s_aimAtVisibleMoon = false;
+
+bool GetClassicMoonAimDirection(CVector& direction);
 
 static remixapi_LightHandle g_sunLightHandle = nullptr;
 static remixapi_LightHandle g_moonLightHandle = nullptr;
@@ -108,6 +119,8 @@ static float ReadFloatINI(const char* section, const char* key, float def, const
     return (float)atof(buf);
 }
 
+static void InstallMoonAimHook();
+
 static void LoadSunMoonINI() {
     char dllPath[MAX_PATH] = { 0 };
     HMODULE hMod = nullptr;
@@ -139,6 +152,9 @@ static void LoadSunMoonINI() {
     g_sunElevationOffsetDeg = ReadFloatINI("SunMoon", "SunElevationOffsetDeg", 0.0f, iniPath);
     g_sunAzimuthInvert = (int)ReadFloatINI("SunMoon", "SunAzimuthInvert", 0.0f, iniPath);
     g_skyMode = (int)ReadFloatINI("SunMoon", "SkyMode", 0.0f, iniPath);
+    s_aimAtVisibleMoon = coreini::readIntA("SunMoon", "AimAtVisibleMoon", 0, iniPath) != 0;
+    if (s_aimAtVisibleMoon)
+        InstallMoonAimHook();
     g_sunMoonVolumetricScale = ReadFloatINI("Volumetric", "SunMoonVolumetricScale", 1.0f, iniPath);
 
     g_sunWeatherRadiance[0] = ReadFloatINI("SunMoon", "SunWeatherRadiance_Sunny", 1.0f, iniPath);
@@ -475,6 +491,135 @@ static bool PushAtmosphereFloat(const char* key, float v) {
     const remixapi_ErrorCode status = g_remixInterface.SetConfigVariable(key, buf);
     if (status != REMIXAPI_ERROR_CODE_SUCCESS) DisableRemixApi(status);
     return status == REMIXAPI_ERROR_CODE_SUCCESS;
+}
+
+namespace {
+constexpr int kNativeDefaultMoonSizeStep = 3;
+
+int* GetNativeMoonSize() {
+    // VC 1.0 EN FireSniper reads, increments, masks and stores CCoronas::MoonSize.
+    static const bool isKnownLayout = [] {
+        if (reinterpret_cast<UINT_PTR>(GetModuleHandleW(nullptr)) != 0x400000 ||
+            plugin::GetGameVersion() != GAME_10EN)
+            return false;
+        constexpr unsigned char moonSizeUpdate[] = {
+            0xA1, 0x80, 0x56, 0x69, 0x00, 0x40, 0x83, 0xE0, 0x07,
+            0xA3, 0x80, 0x56, 0x69, 0x00,
+        };
+        return std::memcmp(reinterpret_cast<const void*>(0x5CC8AB), moonSizeUpdate,
+            sizeof(moonSizeUpdate)) == 0;
+    }();
+    return isKnownLayout ? reinterpret_cast<int*>(0x695680) : nullptr;
+}
+
+int ReadNativeMoonSizeStep() {
+    const int* const step = GetNativeMoonSize();
+    return step && *step >= 0 && *step <= 7 ? *step : kNativeDefaultMoonSizeStep;
+}
+
+constexpr int NativeMoonSizeFactor(int step) {
+    return 2 * step + 4;
+}
+
+void PublishNativeMoonSizeStep() {
+    if (!g_remixInterface.SetGameValue)
+        return;
+    const int step = ReadNativeMoonSizeStep();
+    if (s_lastPublishedMoonSizeStep == step)
+        return;
+    const int scaleTenths = NativeMoonSizeFactor(step);
+    const char value[] = {
+        static_cast<char>('0' + scaleTenths / 10), '.',
+        static_cast<char>('0' + scaleTenths % 10), '\0',
+    };
+    if (g_remixInterface.SetGameValue("__numos.gameMoon0.diskScale", value) == REMIXAPI_ERROR_CODE_SUCCESS)
+        s_lastPublishedMoonSizeStep = step;
+}
+} // namespace
+
+static std::optional<CVector> GetRenderedMoonDirection() {
+    if (!g_remixInitialized || !g_remixInterface.GetGameValue)
+        return std::nullopt;
+    char value[128] = {};
+    uint32_t size = 0;
+    if (g_remixInterface.GetGameValue("__numos.gameMoon0.aimTarget", value, sizeof(value), &size) !=
+        REMIXAPI_ERROR_CODE_SUCCESS || size == 0 || size > sizeof(value) || value[size - 1] != '\0')
+        return std::nullopt;
+
+    const std::string_view serialized(value, size - 1);
+    CVector direction;
+    if (serialized == "game-sky") {
+        if (GetClassicMoonAimDirection(direction))
+            return direction;
+        return std::nullopt;
+    }
+    constexpr std::string_view prefix = "numos ";
+    if (!serialized.starts_with(prefix))
+        return std::nullopt;
+
+    const char* cursor = serialized.data() + prefix.size();
+    const char* end = serialized.data() + serialized.size();
+    const auto x = std::from_chars(cursor, end, direction.x);
+    if (x.ec != std::errc{} || x.ptr == end || *x.ptr != ' ')
+        return std::nullopt;
+    const auto y = std::from_chars(x.ptr + 1, end, direction.y);
+    if (y.ec != std::errc{} || y.ptr == end || *y.ptr != ' ')
+        return std::nullopt;
+    const auto z = std::from_chars(y.ptr + 1, end, direction.z);
+    if (z.ec != std::errc{} || z.ptr != end || !std::isfinite(direction.x) ||
+        !std::isfinite(direction.y) || !std::isfinite(direction.z))
+        return std::nullopt;
+    return direction;
+}
+
+static const uintptr_t kFireSniperBody = 0x5CC735;
+
+// Replay the complete instructions displaced by the five-byte entry jump.
+static __declspec(naked) bool __fastcall FireNativeSniper(CWeapon*, void*, CEntity*) {
+    __asm {
+        push ebx
+        push esi
+        push ebp
+        mov esi, ecx
+        jmp dword ptr [kFireSniperBody]
+    }
+}
+
+static bool __fastcall FireSniperAtRenderedMoon(CWeapon* weapon, void* edx, CEntity* shooter) {
+    if (!s_aimAtVisibleMoon || !corebench::enabled(corebench::SunMoon) ||
+        TheCamera.m_nActiveCam >= _countof(TheCamera.m_asCams) || shooter != FindPlayerPed())
+        return FireNativeSniper(weapon, edx, shooter);
+
+    int* const step = GetNativeMoonSize();
+    const int before = *step;
+    const CVector shotDirection = TheCamera.m_asCams[TheCamera.m_nActiveCam].m_vecFront;
+    const bool fired = FireNativeSniper(weapon, edx, shooter);
+    if (!fired || *step != before || before < 0 || before > 7)
+        return fired;
+
+    const auto direction = GetRenderedMoonDirection();
+    if (direction && shotDirection.x * direction->x + shotDirection.y * direction->y +
+        shotDirection.z * direction->z > 0.997f)
+        *step = (before + 1) & 7;
+    return fired;
+}
+
+static void InstallMoonAimHook() {
+    static bool installed = false;
+    if (installed || !GetNativeMoonSize())
+        return;
+    // Installed weapon mods can dispatch to this entry without using VC's original call site.
+    constexpr uintptr_t entry = 0x5CC730;
+    constexpr unsigned char prologue[] = {0x53, 0x56, 0x55, 0x89, 0xCE, 0x83, 0xEC, 0x20, 0x8B, 0x6C, 0x24, 0x30};
+    if (std::memcmp(reinterpret_cast<const void*>(entry), prologue, sizeof(prologue)) != 0)
+        return;
+    plugin::patch::RedirectJump(entry, FireSniperAtRenderedMoon);
+    installed = true;
+}
+
+float GetVcMoonSizeScale() {
+    return static_cast<float>(NativeMoonSizeFactor(ReadNativeMoonSizeStep())) /
+        NativeMoonSizeFactor(kNativeDefaultMoonSizeStep);
 }
 
 static void ComputeSunPoseDegrees(const RwV3d& sunDir, float& sunElevDeg, float& sunAziDeg) {
@@ -1009,11 +1154,13 @@ public:
             s_smoothedSunDirInit = false;
             s_clockSnap.reset();
             s_moon0EnabledStateValid = false;
+            s_lastPublishedMoonSizeStep = -1;
             g_lastWeather = -1;
             g_weatherFading = false;
         };
         Events::initGameEvent += []() {
             LoadSunMoonINI();
+            s_lastPublishedMoonSizeStep = -1;
             g_sunColorsLoaded = ParseSunColorDat();
             g_sunCacheResolved = false;
             g_moonCacheResolved = false;
@@ -1039,6 +1186,7 @@ public:
                 float sunElevDeg = 0.0f, sunAziDeg = 0.0f;
                 ComputeSunPoseDegrees(smoothedDir, sunElevDeg, sunAziDeg);
                 PushAtmosphereFromSunPose(sunElevDeg, sunAziDeg);
+                PublishNativeMoonSizeStep();
                 SubmitMoonLight(smoothedDir);
             }
             if (corebench::enabled(corebench::SunMoon)) UpdateWeatherTransition();

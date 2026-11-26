@@ -1,8 +1,11 @@
 #include "GameLogPath.h"
 #include "CPools.h"
+#include "CBuilding.h"
 #include "CCamera.h"
 #include "CClock.h"
 #include "CMenuManager.h"
+#include "CModelInfo.h"
+#include "CScene.h"
 #include "CSimpleModelInfo.h"
 #include "CStreaming.h"
 #include "CTimer.h"
@@ -22,6 +25,7 @@
 #include <math.h>
 #include <float.h>
 #include <algorithm>
+#include <vector>
 #include "ConfigIni.h"
 #include "OffscreenSectorFeed.h"
 #ifdef REMIXCORE_EMBEDDED
@@ -73,6 +77,16 @@ static unsigned budgetDenied;
 static unsigned bigVerdicts[4], seabedSeen, seabedVisible, seabedReady;
 static float maxBigVisibleSq;
 static const unsigned visibleBudget = 1900;
+#ifdef REMIXCORE_EMBEDDED
+namespace distantVegetation { static unsigned pendingOffscreenDraws(); }
+#endif
+static bool visibleBudgetReached() {
+    unsigned count = *reinterpret_cast<const unsigned*>(0xA0D1E4);
+#ifdef REMIXCORE_EMBEDDED
+    count += distantVegetation::pendingOffscreenDraws();
+#endif
+    return count >= visibleBudget;
+}
 static void reportScan();
 static bool streamRecovery=false;
 static bool streamRecoveryCutscenes=true;
@@ -80,6 +94,10 @@ static bool streamRecoveryInstalled=false;
 static float cutsceneLodRadius=1500.0f;
 static bool masterEnabled=true;
 static bool nocullPerfBaseline=false;
+static bool outdoorVegetationNativeFrustum=false;
+static constexpr float kVegetationSharedDistance=300.0f;
+static unsigned long long outdoorLodVisibilityChecks, outdoorLodOcclusionChecks;
+static unsigned long long outdoorLodBigChecks, outdoorLodBigRejected;
 static bool rendererInstalled=false;
 static bool flatWaterConfigured=false;
 static bool flatWaterInstalled=false;
@@ -502,8 +520,27 @@ static bool skylineShadowCanReachView(void* ent, float distanceSq) {
     return dx*east+dy>0.0f && lateral*lateral<receiverRadius*receiverRadius*horizontalSq;
 }
 
+#ifdef REMIXCORE_EMBEDDED
+namespace vegetation_ipl { bool owns_sm_model(int id); }
+#endif
+
+static bool isOutdoorVegetationLod(const CEntity* entity) {
+#ifdef REMIXCORE_EMBEDDED
+    return entity->m_nType == 1 && entity->bIsBigBuilding && entity->m_nAreaCode == 0 &&
+        vegetation_ipl::owns_sm_model(entity->m_nModelIndex);
+#else
+    return false;
+#endif
+}
+
+static bool useOutdoorVegetationNativeFrustum(void* ent) {
+    return outdoorVegetationNativeFrustum &&
+        isOutdoorVegetationLod(static_cast<const CEntity*>(ent)) &&
+        entityDistanceSq(ent) > kVegetationSharedDistance * kVegetationSharedDistance;
+}
+
 static bool keepBigLod(void* ent) {
-    if(!nativeFrontEnabled || nativeFrontDepth)return false;
+    if(!nativeFrontEnabled || nativeFrontDepth || useOutdoorVegetationNativeFrustum(ent))return false;
     const unsigned type=*((const unsigned char*)ent+0x50)&7;
     if(type!=1 && type!=5)return false;
     const float distanceSq=entityDistanceSq(ent);
@@ -520,7 +557,40 @@ static bool nativeFrontEntity(void* ent) {
 }
 static bool ringMarkedVegetationEntity(void* ent);
 namespace buildingocc { static bool allow(void* ent); }
+#ifdef REMIXCORE_EMBEDDED
+namespace vegetation_ipl {
+bool uses_fixed_render_range(unsigned id);
+void visit_fixed_range_near(bool (*visit)(CBuilding*));
+bool offscreen_lod_enabled();
+bool offscreen_lod_camera_ready(RwCamera* camera);
+CBuilding* offscreen_lod_for(CBuilding* nearEntity, RwCamera* camera, size_t& pairIndex);
+bool offscreen_lod_still_matches(CBuilding* nearEntity, CBuilding* lod, RwCamera* camera, size_t pairIndex);
+}
+namespace distantVegetation {
+static bool replaceOffscreenNear(CBuilding* entity);
+static void traceSelection(const char* path, const CBuilding* nearEntity, const CBuilding* lod);
+}
+#endif
+static bool fixedRangeVegetation(void* ent) {
+#ifdef REMIXCORE_EMBEDDED
+    const auto* entity = static_cast<const CEntity*>(ent);
+    return entity->m_nType == 1 && vegetation_ipl::uses_fixed_render_range(
+        static_cast<unsigned short>(entity->m_nModelIndex));
+#else
+    return false;
+#endif
+}
+
 static int __cdecl forceVisible(void* ent) {
+    // Use the original visibility test, with the configured supplemental
+    // frustum if enabled. Global distance and reflection rings do not apply.
+    if (fixedRangeVegetation(ent))
+        return nativeFrontEnabled && supplementalBuildingFrustum(ent);
+    if (useOutdoorVegetationNativeFrustum(ent)) {
+        if (diagnostics) ++outdoorLodVisibilityChecks;
+        // A false return defers to the corresponding original simple/complex frustum.
+        return nativeFrontEnabled && supplementalBuildingFrustum(ent);
+    }
     if(inPlayerReflectionCircle(ent))return 1;
     if(nativeFrontDepth)return supplementalBuildingFrustum(ent);
     if(nativeFrontEnabled) {
@@ -544,6 +614,11 @@ static int __cdecl forceVisible(void* ent) {
     return visible;
 }
 static int __cdecl bypassOcclusion(void* ent) {
+    if (fixedRangeVegetation(ent)) return 0;
+    if (useOutdoorVegetationNativeFrustum(ent)) {
+        if (diagnostics) ++outdoorLodOcclusionChecks;
+        return 0;
+    }
     if(inPlayerReflectionCircle(ent)){++bypassedOcclusion;return 1;}
     if(nativeFrontDepth)return 0;
     if(keepBigLod(ent)){++bypassedOcclusion;return 1;}
@@ -598,7 +673,8 @@ static bool recoverFreshInstance(void* ent, int verdict) {
     if (verdict == 1 || scanFrames > kFreshFrameLimit || !s_freshCount) return false;
     if (!freshlyInstantiated(ent, *(unsigned short*)((char*)ent + 0x5C))) return false;
     if (!*(void**)((char*)ent + 0x4C)) return false;
-    if (*(unsigned*)0xA0D1E4 >= visibleBudget) return false;
+    if (useOutdoorVegetationNativeFrustum(ent)) return false;
+    if (visibleBudgetReached()) return false;
     ++s_freshPromotions;
     return true;
 }
@@ -652,6 +728,7 @@ static bool startupLodEntity(void* ent) {
     if (d2 <= 300.0f * 300.0f) return false; // far LOD only
     const float recoveryRadius = scanRadius > reflectionRadius ? scanRadius : reflectionRadius;
     if (d2 > recoveryRadius * recoveryRadius) return false;
+    if (useOutdoorVegetationNativeFrustum(ent)) return false;
     ++s_lodGateCandidates;
     if (!ensureStartupLodRwObject(ent)) return false;
     ++s_lodGateRwReady;
@@ -664,7 +741,7 @@ static bool startupLodFailOpen(void* ent) {
 }
 static bool recoverStartupLod(void* ent, int verdict) {
     if (verdict == 1 || !startupLodEntity(ent)) return false;
-    if (*(unsigned*)0xA0D1E4 >= visibleBudget) return false;
+    if (visibleBudgetReached()) return false;
     ++s_lodGatePromoted;
     ++s_freshPromotions;
     return true;
@@ -724,26 +801,49 @@ static void scan(void* lists, sectorfeed::NativeContext* request) {
     __finally { scope.leave(request); }
 }
 }
+static int setupFixedRangeNear(void* ent) {
+    // Keep the native 300 m remapping out of long authored near distances.
+    // The entity's exact boundary has already been checked by VegetationIPL.
+    const float saved = ringNormalThreshold;
+    ringNormalThreshold = (std::max)(*(const float*)0x69022C, ringNativeDistance(ent) + 1.0f);
+    int result;
+    __try { result = ringNativeNormal(ent); }
+    __finally { ringNormalThreshold = saved; }
+    return result;
+}
+
 static int __cdecl setupWrapper(void* ent) {
     if(!masterEnabled)return ringNativeNormal(ent);
+    const bool fixedRange = fixedRangeVegetation(ent);
     // Respect VegetationIPL's world-distance and density visibility before recovery.
-    if (ringMarkedVegetationEntity(ent) && !(static_cast<unsigned char*>(ent)[0x52] & 4)) return 0;
+    if ((fixedRange || ringMarkedVegetationEntity(ent)) && !(static_cast<unsigned char*>(ent)[0x52] & 4)) return 0;
     // Preserve native model distances and the HD-to-LOD transition.
     auto* request = nativereuse::scope.consume(ent);
-    int v = request && request->reuse ? 1 : ringSetupNormal(ent);
+    int v;
+    if (fixedRange) v = setupFixedRangeNear(ent);
+    else v = request && request->reuse ? 1 : ringSetupNormal(ent);
     if (request) request->observed = v;
     // BuildingOcclusion is fail-open and filters to static buildings/dummies.
     // Normal HD entities are never distance/occlusion-gated here.
-    if (v == 1 && *(unsigned*)0xA0D1E4 >= visibleBudget) { ++budgetDenied; v=0; }
+    if (v == 1 && visibleBudgetReached()) { ++budgetDenied; v=0; }
     if ((unsigned)v < 4) ++verdicts[v];
     float d = entityDistanceSq(ent);
-    rememberPendingBuilding(ent,v,d);
+    if (!fixedRange) rememberPendingBuilding(ent,v,d);
     if (v == 1 && d > maxVisibleSq) maxVisibleSq = d;
     if (v == 3 && d > maxRequestSq) maxRequestSq = d;
     const int raw = v;
     const bool fresh = freshlyInstantiated(ent, *(unsigned short*)((char*)ent + 0x5C));
-    if (v != 1 && (recoverFreshInstance(ent, v) || recoverStartupLod(ent, v))) v = 1;
+    if (!fixedRange && v != 1 && (recoverFreshInstance(ent, v) || recoverStartupLod(ent, v))) v = 1;
     diagnoseLodCandidate(ent, v, raw, d, fresh, v != raw);
+#ifdef REMIXCORE_EMBEDDED
+    if (v == 1 && !request) {
+        auto* entity = static_cast<CBuilding*>(ent);
+        if (entity->m_nType == 1) {
+            if (distantVegetation::replaceOffscreenNear(entity)) return 0;
+            distantVegetation::traceSelection("native-near", entity, nullptr);
+        }
+    }
+#endif
     return v;
 }
 static void diagnoseSkylineLod(void* ent,unsigned id,int setupVerdict,int finalVerdict) {
@@ -776,13 +876,292 @@ static void diagnoseSkylineLod(void* ent,unsigned id,int setupVerdict,int finalV
     logText(b);
 }
 
+namespace distantVegetation {
+
+constexpr UINT_PTR kOpaqueSceneCall = 0x4A6584;
+constexpr UINT_PTR kRenderOpaqueWorld = 0x4C9F40;
+constexpr UINT_PTR kRenderOneNonRoad = 0x4C9DA0;
+constexpr UINT_PTR kBigCachedVisible = 0x4C856D;
+
+static bool installed;
+static const UINT_PTR fullBigSetup = 0x4C8574;
+static const UINT_PTR cachedBigResume = 0x4C8585;
+static unsigned queueFrame = ~0u;
+static CPool<CBuilding>* queuePool;
+static CBuilding* queueObjects;
+static tPoolObjectFlags* queueSlots;
+static std::vector<int> references;
+static std::vector<bool> selected;
+static unsigned peakQueued;
+static unsigned long long submitted, staleRefs;
+static float maxSubmittedDistanceSq;
+static unsigned long long outdoorRenderCalls, outdoorRangeWitnesses;
+static float outdoorMaxDistanceSq;
+static int outdoorMaxModelId = -1;
+#ifdef REMIXCORE_EMBEDDED
+struct OffscreenPair {
+    int nearRef, lodRef;
+    unsigned short nearModel, lodModel;
+    size_t pairIndex;
+};
+static std::vector<OffscreenPair> offscreenPairs;
+static char traceModel[32];
+static unsigned long long offscreenQueued, offscreenDrawn, offscreenFallback;
+
+static unsigned pendingOffscreenDraws() {
+    return !offscreenPairs.empty() && queueFrame == CTimer::m_FrameCounter
+        ? static_cast<unsigned>(offscreenPairs.size()) : 0u;
+}
+
+static void traceSelection(const char* path, const CBuilding* nearEntity, const CBuilding* lod) {
+    if (!traceModel[0]) return;
+    const auto* model = CModelInfo::GetModelInfo(nearEntity->m_nModelIndex);
+    if (!model || _stricmp(model->m_szName, traceModel) != 0) return;
+    char line[250];
+    sprintf_s(line, "VEGETATION_OFFSCREEN_LOD frame=%u path=%s near=%d lod=%d pos=(%.3f,%.3f,%.3f)\r\n",
+        CTimer::m_FrameCounter, path, nearEntity->m_nModelIndex, lod ? lod->m_nModelIndex : -1,
+        nearEntity->pos.x, nearEntity->pos.y, nearEntity->pos.z);
+    logText(line);
+}
+#endif
+
+static void prepareQueue(CPool<CBuilding>* pool) {
+    const unsigned frame = CTimer::m_FrameCounter;
+    if (queueFrame == frame && queuePool == pool && queueObjects == pool->m_pObjects
+        && queueSlots == pool->m_byteMap) return;
+    queueFrame = frame;
+    queuePool = pool;
+    queueObjects = pool->m_pObjects;
+    queueSlots = pool->m_byteMap;
+    references.clear();
+    references.reserve(pool->m_nSize);
+    selected.assign(pool->m_nSize, false);
+#ifdef REMIXCORE_EMBEDDED
+    offscreenPairs.clear();
+#endif
+}
+
+static bool outsideSharedDistance(void* entity) {
+    return entityDistanceSq(entity) > kVegetationSharedDistance * kVegetationSharedDistance;
+}
+
+static bool __cdecl bypassCachedVisibility(void* entity) {
+    return installed && ((masterEnabled && fixedRangeVegetation(entity)) ||
+        (outsideSharedDistance(entity) && ringMarkedVegetationEntity(entity)));
+}
+
+// The retail big-building scan can reuse a previous visible result without calling SetupBig.
+// Let distant vegetation reach its current distance/density checks through the regular setup.
+static __declspec(naked) void cachedVisibility() {
+    __asm {
+        push ecx
+        push edx
+        push esi
+        call bypassCachedVisibility
+        add esp, 4
+        pop edx
+        pop ecx
+        test al, al
+        jnz useFullSetup
+        mov eax, 1
+        jmp dword ptr [cachedBigResume]
+    useFullSetup:
+        jmp dword ptr [fullBigSetup]
+    }
+}
+
+static bool collect(CBuilding* entity) {
+    if (!installed || entity->m_nType != 1 || !entity->bIsBigBuilding || !entity->m_pRwObject)
+        return false;
+    if (!outsideSharedDistance(entity)) return false;
+
+    auto* pool = CPools::ms_pBuildingPool;
+    if (!pool || !pool->IsObjectValid(entity)) return false;
+    prepareQueue(pool);
+    const int ref = pool->GetRef(entity);
+    const size_t index = static_cast<size_t>(ref >> 8);
+    if (!selected[index]) {
+        references.push_back(ref);
+        selected[index] = true;
+    }
+    // Match the success path of the retail big-building scan at 0x4C85BF.
+    reinterpret_cast<unsigned char*>(entity)[0x55] &= ~4u;
+    return true;
+}
+
+#ifdef REMIXCORE_EMBEDDED
+static bool offscreenScanCameraReady(RwCamera* camera) {
+    static RwCamera* checkedCamera;
+    static unsigned checkedFrame = ~0u;
+    static bool ready;
+    const unsigned frame = CTimer::m_FrameCounter;
+    if (checkedFrame != frame || checkedCamera != camera) {
+        checkedFrame = frame;
+        checkedCamera = camera;
+        ready = vegetation_ipl::offscreen_lod_camera_ready(camera);
+    }
+    return ready;
+}
+
+static bool replaceOffscreenNear(CBuilding* nearEntity) {
+    if (!installed || !vegetation_ipl::offscreen_lod_enabled() || nearEntity->bIsBigBuilding) return false;
+    auto* camera = Scene.m_pCamera;
+    if (!offscreenScanCameraReady(camera)) return false;
+    size_t pairIndex;
+    auto* lod = vegetation_ipl::offscreen_lod_for(nearEntity, camera, pairIndex);
+    if (!lod) return false;
+    auto* pool = CPools::ms_pBuildingPool;
+    if (!pool || !pool->IsObjectValid(nearEntity) || !pool->IsObjectValid(lod)) return false;
+    // Instantiate only the already-loaded LOD's RenderWare object. A failure leaves the
+    // standard near submission intact; no streaming request or shared model flag is needed.
+    if (!lod->m_pRwObject) {
+        lod->CreateRwObject();
+        camera = Scene.m_pCamera;
+        if (!offscreenScanCameraReady(camera) ||
+            !vegetation_ipl::offscreen_lod_still_matches(nearEntity, lod, camera, pairIndex)) return false;
+    }
+    if (!lod->m_pRwObject || lod->m_pRwObject->type != rpATOMIC) return false;
+    prepareQueue(pool);
+    const int nearRef = pool->GetRef(nearEntity);
+    const int lodRef = pool->GetRef(lod);
+    const size_t index = static_cast<size_t>(lodRef >> 8);
+    if (selected[index]) {
+        return std::any_of(offscreenPairs.begin(), offscreenPairs.end(), [nearRef, lodRef](const OffscreenPair& pair) {
+            return pair.nearRef == nearRef && pair.lodRef == lodRef;
+        });
+    }
+    selected[index] = true;
+    offscreenPairs.push_back({nearRef, lodRef,
+                              static_cast<unsigned short>(nearEntity->m_nModelIndex),
+                              static_cast<unsigned short>(lod->m_nModelIndex), pairIndex});
+    if (diagnostics) ++offscreenQueued;
+    return true;
+}
+#endif
+
+static void __cdecl renderOpaqueWorld() {
+    reinterpret_cast<void (__cdecl*)()>(kRenderOpaqueWorld)();
+    auto* pool = CPools::ms_pBuildingPool;
+    if (queueFrame != CTimer::m_FrameCounter || !pool || queuePool != pool ||
+        queueObjects != pool->m_pObjects || queueSlots != pool->m_byteMap) return;
+
+    const auto renderEntity = reinterpret_cast<void (__cdecl*)(CBuilding*)>(kRenderOneNonRoad);
+#ifdef REMIXCORE_EMBEDDED
+    auto* camera = Scene.m_pCamera;
+    bool cameraReady = !offscreenPairs.empty() && vegetation_ipl::offscreen_lod_camera_ready(camera);
+    for (const auto& pair : offscreenPairs) {
+        auto* nearEntity = pool->GetAtRef(pair.nearRef);
+        auto* lod = pool->GetAtRef(pair.lodRef);
+        if (!nearEntity || nearEntity->m_nModelIndex != pair.nearModel ||
+            !nearEntity->bIsVisible || !nearEntity->m_pRwObject) continue;
+        // The render camera is current after BeginUpdate. On a turn across the frustum edge,
+        // submit the near geometry in this same frame even if scanning queued the LOD.
+        if (camera != Scene.m_pCamera) {
+            camera = Scene.m_pCamera;
+            cameraReady = vegetation_ipl::offscreen_lod_camera_ready(camera);
+        }
+        if (cameraReady && lod && lod->m_nModelIndex == pair.lodModel && lod->m_pRwObject &&
+            vegetation_ipl::offscreen_lod_still_matches(nearEntity, lod, camera, pair.pairIndex)) {
+            renderEntity(lod);
+            if (diagnostics) ++offscreenDrawn;
+            traceSelection("lod", nearEntity, lod);
+        } else {
+            renderEntity(nearEntity);
+            if (diagnostics) ++offscreenFallback;
+            traceSelection("near-fallback", nearEntity, nullptr);
+        }
+    }
+#endif
+    if (diagnostics) peakQueued = (std::max)(peakQueued, static_cast<unsigned>(references.size()));
+    for (const int ref : references) {
+        CBuilding* entity = pool->GetAtRef(ref);
+        if (!entity || !entity->bIsVisible || !entity->m_pRwObject) {
+            if (diagnostics) ++staleRefs;
+            continue;
+        }
+        // Use the same RenderWare and WorldMesh path as ordinary static buildings.
+        renderEntity(entity);
+        if (diagnostics) {
+            const float distanceSq = entityDistanceSq(entity);
+            ++submitted;
+            maxSubmittedDistanceSq = (std::max)(maxSubmittedDistanceSq, distanceSq);
+            if (isOutdoorVegetationLod(entity)) {
+                ++outdoorRenderCalls;
+                if (distanceSq >= 1950.0f * 1950.0f && distanceSq <= 2000.0f * 2000.0f)
+                    ++outdoorRangeWitnesses;
+                if (distanceSq > outdoorMaxDistanceSq) {
+                    outdoorMaxDistanceSq = distanceSq;
+                    outdoorMaxModelId = entity->m_nModelIndex;
+                }
+            }
+        }
+    }
+}
+
+static void report() {
+    if (!installed) return;
+    const size_t queued = queueFrame == CTimer::m_FrameCounter ? references.size() : 0;
+    char line[210];
+    sprintf_s(line, "VEGETATION_LOD frame=%u queued=%zu peak=%u submitted=%llu stale=%llu maxDistance=%.1f\r\n",
+        scanFrames, queued, peakQueued, submitted, staleRefs, sqrtf(maxSubmittedDistanceSq));
+    logText(line);
+    char outdoorLine[300];
+    sprintf_s(outdoorLine,
+        "OUTDOOR_VEGETATION_LOD frame=%u nativeFrustum=%d bigChecks=%llu bigRejected=%llu visibilityChecks=%llu occlusionChecks=%llu renderCalls=%llu at1950to2000=%llu maxDistance=%.1f maxModelId=%d\r\n",
+        scanFrames, outdoorVegetationNativeFrustum, outdoorLodBigChecks, outdoorLodBigRejected,
+        outdoorLodVisibilityChecks, outdoorLodOcclusionChecks, outdoorRenderCalls,
+        outdoorRangeWitnesses, sqrtf(outdoorMaxDistanceSq), outdoorMaxModelId);
+    logText(outdoorLine);
+#ifdef REMIXCORE_EMBEDDED
+    if (vegetation_ipl::offscreen_lod_enabled()) {
+        char offscreenLine[220];
+        sprintf_s(offscreenLine, "VEGETATION_OFFSCREEN_LOD frame=%u queued=%llu drawn=%llu nearFallback=%llu\r\n",
+            scanFrames, offscreenQueued, offscreenDrawn, offscreenFallback);
+        logText(offscreenLine);
+    }
+#endif
+}
+
+static void install() {
+    unsigned char savedRender[5];
+    const unsigned char cachedExpected[] = {0xB8,0x01,0,0,0,0xEB,0x11};
+    if (!expectedCall(kOpaqueSceneCall, kRenderOpaqueWorld) || !matches(kBigCachedVisible, cachedExpected, sizeof(cachedExpected)) ||
+        !readBytes(kOpaqueSceneCall, savedRender, sizeof(savedRender))) {
+        logText("VEGETATION_LOD hooks skipped: opaque renderer or cached scan signature differs.\r\n");
+        return;
+    }
+    if (!makeBranch(kOpaqueSceneCall, reinterpret_cast<void*>(renderOpaqueWorld), 0xE8) ||
+        !makeBranch(kBigCachedVisible, reinterpret_cast<void*>(cachedVisibility), 0xE9)) {
+        const bool restoredRender = writeBytes(kOpaqueSceneCall, savedRender, sizeof(savedRender));
+        const bool restoredScan = writeBytes(kBigCachedVisible, cachedExpected, 5);
+        logText(restoredRender && restoredScan ? "VEGETATION_LOD installation was rolled back.\r\n" :
+            "VEGETATION_LOD hooks failed to restore original instructions.\r\n");
+        return;
+    }
+    installed = true;
+#ifdef REMIXCORE_EMBEDDED
+    const DWORD len = GetEnvironmentVariableA("VC_OFFSCREEN_LOD_TRACE", traceModel, sizeof(traceModel));
+    if (len >= sizeof(traceModel)) traceModel[0] = '\0';
+#endif
+    logText("VEGETATION_LOD separate opaque submission installed for vegetation beyond 300 m.\r\n");
+}
+
+} // namespace distantVegetation
+
 static int __cdecl bigSetupWrapper(void* ent) {
     if(!masterEnabled)return ringNativeBig(ent);
+    const bool fixedRange = fixedRangeVegetation(ent);
+    const bool vegetation = fixedRange || ringMarkedVegetationEntity(ent);
     // Respect VegetationIPL's world-distance and density visibility before recovery.
-    if (ringMarkedVegetationEntity(ent) && !(static_cast<unsigned char*>(ent)[0x52] & 4)) return 0;
-    const int setupVerdict = ringSetupBig(ent);
+    if (vegetation && !(static_cast<unsigned char*>(ent)[0x52] & 4)) return 0;
+    const int setupVerdict = fixedRange ? ringNativeBig(ent) : ringSetupBig(ent);
+    const bool scopedOutdoorLod = useOutdoorVegetationNativeFrustum(ent);
+    if (diagnostics && scopedOutdoorLod) {
+        ++outdoorLodBigChecks;
+        if (setupVerdict != 1) ++outdoorLodBigRejected;
+    }
     int v = setupVerdict;
-    if(v==3 && streamRecovery && streamRecoveryCutscenes && cutsceneLodRadius>0 && *(unsigned char*)0xA10B63 && *(int*)0x978810==0) {
+    if(!fixedRange && v==3 && streamRecovery && streamRecoveryCutscenes && cutsceneLodRadius>0 && *(unsigned char*)0xA10B63 && *(int*)0x978810==0) {
         ringUpdateMap();
         unsigned char* mi=ringEntityModel(ent);
         if(mi && (*(unsigned short*)(mi+0x42)&0x10))rememberPendingBuilding(ent,v,entityDistanceSq(ent),true);
@@ -790,11 +1169,12 @@ static int __cdecl bigSetupWrapper(void* ent) {
     // The big-building setup returns 0 for the frustum/occlusion rejection.
     // A resident verdict 0 can prewarm the camera-position cache without
     // entering the render or streaming list. Only verdict 1 can be suppressed.
-    if(buildingocc::enabled && (v==1 || (v==0 && *(void**)((char*)ent+0x4C))) &&
+    if(!fixedRange && buildingocc::enabled && (v==1 || (v==0 && *(void**)((char*)ent+0x4C))) &&
        ringPairedLodEntity(ent) && ringDistanceSq(ent)>currentHdRadiusSq() && !keepBigLod(ent)) {
         if(!buildingocc::observe(ent,v==1))v=0;
     }
-    if (v == 1 && *(unsigned*)0xA0D1E4 >= visibleBudget) { ++budgetDenied; v=0; }
+    if (v == 1 && vegetation && distantVegetation::collect(static_cast<CBuilding*>(ent))) return 0;
+    if (v == 1 && visibleBudgetReached()) { ++budgetDenied; v=0; }
     if ((unsigned)v<4)++bigVerdicts[v];
     if(v==1) { float d=entityDistanceSq(ent);if(d>maxBigVisibleSq)maxBigVisibleSq=d; }
     unsigned id=*(unsigned short*)((char*)ent+0x5C);
@@ -805,7 +1185,8 @@ static int __cdecl bigSetupWrapper(void* ent) {
     }
     const int raw = v;
     const bool fresh = freshlyInstantiated(ent, (unsigned short)id);
-    if (v != 1 && (recoverFreshInstance(ent, v) || recoverStartupLod(ent, v))) v = 1;
+    if (!fixedRange && !scopedOutdoorLod && v != 1 &&
+        (recoverFreshInstance(ent, v) || recoverStartupLod(ent, v))) v = 1;
     diagnoseSkylineLod(ent,id,setupVerdict,v);
     diagnoseLodCandidate(ent, v, raw, entityDistanceSq(ent), fresh, v != raw);
     return v;
@@ -1173,8 +1554,10 @@ static bool scanOneSector(int sx, int sy, unsigned short code, bool playerCircle
             void* ent=node[0]; node=(void**)node[2];
             if(*(unsigned short*)((char*)ent+0x58)==code)continue;
             if(playerCircle && horizontalDistanceSq(ent,x,y)>ringRadiusSq)continue;
+            // Flagged near models are submitted by the dedicated candidate pass.
+            if (fixedRangeVegetation(ent)) continue;
             ++scanCandidates;
-            if(*(unsigned*)0xA0D1E4>=visibleBudget) {
+            if (visibleBudgetReached()) {
                 if(cappedFrames++==0)logText("Supplemental scan reached 1900 visible entities; stopped.\r\n");
                 return false;
             }
@@ -1206,10 +1589,29 @@ static bool scanOneSector(int sx, int sy, unsigned short code, bool playerCircle
     }
     return true;
 }
+#ifdef REMIXCORE_EMBEDDED
+static bool scanFixedRangeNear(CBuilding* ent) {
+    if (visibleBudgetReached()) return false;
+    // Preserve the authored reach for in-frustum entities in sectors the stock
+    // scan missed. Use the same scan code and native area and occlusion tests.
+    if (ent->m_nScanCode == *(const unsigned short*)0xA1098E) return true;
+    if (nativeFrontEnabled ? !nativeFrontEntity(ent)
+                           : !((bool(__thiscall*)(void*))originalSimple)(ent)) return true;
+    void* node[3] = {ent, nullptr, nullptr};
+    void* lists[10] = {node};
+    nativereuse::scan(lists, nullptr);
+    return true;
+}
+#endif
+
 static void __cdecl scanExtra() {
     ++scanFrames;
     effectiveSupplementalScanRadius = 0.0f;
-    if (!masterEnabled || !extraScan || scanRadius <= 0) { reportScan(); return; }
+    if (!masterEnabled) { reportScan(); return; }
+#ifdef REMIXCORE_EMBEDDED
+    vegetation_ipl::visit_fixed_range_near(scanFixedRangeNear);
+#endif
+    if (!extraScan || scanRadius <= 0) { reportScan(); return; }
     if (airborneSupplementalTrimmed()) {
         ++aerialTrimmedScans;
         reportScan();
@@ -1316,6 +1718,7 @@ static void reportEntry() {
 static void reportScan() {
     buildingocc::run();
     if(!diagnostics || !(scanFrames==1 || scanFrames==60 || scanFrames%600==0)) return;
+    distantVegetation::report();
     char b[512];
     sprintf_s(b,"NATIVE_FRONT calls=%u depth=%u gameFov=%.2f\r\n",nativeFrontCalls,nativeFrontDepth,*(float*)0x696658);logText(b);
     sprintf_s(b,"RING active=%d radius=%.1f pairs=%u vegetationSkipped=%u inner=%u outerHDHidden=%u lodEvaluations=%u occlusionBypass=%d\r\n",ringEnabled,ringRadius,ringPairCount,ringVegetationPairs,ringInnerCount,ringOuterHidden,ringBigCount,skipOcclusion);
@@ -1650,6 +2053,13 @@ static void installRuntime(HMODULE module) {
     logText(msg);
     skipOcclusion=nocull_ini::readIntA("Culling","DisableOcclusionInRadius",1,ini)!=0;
     diagnostics=nocull_ini::readIntA("Culling","Diagnostics",1,ini)!=0;
+    outdoorVegetationNativeFrustum=nocull_ini::readIntA("Culling","OutdoorVegetationNativeFrustum",0,ini)!=0;
+    char outdoorOverride[2]{};
+    if (GetEnvironmentVariableA("REMIXCORE_OUTDOOR_VEGETATION_NATIVE_FRUSTUM", outdoorOverride, sizeof(outdoorOverride)) == 1 &&
+        (outdoorOverride[0] == '0' || outdoorOverride[0] == '1'))
+        outdoorVegetationNativeFrustum = outdoorOverride[0] == '1';
+    sprintf_s(msg, "OUTDOOR_VEGETATION_LOD nativeFrustum=%d\r\n", outdoorVegetationNativeFrustum);
+    logText(msg);
     offscreenPedAnimation=nocull_ini::readIntA("Culling","AnimateOffscreenPeds",1,ini)!=0;
     offscreenPedAnimationRadius=readRadius(ini,"OffscreenPedAnimRadius",200.0f);
     offscreenPedAnimationRadiusSq=offscreenPedAnimationRadius*offscreenPedAnimationRadius;
@@ -1669,7 +2079,10 @@ static void installRuntime(HMODULE module) {
     installOffscreenAnimationFix();
     buildingocc::load(ini);
     rendererInstalled=installAll();
-    if(rendererInstalled)plugin::Events::gameProcessEvent.after += sampleAerialView;
+    if(rendererInstalled) {
+        plugin::Events::gameProcessEvent.after += sampleAerialView;
+        if (masterEnabled) distantVegetation::install();
+    }
     logText(rendererInstalled?"Installed 19 renderer CALL hooks; original/MVL entry preserved.\r\n":"NOT INSTALLED.\r\n");
     ringConfiguredEnabled=nocull_ini::readIntA("Culling","DistanceRing",1,ini)!=0;
     if(rendererInstalled && installFadeGuard()) {
