@@ -17,6 +17,7 @@
       <AdditionalIncludeDirectories>$(ProjectDir)source\settings_panel;$(ProjectDir)vendor\imgui;$(ProjectDir)vendor\imgui\backends;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ClCompile>
     <ClCompile Include="source\core\host_lifecycle.cpp" />
+    <ClCompile Include="source\rendering\AirtrainContrails.cpp" />
     <ClCompile Include="source\rendering\CutscenePhotography.cpp;source\rendering\ScreenBars.cpp" />
     <ClCompile Include="source\ipl\NoIplPolicy.cpp;source\ipl\NoIplCatalog.cpp;source\ipl\NoIplConfig.cpp;source\ipl\NativeIplFilter.cpp;source\ipl\NativeIplLive.cpp;source\ipl\NativeIplResources.cpp" />
     <ClCompile Include="source\settings_panel\NoIplParameters.cpp">
@@ -57,6 +58,8 @@
     <ClCompile Include="vendor\xxhash\xxhash.c" />
   </ItemGroup>
   <ItemGroup>
+    <ClInclude Include="include\rendering\AirtrainContrails.h" />
+    <ClInclude Include="include\rendering\AirtrainContrailGeometry.h" />
     <ClInclude Include="include\lighting\StadiumLed.h" />
     <ClInclude Include="include\vehicles\VehicleLightBasis.h" />
     <ClInclude Include="include\weather\weather_bridge_state.h" />

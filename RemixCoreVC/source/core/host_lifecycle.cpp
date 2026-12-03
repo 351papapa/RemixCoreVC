@@ -1,3 +1,4 @@
+#include "AirtrainContrails.h"
 #include "CoreBisection.h"
 #include "CoreIniMigration.h"
 #include "WorldMeshModule.h"
@@ -26,9 +27,10 @@ public:
             vegetation_ipl::install();
             vc_dff_capture::install();
             vc_native_water::install();
+            airtrain_contrails::install();
             if (RsGlobal.ps) vc_settings::start(RsGlobal.ps->window);
         };
-        plugin::Events::shutdownRwEvent += [] { vc_settings::stop(); };
+        plugin::Events::shutdownRwEvent += [] { airtrain_contrails::shutdown(); vc_settings::stop(); };
         plugin::Events::gameProcessEvent.before += [] { nativeipl::live::pump(); };
         plugin::Events::gameProcessEvent += [] { vc_settings::pollInput(); vc_native_water::poll(); };
         plugin::Events::drawHudEvent.after += [] { vc_settings::drawHud(); };

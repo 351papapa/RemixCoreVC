@@ -38,6 +38,8 @@ This module handles vehicle light nodes, texture-switched lights, headlights, ta
 
 The plugin converts native particles and custom effects into meshes, materials, and emissive data that Remix can render. Effects include fire, explosions, smoke, sparks, blood, splashes, dust, tire smoke, exhaust, and muzzle effects. A global distance limit and per-effect brightness, opacity, size, and visibility distance are configurable.
 
+RemixCoreVC also renders soft white Airtrain contrails from the game's flight paths. The effect fades in beyond 120 world units in clear daylight and checks world occlusion. Its settings are in `[AirtrainContrails]` in `RemixCore.ini`. If upgrading from the standalone add-on, remove `AirtrainContrails.asi` from the game directory. Keys missing from the unified section can still be read from the former INI.
+
 ### Rendering and materials
 
 This module corrects material color, roughness, and post-processing state in Remix. It also handles rain wetness, interior and exterior material differences, color shifts, and 2DFX size. The Rendering Mode page selects how WorldMesh submits geometry.

@@ -1,4 +1,4 @@
-#include "ContrailGeometry.h"
+#include "AirtrainContrailGeometry.h"
 
 #include <cassert>
 #include <cstdio>
@@ -57,5 +57,5 @@ int main() {
     two.timestamp[0] = 5;
     two.timestamp[1] = std::numeric_limits<std::uint32_t>::max() - 2000;
     assert(sample(two, 10u, path) == subdivisions + 1);
-    std::printf("contrail geometry verified: six tracks, up to %zu vertices and %zu triangles, one world draw\n", maxVertices, maxIndices / 3);
+    std::printf("contrail geometry verified: six tracks, up to %zu vertices and %zu triangles in one indexed batch\n", maxVertices, maxIndices / 3);
 }

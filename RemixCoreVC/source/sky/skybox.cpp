@@ -10,7 +10,10 @@
 #include "ModuleLogSwitch.h"
 #include "CWorld.h"
 #include "CCamera.h"
+#include "CClock.h"
 #include "CTimer.h"
+#include "CWeather.h"
+#include "config.h"
 #include "VCSkyProfile.h"
 #include "SkyColorTransition.h"
 
@@ -26,6 +29,8 @@
  // switch
  // ============================================================================
 static bool gSkyEnabled = true;
+static bool g_sunsetGradient = false;
+static bool g_sunriseGradient = false;
 
 // ============================================================================
 // GTA VC 1.0 timecycle
@@ -193,6 +198,8 @@ static void LoadSkyboxINI() {
     }
 
     gSkyEnabled = coreini::readIntA("Skybox", "DrawSkybox", 1, iniPath) != 0;
+    g_sunsetGradient = coreini::readIntA("Skybox", "SunsetGradient", 0, iniPath) != 0;
+    g_sunriseGradient = coreini::readIntA("Skybox", "SunriseGradient", 0, iniPath) != 0;
     g_useSkyTexture = coreini::readIntA("Skybox", "UseSkyTexture", 1, iniPath) != 0;
     g_skyGradientCenter = ReadFloatINI("Skybox", "SkyGradientCenter", 0.0f, iniPath);
     g_skyTopBlendFactor = ReadFloatINI("Skybox", "SkyTopBlendFactor", 0.7f, iniPath);
@@ -707,6 +714,37 @@ static bool GetDiscSunDirection(RwV3d& sunDir)
     return true;
 }
 
+static void PublishTwilightGradient(bool drawSky)
+{
+    if (!g_remixInitialized || !g_remixInterface.SetGameValue)
+        return;
+
+    static char previous[80] = "off";
+    char value[sizeof(previous)] = "off";
+    const int minute = 60 * CClock::ms_nGameClockHours + CClock::ms_nGameClockMinutes;
+    const bool drawDawn = g_sunriseGradient && minute > 5 * 60 && minute < 6 * 60;
+    const bool drawDusk = g_sunsetGradient && minute > 18 * 60 && minute < 19 * 60;
+    RwV3d sun{};
+    if (drawSky && (drawDawn || drawDusk) && GetDiscSunDirection(sun)) {
+        // Quantize to game minutes and use the same within-hour weather blend as VC.
+        // Use the rendered disk's direction and radius, independently of distant lighting.
+        const int weatherBlend = (1000 * CClock::ms_nGameClockMinutes + 30) / 60;
+        const int disk = IsSunDiscVisible(GetSkyTimeOfDay()) && IsDiscWeatherVisible() &&
+            g_sunDiscRadius > 0.0f && g_sunDiscDistance > 0.0f
+            ? (int)std::lround(std::atan(g_sunDiscRadius / g_sunDiscDistance) * 10000.0f) : 0;
+        _snprintf_s(value, sizeof(value), _TRUNCATE, "%d %d %d %d %d %d %d %d",
+            minute, (int)CWeather::OldWeatherType, (int)GetNewWeatherType(), weatherBlend,
+            (int)std::lround(sun.x * 10000.0f), (int)std::lround(sun.y * 10000.0f),
+            (int)std::lround(sun.z * 10000.0f), disk);
+    }
+
+    if (strcmp(previous, value) == 0)
+        return;
+    // The game value is display-only; it never changes the API solar light or timecycle.
+    if (g_remixInterface.SetGameValue("__vc.skyboxSunset.v1", value) == REMIXAPI_ERROR_CODE_SUCCESS)
+        strcpy_s(previous, value);
+}
+
 bool GetClassicMoonAimDirection(CVector& direction)
 {
     RwV3d sunDir;
@@ -819,7 +857,9 @@ public:
 
         plugin::Events::drawingEvent += []()
             {
-                if (corebench::enabled(corebench::SkyDome)) RenderSkyDome();
+                const bool drawSky = gSkyEnabled && corebench::enabled(corebench::SkyDome);
+                PublishTwilightGradient(drawSky);
+                if (drawSky) RenderSkyDome();
             };
     }
 } skyDomePlugin;

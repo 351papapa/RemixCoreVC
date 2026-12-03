@@ -46,11 +46,11 @@ static_assert(maxVertices < 65536);
 struct Settings {
     bool enabled{};
     bool diagnostics{};
-    float opacity{0.42f};
+    float opacity{0.60f};
     float startWidth{2.4f};
     float spread{17.0f};
     float widthPerKm{3.0f};
-    float brightness{1.40f};
+    float brightness{2.0f};
 };
 
 struct Colour { float r, g, b; };

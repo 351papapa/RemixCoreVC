@@ -2,7 +2,11 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
-#include "ContrailGeometry.h"
+#include "AirtrainContrails.h"
+#include "AirtrainContrailGeometry.h"
+#include "CoreIniMigration.h"
+#include "GameLogPath.h"
+#include "VcPluginConfigPath.h"
 #include "CClock.h"
 #include "CGame.h"
 #include "CScene.h"
@@ -29,8 +33,8 @@ constexpr std::uintptr_t cloudCoverage = 0x974BE8;
 constexpr std::uintptr_t rain = 0x975340;
 constexpr std::uintptr_t wind = 0x97533C;
 constexpr std::array<std::uintptr_t, 3> skyTop{0xA0CE98, 0xA0FD70, 0x978D1C};
+constexpr wchar_t section[] = L"AirtrainContrails";
 
-std::filesystem::path gameRoot;
 Settings settings;
 
 template<typename T> T native(std::uintptr_t address) { return *reinterpret_cast<const T*>(address); }
@@ -38,26 +42,35 @@ Vec vector(RwV3d value) { return {value.x, value.y, value.z}; }
 
 float readNumber(const std::filesystem::path& path, const wchar_t* key, float fallback, float minimum, float maximum) {
     wchar_t text[32]{};
-    if (!GetPrivateProfileStringW(L"AirtrainContrails", key, L"", text, static_cast<DWORD>(std::size(text)), path.c_str()))
+    if (!coreini::readStringW(section, key, L"", text, static_cast<DWORD>(std::size(text)), path.c_str()))
         return fallback;
     wchar_t* end{};
     const float result = std::wcstof(text, &end);
     return end != text && *end == L'\0' && std::isfinite(result) ? std::clamp(result, minimum, maximum) : fallback;
 }
 
-void readSettings() {
+bool readSettings() {
     wchar_t name[MAX_PATH]{};
     const DWORD length = GetModuleFileNameW(nullptr, name, MAX_PATH);
-    if (length == 0 || length >= MAX_PATH) return;
-    gameRoot = std::filesystem::path(name).parent_path();
-    const auto path = gameRoot / L"VCRTXRemix" / L"AirtrainContrails.ini";
-    settings.enabled = GetPrivateProfileIntW(L"AirtrainContrails", L"Enabled", 0, path.c_str()) == 1;
-    settings.diagnostics = GetPrivateProfileIntW(L"AirtrainContrails", L"Diagnostics", 0, path.c_str()) == 1;
-    settings.opacity = readNumber(path, L"Opacity", settings.opacity, 0.0f, 1.0f);
-    settings.startWidth = readNumber(path, L"StartWidth", settings.startWidth, 0.3f, 10.0f);
-    settings.spread = readNumber(path, L"Spread", settings.spread, 0.0f, 50.0f);
-    settings.widthPerKm = readNumber(path, L"MinWidthPerKm", settings.widthPerKm, 0.0f, 18.0f);
-    settings.brightness = readNumber(path, L"Brightness", settings.brightness, 0.0f, 4.0f);
+    if (length == 0 || length >= MAX_PATH) return false;
+    const auto gameRoot = std::filesystem::path(name).parent_path();
+    const auto unified = gameRoot / L"VCRTXRemix" / L"RemixCore.ini";
+    const auto legacy = vcconfig::path(gameRoot, L"AirtrainContrails.ini");
+    const auto sourceFor = [&](const wchar_t* key) -> const std::filesystem::path& {
+        return coreini::hasProfileValue(unified, section, key) ? unified : legacy;
+    };
+    const bool hasLegacy = coreini::legacyIniExists(legacy);
+    settings = {};
+    settings.enabled = coreini::readIntW(section, L"Enabled", hasLegacy ? 0 : 1, sourceFor(L"Enabled").c_str()) == 1;
+    settings.diagnostics = coreini::readIntW(section, L"Diagnostics", 0, sourceFor(L"Diagnostics").c_str()) == 1;
+    const auto& opacitySource = sourceFor(L"Opacity");
+    const auto& brightnessSource = sourceFor(L"Brightness");
+    settings.opacity = readNumber(opacitySource, L"Opacity", hasLegacy && opacitySource == legacy ? 0.42f : settings.opacity, 0.0f, 1.0f);
+    settings.startWidth = readNumber(sourceFor(L"StartWidth"), L"StartWidth", settings.startWidth, 0.3f, 10.0f);
+    settings.spread = readNumber(sourceFor(L"Spread"), L"Spread", settings.spread, 0.0f, 50.0f);
+    settings.widthPerKm = readNumber(sourceFor(L"MinWidthPerKm"), L"MinWidthPerKm", settings.widthPerKm, 0.0f, 18.0f);
+    settings.brightness = readNumber(brightnessSource, L"Brightness", hasLegacy && brightnessSource == legacy ? 1.40f : settings.brightness, 0.0f, 4.0f);
+    return settings.enabled;
 }
 
 class RemixReady {
@@ -278,12 +291,9 @@ void log(const char* mode, Batch batch = {}, float visibility = 0.0f, bool submi
     const DWORD now = GetTickCount();
     if (next && static_cast<LONG>(now - next) < 0) return;
     next = now + 2000;
-    std::error_code ignored;
-    const auto directory = gameRoot / L"logs";
-    std::filesystem::create_directory(directory, ignored);
-    const auto path = directory / L"AirtrainContrails.log";
+    const auto path = GameLogPathW(L"AirtrainContrails.log");
     FILE* file{};
-    if (_wfopen_s(&file, path.c_str(), L"a") || !file) return;
+    if (!*path || _wfopen_s(&file, path, L"a") || !file) return;
     std::fprintf(file, "pid=%lu frame=%u mode=%s real=%u distant=%u lineOfSight=%u vertices=%u triangles=%u submitted=%u visibility=%.3f\n",
         GetCurrentProcessId(), CTimer::m_FrameCounter, mode, batch.realTracks, batch.distantTracks, batch.visibilityChecks,
         batch.vertexCount, batch.indexCount / 3, unsigned(submitted), visibility);
@@ -327,13 +337,22 @@ void render() {
     log("remix-screen", batch, look.visibility, submitted);
 }
 
-struct AirtrainContrails {
-    AirtrainContrails() {
-        if (!plugin::IsGameVersion10en() || reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr)) != 0x400000u) return;
-        readSettings();
-        if (!settings.enabled) return;
-        plugin::Events::drawFontsEvent.after += render;
-        plugin::Events::shutdownRwEvent += [] { remixReady.close(); };
-    }
-} pluginModule;
 } // namespace
+
+namespace airtrain_contrails {
+
+void install() {
+    static bool installed = false;
+    if (installed || !plugin::IsGameVersion10en() ||
+        reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr)) != 0x400000u) return;
+    // An upgrading installation may still have the original add-on loaded.
+    if (GetModuleHandleW(L"AirtrainContrails.asi") || !readSettings()) return;
+    plugin::Events::drawFontsEvent.after += render;
+    installed = true;
+}
+
+void shutdown() {
+    remixReady.close();
+}
+
+} // namespace airtrain_contrails
