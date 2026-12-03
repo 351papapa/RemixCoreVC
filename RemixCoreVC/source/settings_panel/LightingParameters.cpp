@@ -4,6 +4,8 @@
 #include "PanelLanguage.h"
 #include "LightCulling.h"
 #include "CoronaBoard.h"
+#include "CoreIni.h"
+#include "CutscenePhotography.h"
 #include <imgui.h>
 #include <algorithm>
 #include <array>
@@ -24,16 +26,59 @@ constexpr const char* coronaZh = "显示总开关控制本模块灯芯。选择R
 constexpr const char* missingZh = "无法读取配置";
 constexpr const char* focusHelpZh = "柔和度为0时，此项不影响锥内亮度。它调整柔边权重；锥角控制宽度，此项不控制光柱长度。";
 constexpr const char* focusHelpEn = "Has no effect inside a hard cone (softness 0). Adjusts edge weighting; cone angle controls width. This does not control beam length.";
+constexpr const char* cutsceneLightingZh = "过场补光";
+constexpr const char* cutsceneLightingHelpZh = "控制过场摄影添加的主光和补光。原场景灯光和自动对焦继续独立运行。";
+constexpr const char* cutsceneLightingHelpEn = "Controls the key and fill lights added by cutscene photography. Scene lights and autofocus are independent.";
 constexpr const char* groupTitlesZh[] = {"游戏光源", "二维灯源", "城市灯", "灯光剔除", "探照灯", "光晕灯芯", "车辆灯具", "出租车", "警灯"};
 constexpr const char* sectionNames[] = {"Lights","2DFX Extension","CityLights","LightCulling","Searchlight","CoronaBoard","RTXLights","TaxiLight","Siren"};
 constexpr const char* groupTitlesEn[] = {"Game lights","2DFX","City lights","Light culling","Searchlight","Corona boards","Vehicle lights","Taxi","Emergency lights"};
 struct FieldState { host_ini::Value token; float value=0; bool readable=false, valid=false; };
 struct Page { std::filesystem::path file; std::vector<FieldState> fields; int lastFrame=-2; bool failed=false; };
 struct Change { const Control* field; float value; };
+struct CutsceneLightingField {
+    std::filesystem::path file;
+    host_ini::Value token;
+    bool readable = false;
+    bool enabled = false;
+};
 std::array<Page,3> pages;
+CutsceneLightingField cutsceneLighting;
 std::mutex changesMutex;
 std::vector<Change> changes;
 std::atomic<bool> dirty{false};
+
+void reloadCutsceneLighting(const std::filesystem::path& file, bool apply) {
+    using namespace cutscene_photography;
+    cutsceneLighting.file = file;
+    cutsceneLighting.readable = host_ini::read(file, lightingSection, lightingKey, cutsceneLighting.token);
+    if (!cutsceneLighting.readable)
+        return;
+    cutsceneLighting.enabled = coreini::readIntW(L"CutscenePhotography", L"Lighting", 0, file.c_str()) != 0;
+    if (apply)
+        requestLighting(cutsceneLighting.enabled);
+}
+
+void drawCutsceneLighting(Page& page, bool zh) {
+    using namespace cutscene_photography;
+    bool enabled = cutsceneLighting.enabled;
+    ImGui::BeginDisabled(!cutsceneLighting.readable);
+    const bool changed = ImGui::Checkbox(zh ? cutsceneLightingZh : "Cutscene fill lighting", &enabled);
+    ImGui::EndDisabled();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+        ImGui::SetTooltip("[%s] %s\n%s", lightingSection, lightingKey, zh ? cutsceneLightingHelpZh : cutsceneLightingHelpEn);
+    if (!changed)
+        return;
+
+    const char* value = enabled ? "1" : "0";
+    page.failed = !host_ini::write(cutsceneLighting.file, lightingSection, lightingKey, cutsceneLighting.token, value);
+    if (page.failed) {
+        reloadCutsceneLighting(cutsceneLighting.file, false);
+        return;
+    }
+    cutsceneLighting.token = {true, value};
+    cutsceneLighting.enabled = enabled;
+    requestLighting(enabled);
+}
 
 List controls(Group group) {
     switch (group) {
@@ -125,6 +170,9 @@ void pump() {
 void refresh(const std::vector<host_ini::Key>& keys) {
     for (const auto& key:keys) {
         const auto file=key.file.filename();
+        if (file == L"RemixCore.ini" && key.section == cutscene_photography::lightingSection
+            && key.key == cutscene_photography::lightingKey)
+            reloadCutsceneLighting(key.file, true);
         for (auto group:{Group::World,Group::Coronas,Group::Vehicles}) {
             if (file!=(group==Group::Vehicles ? L"VehLightsRTX.ini" : L"RTXLights.ini")) continue;
             auto list=controls(group);
@@ -142,7 +190,8 @@ void refresh(const std::vector<host_ini::Key>& keys) {
 }
 const char* glyphs() {
     static const std::string text=[] {
-        std::string s=std::string(conflictZh)+reloadZh+hintZh+worldZh+coronaZh+missingZh+focusHelpZh;
+        std::string s=std::string(conflictZh)+reloadZh+hintZh+worldZh+coronaZh+missingZh+focusHelpZh
+            +cutsceneLightingZh+cutsceneLightingHelpZh;
         s += "IM3D光栅Remix网格RTX后处理滤镜";
         for (const auto* title:groupTitlesZh) s+=title;
         for (auto group:{Group::World,Group::Coronas,Group::Vehicles}) {
@@ -166,6 +215,8 @@ void draw(Group group,const wchar_t* gameDirectory) {
     if (refresh || page.file!=file || page.lastFrame+1!=frame) {
         page.file=file;
         reload(page,list);
+        if (group == Group::World)
+            reloadCutsceneLighting(file.parent_path() / L"RemixCore.ini", refresh);
         if (refresh) {
             // Explicit reload applies valid values on the existing game-thread pump.
             // Opening a page only refreshes widgets and preserves live preview state.
@@ -179,7 +230,10 @@ void draw(Group group,const wchar_t* gameDirectory) {
     }
     page.lastFrame=frame;
     ImGui::TextWrapped("%s",zh ? hintZh : "Toggle a switch or release a drag to preview. Ctrl-click a number for direct input.");
-    if (group==Group::World) ImGui::TextWrapped("%s",zh ? worldZh : "City takeover supplies 2DFX lights from its database. Per-lamp overrides take precedence.");
+    if (group==Group::World) {
+        drawCutsceneLighting(page, zh);
+        ImGui::TextWrapped("%s",zh ? worldZh : "City takeover supplies 2DFX lights from its database. Per-lamp overrides take precedence.");
+    }
     if (group==Group::Coronas) {
         ImGui::TextWrapped("%s",zh ? coronaZh : "The display switch controls this owner's cores. Select RTX PostFX, then enable Local Corona Cores in Remix's post-processing list. Turning that filter off hides the cores. Failure fallback is a separate choice. Starbursts and emitting fixtures are independent.");
         char status[640]{}; coronaboard::CoreStatus(status,sizeof(status));

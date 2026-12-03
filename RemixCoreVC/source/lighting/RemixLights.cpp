@@ -4,14 +4,17 @@
 #include "Utils.h"
 #include "CityLights.h"
 #include "CGame.h"
+#include "CTimer.h"
 #include "CScene.h"
 #include "GameLogPath.h"
 #include "ModuleLogSwitch.h"
 #include "LightCulling.h"
+#include "ClubSpotlightRows.h"
 #include "rw/rwcore.h"
 #include <algorithm>
 #include <cstdio>
 #include <cmath>
+#include <fstream>
 #include <unordered_set>
 
 // ============================================================
@@ -840,11 +843,14 @@ const RectPreset* FindRectPresetPublic(float x, float y, float z) {
     return FindRectPresetNear(x, y, z);
 }
 
+#include "ClubSpotlights.inc"
+
 // ============================================================
 // Per-Frame Submit
 // ============================================================
 void SubmitAll() {
     if (!g_remixInitialized || !corebench::enabled(corebench::NativeLights)) {
+        club_spotlights::LeaveArea();
         // Collection hooks and CityLights still run without the API. Discard
         // this frame's samples after CityLights consumes them so its scans
         // cannot grow with the length of the session.
@@ -855,6 +861,7 @@ void SubmitAll() {
     }
 
     g_frameCounter++;
+    club_spotlights::BeginFrame(CGame::currArea);
     LightCullingDiagnostics();
     // Explicit DrawLightInstance delivers the runtime's begin-scene callback. Keep
     // the first successful sphere draw in every SubmitAll invocation on that path.
@@ -934,6 +941,9 @@ void SubmitAll() {
         uint8_t origR = (uint8_t)(cc.r * cc.intensity * 255.f + 0.5f);
         uint8_t origG = (uint8_t)(cc.g * cc.intensity * 255.f + 0.5f);
         uint8_t origB = (uint8_t)(cc.b * cc.intensity * 255.f + 0.5f);
+
+        if (club_spotlights::Submit(cc, {origR, origG, origB}, passHasSphereDraw))
+            continue;
 
         const DiskPreset* preset = FindDiskPreset(origR, origG, origB);
         if (preset) {
@@ -1021,6 +1031,8 @@ void SubmitAll() {
             cc.b * cc.intensity * kCoronaRadianceScale * af,
             sr, RemixLights_AreaVolumetricScale(0, CGame::currArea, g_corona2DFXVolumetric), false, &passHasSphereDraw);
     }
+
+    club_spotlights::EndFrame();
 
     // 3. 2DFX coronas
     // Suppressed when CityLights takes over the dat lamps (it emits the same

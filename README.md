@@ -108,6 +108,7 @@ The build outputs `build\bin\RemixCoreVC.asi`.
 1. Copy `RemixCoreVC.asi` into the game directory.
 2. Copy `RemixCoreVC/config/RemixCore.ini` to `<game directory>\VCRTXRemix\RemixCore.ini`. If a configuration already exists, keep it and use the template to add any missing settings. When upgrading, carry over your settings into the corresponding sections before launching the game.
 3. Copy the contents of `RemixCoreVC/assets/VCRTXRemix/Textures` to `<game directory>\VCRTXRemix\Textures`.
+4. For the club spotlights, copy `RemixCoreVC/assets/VCRTXRemix/ClubSpotlights.csv` to `<game directory>\VCRTXRemix`.
 
 Particle textures and stadium LED albedo and emissive textures load from the game's texture directory. Install the stadium LED Remix material definitions in `<game directory>\rtx-remix\mods\RTXLights_StadiumLED`.
 

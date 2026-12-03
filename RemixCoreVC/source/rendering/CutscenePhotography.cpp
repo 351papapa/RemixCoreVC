@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -14,6 +15,8 @@
 #include "CCutsceneMgr.h"
 #include "CScene.h"
 #include "CWorld.h"
+#include "CoreIni.h"
+#include "CutscenePhotography.h"
 #include "GameLogPath.h"
 #include "RenderWare.h"
 #include "bridge_remix_api.h"
@@ -23,7 +26,8 @@ extern bool g_remixInitialized;
 
 namespace {
 constexpr char kIniPath[] = ".\\VCRTXRemix\\RemixCore.ini";
-constexpr char kSection[] = "CutscenePhotography";
+using cutscene_photography::lightingKey;
+using cutscene_photography::lightingSection;
 constexpr uint32_t kFocusTarget = 1;
 constexpr uint32_t kFocusCut = 2;
 constexpr int kHeadBone = 5;
@@ -91,6 +95,8 @@ struct Settings {
 
 Shot g_shot;
 Settings g_settings;
+enum class LightingRequest { None, Enable, Disable };
+std::atomic<LightingRequest> g_lightingRequest{LightingRequest::None};
 
 bool traceEnabled(const char* name) {
     char value[2]{};
@@ -98,12 +104,12 @@ bool traceEnabled(const char* name) {
 }
 
 void readSettings() {
-    g_settings.focus = GetPrivateProfileIntA(kSection, "AutoFocus", 0, kIniPath) != 0;
-    g_settings.lighting = GetPrivateProfileIntA(kSection, "Lighting", 0, kIniPath) != 0;
-    g_settings.diagnostics = GetPrivateProfileIntA(kSection, "Diagnostics", 0, kIniPath) != 0;
+    g_settings.focus = GetPrivateProfileIntA(lightingSection, "AutoFocus", 0, kIniPath) != 0;
+    g_settings.lighting = coreini::readIntA(lightingSection, lightingKey, 0, kIniPath) != 0;
+    g_settings.diagnostics = GetPrivateProfileIntA(lightingSection, "Diagnostics", 0, kIniPath) != 0;
     g_settings.focusTrace = traceEnabled("REMIXCORE_CUTSCENE_FOCUS_TRACE");
     g_settings.lightingTrace = traceEnabled("REMIXCORE_CUTSCENE_LIGHT_TRACE");
-    g_settings.actors = std::clamp(GetPrivateProfileIntA(kSection, "Actors", g_settings.lighting ? 2 : 1, kIniPath), 1u, 2u);
+    g_settings.actors = std::clamp(GetPrivateProfileIntA(lightingSection, "Actors", g_settings.lighting ? 2 : 1, kIniPath), 1u, 2u);
 }
 
 float dot(const CVector& a, const CVector& b) {
@@ -192,6 +198,33 @@ void destroy(Light& light) {
     if (light.handle && g_remixInitialized && g_remixInterface.DestroyLight)
         g_remixInterface.DestroyLight(light.handle);
     light = {};
+}
+
+void applyLightingRequest() {
+    const auto request = g_lightingRequest.exchange(LightingRequest::None, std::memory_order_relaxed);
+    if (request == LightingRequest::None)
+        return;
+    const bool enabled = request == LightingRequest::Enable;
+    if (enabled == g_settings.lighting)
+        return;
+
+    g_settings.lighting = enabled;
+    g_shot.lightingSampled = false;
+    g_shot.lastLightingTrace = 0;
+    unsigned handlesCleared = 0;
+    if (!enabled) {
+        for (auto& light : g_shot.lights) {
+            handlesCleared += light.handle != nullptr;
+            destroy(light);
+        }
+    }
+    if (g_settings.lightingTrace) {
+        if (auto* log = std::fopen(GameLogPath("CutsceneLighting.log"), "a")) {
+            std::fprintf(log, "pid=%lu shot=%s lightingEnabled=%d handlesCleared=%u ms=%lu\n",
+                GetCurrentProcessId(), g_shot.name.data(), int(enabled), handlesCleared, GetTickCount());
+            std::fclose(log);
+        }
+    }
 }
 
 void clear() {
@@ -376,8 +409,12 @@ void updateLighting(const Actor* subject, const Actor* partner, const CVector& c
 }
 
 void update() {
-    if (!g_settings.focus && !g_settings.lighting)
+    applyLightingRequest();
+    if (!g_settings.focus && !g_settings.lighting) {
+        if (g_shot.active)
+            clear();
         return;
+    }
     if (!CCutsceneMgr::ms_running && !g_shot.active)
         return;
     auto* camera = TheCamera.m_pRwCamera;
@@ -537,4 +574,8 @@ struct RegisterCutscenePhotography {
         plugin::Events::shutdownRwEvent.before += clear;
     }
 } g_register;
+}
+
+void cutscene_photography::requestLighting(bool enabled) {
+    g_lightingRequest.store(enabled ? LightingRequest::Enable : LightingRequest::Disable, std::memory_order_relaxed);
 }

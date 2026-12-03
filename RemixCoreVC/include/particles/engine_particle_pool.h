@@ -58,8 +58,8 @@ constexpr PresetSpec specs[] = {
     {106, {1.f,.7f,.25f}, .95f, {5,2}, {.12f,.30f}, 180,320,-650,50,.12f},
     // Real rotor contact only; preserve tangent direction from the native event.
     {107, {1.f,.75f,.3f}, .95f, {7,3}, {.12f,.35f}, 240,450,-650,65,.15f},
-    // Low, slow-expanding smoke from the thermal haze sprite source in stock VC.
-    {23, {.78f,.82f,.73f}, .55f, {46,260}, {2.2f,3.4f}, 18,32,-8,50,.10f},
+    // Several seconds of spreading, softly shaded cloud for each TearGas source.
+    {23, {1.f,1.f,1.f}, .37f, {90,670}, {5.f,7.f}, 13,80,-2,48,.01f},
 };
 inline bool usesSeparateFireTimeline(int type) {
     return type==27 || type==59;
@@ -84,7 +84,8 @@ struct TearGasSource {
 };
 
 struct TearGasSources {
-    std::array<TearGasSource, 4> entries{};
+    static constexpr unsigned capacity = 4;
+    std::array<TearGasSource, capacity> entries{};
     uint32_t frame{};
     unsigned count{};
 
@@ -100,7 +101,10 @@ struct TearGasSources {
         for (unsigned i = 0; i < count; ++i) {
             const auto& entry = entries[i];
             const float dx = entry.x - source.x, dy = entry.y - source.y, dz = entry.z - source.z;
-            if (dx * dx + dy * dy + dz * dz < .10f * .10f) return;
+            // Native emits multiple particles at the exact canister origin each frame.
+            // A small tolerance combines those events without merging adjacent canisters.
+            constexpr float sameCanister = specs[tearGasPreset].mergeRadius;
+            if (dx * dx + dy * dy + dz * dz < sameCanister * sameCanister) return;
             if (entry.distanceSq > entries[farthest].distanceSq) farthest = i;
         }
         if (count < entries.size()) {

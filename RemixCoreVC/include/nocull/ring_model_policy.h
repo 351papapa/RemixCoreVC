@@ -93,9 +93,9 @@ static bool ringMarkedVegetationEntity(void* ent) {
 static int ringSetupNormal(void* ent) {
     // Vegetation uses the unmodified native distance path even when NativeFront is active.
     if(ringVegetationEntity(ent))return ringNativeNormal(ent);
-    // The native-front fast path keeps native draw ranges. During cutscenes,
-    // route nearby map entities through the scoped HD range extension instead.
-    if(nativeFrontEntity(ent) && !cutsceneHdEntity(ent)) {
+    // Keep native draw ranges unless the cutscene HD selection applies.
+    const bool cutsceneHd=cutsceneHdEntity(ent);
+    if(!cutsceneHd && nativeFrontEntity(ent)) {
         float saved=ringNormalThreshold;int value=0;
         ringNormalThreshold=*(float*)0x69022C;
         __try {value=callNativeFront(ringNativeNormal,ent);}
@@ -112,7 +112,7 @@ static int ringSetupNormal(void* ent) {
             ringUpdateMap();
             mi=ringEntityModel(ent);
             if(mi && !ringVegetationModel(mi) && !(*(unsigned short*)(mi+0x42)&0x10)) {
-                bool inside=ringDistanceSq(ent)<=currentHdRadiusSq();
+                const bool inside=ringDistanceSq(ent)<=ringRadiusSq || cutsceneHd;
                 // Do not hide the outer normal entity by distance alone. The
                 // native normal/LOD transition must remain available for every
                 // unoccluded object; only the paired outer LOD may be rejected
@@ -150,10 +150,10 @@ static bool ringPairedLodEntity(void* ent) {
     return related && ringHasLod(related);
 }
 
-static int ringSetupBig(void* ent) {
+static int ringSetupBig(void* ent, bool cutsceneHd, bool substituteOffscreenLod) {
     // Vegetation LOD uses its own m_fLodModelDistance/far distance.
     if(ringVegetationEntity(ent))return ringNativeBig(ent);
-    if(nativeFrontEntity(ent) && !cutsceneHdEntity(ent) && !ringPairedLodEntity(ent)) {
+    if(!cutsceneHd && nativeFrontEntity(ent) && !ringPairedLodEntity(ent)) {
         float saved=ringBigThreshold;int value=0;
         ringBigThreshold=*(float*)0x69022C;
         __try {value=callNativeFront(ringNativeBig,ent);}
@@ -173,13 +173,17 @@ static int ringSetupBig(void* ent) {
                     float multiplier=*(float*)0x7E4778;
                     float distance=ringNativeDistance(ent);
                     if(_finite(multiplier) && multiplier>0.0001f && _finite(distance)) {
-                        bool inside=ringDistanceSq(ent)<=currentHdRadiusSq();
+                        const bool inside=ringDistanceSq(ent)<=ringRadiusSq || cutsceneHd;
                         savedNear=*(float*)(mi+0x3C);changed=true;
                         // Only an inner-ring HD entity may extend the renderer threshold.
                         // An outer LOD must keep the native far boundary; using its
                         // current distance here made distant/occluded LODs survive
                         // indefinitely (maxLOD grew into the thousands of metres).
-                        if(inside) {
+                        if (substituteOffscreenLod) {
+                            // Skip the running HD model's near-range veto. All native
+                            // far distance, visibility, fade and occlusion checks still run.
+                            *(float*)(mi+0x3C)=0.0f;
+                        } else if(inside) {
                             float threshold=distance+64.0f;
                             if(ringBigThreshold<threshold)ringBigThreshold=threshold;
                             *(float*)(mi+0x3C)=threshold/multiplier;

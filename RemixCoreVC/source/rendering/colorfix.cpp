@@ -255,11 +255,19 @@ static void PublishWetStrength(unsigned int strength)
     s_wetStrengthRetryAfter = 0;
 }
 
+unsigned int __cdecl ColorFix_GetSubmissionWetTag()
+{
+    unsigned int tag = RemixCoreVC_GetCurrentWetTag();
+    // The runtime resolves the frame's exact strength for flagged surfaces.
+    // Keep the strength on each draw until that value has been published.
+    if (tag && s_publishedWetStrength == g_rainStrength)
+        tag = (tag & ~0xFFu) | kGlobalWetStrength;
+    return tag;
+}
+
 static void SyncWetTag()
 {
-    unsigned int composed = RemixCoreVC_GetCurrentWetTag();
-    if (composed && s_publishedWetStrength == g_rainStrength)
-        composed = (composed & ~0xFFu) | kGlobalWetStrength;
+    const unsigned int composed = ColorFix_GetSubmissionWetTag();
     if (composed != s_lastSentWetTag)
     {
         long hr = SetWetTagDev(composed);

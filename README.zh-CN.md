@@ -153,6 +153,8 @@ $env:PLUGIN_SDK_DIR = '<plugin-sdk 完整路径>'
 <游戏目录>\VCRTXRemix\Textures
 ```
 
+4. 使用夜店聚光灯时，将 `RemixCoreVC/assets/VCRTXRemix/ClubSpotlights.csv` 复制到 `<游戏目录>\VCRTXRemix`。
+
 粒子贴图、体育馆 LED 的 albedo/emissive 都必须位于这个运行时目录，而不是留在仓库的
 `assets` 文件夹里。
 

@@ -50,6 +50,9 @@
 #include "direct_material_state.h"
 #include "core_material_client.h"
 #include "core_host_client.h"
+#if defined(REMIXCORE_EMBEDDED_WORLDMESH)
+#include "../../include/rendering/colorfix.h"
+#endif
 
 namespace vegetation_ipl { bool owns_sm_model(int id); }
 
@@ -531,7 +534,11 @@ class WorldMesh {
           actual==2 && version[0]=='1' && version[1]==0;
         if(ready) ready=api.GetGameValue("vc.api.gameSurfaceVersion",version,sizeof(version),&actual)==REMIXAPI_ERROR_CODE_SUCCESS &&
           actual==2 && version[0]=='1' && version[1]==0;
-        getWetTag=vccorehost::services().wetTag;
+#if defined(REMIXCORE_EMBEDDED_WORLDMESH)
+        getWetTag = &ColorFix_GetSubmissionWetTag;
+#else
+        getWetTag = vccorehost::services().wetTag;
+#endif
         ready=ready && getWetTag;
         if(ready)ready=api.GetGameValue("vc.api.legacySurfaceVersion",version,sizeof(version),&actual)==REMIXAPI_ERROR_CODE_SUCCESS && actual==2 && version[0]=='1';
       }
@@ -1802,7 +1809,9 @@ class WorldMesh {
       const int index=entity->m_nModelIndex, count=*reinterpret_cast<const int*>(0x40B818);
       const auto table=*reinterpret_cast<CBaseModelInfo***>(0x40B824);
       if(!table || index<0 || index>=count || !table[index] || table[index]->m_nType!=MODEL_INFO_SIMPLE)return reject("wet_model",id);
-      wet=(2u<<24)|0x200u|(current&255u);
+      // Preserve the acknowledged global-strength flag or the fallback strength.
+      constexpr uint32_t classAndRoadMask = (0xffu << 24) | 0x100u;
+      wet = (current & ~classAndRoadMask) | (2u << 24) | 0x200u;
       if(static_cast<CSimpleModelInfo*>(table[index])->m_nFlags.bIsRoad)wet|=0x100u;
     }
     if constexpr(!Trace)

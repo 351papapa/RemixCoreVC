@@ -4,6 +4,7 @@
 #include "Config.h"
 
 bool InitRemixApi();
+void ResetClubSpotlights();
 void SubmitAll();
 
 // Public wrappers used by the city-lights module (static EmitLight path).

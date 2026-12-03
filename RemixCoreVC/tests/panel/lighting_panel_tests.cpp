@@ -1,7 +1,10 @@
 #include "LightingBindings.h"
 #include "LightingParameters.h"
 #include "HostIni.h"
+#include "CoronaBoard.h"
+#include "CutscenePhotography.h"
 #include "imgui_internal.h"
+#include <windows.h>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -10,6 +13,8 @@
 
 namespace {
 bool chinese=false, culling=true, corona=false;
+bool cutsceneLighting=true;
+unsigned cutsceneLightingRequests=0;
 float headlamp=100;
 int cullingReloads=0;
 std::map<ImGuiID,ImRect> boxes;
@@ -17,6 +22,14 @@ std::map<std::string,ImRect> items;
 }
 bool VcPanelUseChinese() { return chinese; }
 void LightCulling_LoadConfig(const char*) { ++cullingReloads; }
+void coronaboard::CoreStatus(char* buffer, size_t capacity) {
+    if (capacity)
+        buffer[0] = '\0';
+}
+void cutscene_photography::requestLighting(bool enabled) {
+    cutsceneLighting = enabled;
+    ++cutsceneLightingRequests;
+}
 namespace vc_lighting {
 // Bind ordinary storage instead of installing game hooks in the test executable.
 List world() { static const Control rows[]={{"LightCulling","Enabled","剔除","Culling",1,0,1,&culling}}; return rows; }
@@ -39,8 +52,10 @@ int wmain(int argc,wchar_t** argv) {
         const auto cfg=game/L"VCRTXRemix";
         std::filesystem::create_directory(cfg);
         auto lights=cfg/L"RTXLights.ini", veh=cfg/L"VehLightsRTX.ini";
-        std::ofstream(lights)<<"[LightCulling]\nEnabled=1\n[CoronaBoard]\nEnable=0\n";
-        std::ofstream(veh)<<"[RTXLights]\nHeadlightRadianceScale=100\nHeadlightRadianceScale=50\n";
+        const auto core=cfg/L"RemixCore.ini";
+        std::ofstream(core)<<"[RTXLights.LightCulling]\nEnabled=1\n[RTXLights.CoronaBoard]\nEnable=0\n"
+            "[VehLightsRTX.RTXLights]\nHeadlightRadianceScale=100\nHeadlightRadianceScale=50\n"
+            "[CutscenePhotography]\nAutoFocus=1\nLighting=1\nActors=2\n";
         ImGui::CreateContext();
         ImGui::GetCurrentContext()->TestEngineHookItems=true;
         auto& io=ImGui::GetIO(); io.DisplaySize={900,680}; io.IniFilename=nullptr;
@@ -80,7 +95,29 @@ int wmain(int argc,wchar_t** argv) {
         expect(host_ini::write(veh,"RTXLights","HeadlightRadianceScale",read,"75"),"external edit");
         release(); expect(!vc_lighting::pending(),"CAS failed: no stale native mutation");
         expect(host_ini::read(veh,"RTXLights","HeadlightRadianceScale",read) && read.text=="75","external edit preserved");
+
+        using namespace cutscene_photography;
+        group=Group::World;
+        chinese=true;
+        host_ini::beginSession();
+        press("过场补光"); release();
+        expect(!cutsceneLighting && cutsceneLightingRequests==1, "cutscene lighting unchecked for live preview");
+        expect(host_ini::pendingCount()==1 &&
+            GetPrivateProfileIntW(L"CutscenePhotography",L"Lighting",0,core.c_str())==1, "preview leaves saved lighting enabled");
+        const auto reverted=host_ini::revertSession();
+        vc_lighting::refresh(reverted.changed);
+        expect(reverted.ok && cutsceneLighting && cutsceneLightingRequests==2, "Revert re-enables the cutscene lights");
+
+        chinese=false;
+        press("Cutscene fill lighting"); release();
+        expect(!cutsceneLighting && cutsceneLightingRequests==3, "English checkbox uses the same runtime setting");
+        const auto saved=host_ini::saveSession();
+        vc_lighting::refresh(saved.changed);
+        expect(saved.ok && !host_ini::pendingCount() &&
+            host_ini::read(core,lightingSection,lightingKey,read) && read.text=="0", "Save persists disabled lighting");
+        expect(GetPrivateProfileIntW(L"CutscenePhotography",L"AutoFocus",0,core.c_str())==1 &&
+            GetPrivateProfileIntW(L"CutscenePhotography",L"Actors",0,core.c_str())==2, "Save leaves autofocus and actor configuration intact");
         ImGui::DestroyContext();
-        std::cout<<"Native lighting: three groups, real ImGui clicks, language toggle, release-to-commit and stale-edit rejection passed\n";
+        std::cout<<"Native lighting: real ImGui clicks, language toggle, release-to-commit, stale-edit rejection and cutscene preview/Save/Revert passed\n";
     } catch(const std::exception& e) {std::cerr<<e.what()<<"\n"; return 1;}
 }

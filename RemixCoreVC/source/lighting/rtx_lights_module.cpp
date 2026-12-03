@@ -2323,11 +2323,13 @@ public:
             CP_ReleasePickupStar();
             lighthouse::Reset();
             gspotlight::Reset();
+            ResetClubSpotlights();
         };
 
         Events::restartGameEvent += []() {
             lighthouse::Reset();
             gspotlight::Reset();
+            ResetClubSpotlights();
             WeatherBridge_ResetForLoad();
             WindowLightBridge_ResetForLoad();
             s_moonLinkSmoothedInit = false;

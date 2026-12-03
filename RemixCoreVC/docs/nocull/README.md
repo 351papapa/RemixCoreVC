@@ -34,14 +34,16 @@ A culling/streaming fix for GTA: Vice City. It hooks entity visibility checks, r
 
 ### v20 cutscene HD radius
 
-`[NoCull.Culling] CutsceneHdRadius=600` expands the HD selection, supplemental sector
-scan and asynchronous request radius during outdoor cutscenes. It requires
+`[NoCull.Culling] CutsceneHdRadius=600` extends building HD beyond the normal ring
+during outdoor cutscenes. The native camera frustum must intersect the entity's
+bounding sphere for the extension to apply. It requires
 `DistanceRing`, `StreamingRecovery`, `StreamingRecoveryCutscenes` and the
 supplemental scan (`ExtraSectorScan`) for full coverage. Set `0` to disable the
 HD extension. Values smaller than `InnerModelRadius` do not shrink the normal
-HD radius. On-screen entities inside this radius use the existing scoped model
-distance policy instead of the native-front path that retained native distances.
-The paired LOD policy uses the same radius and retains native missing-HD fallback.
+HD radius. Only frustum-qualified HD candidates enter the supplemental sectors
+added for the cutscene, and pending HD requests are checked against the current
+camera before priority promotion. The paired LOD policy uses the same HD
+selection and retains native missing-HD fallback.
 Model distances are restored after each visibility query; the normal radius
 returns automatically when the cutscene ends. The shared request/visible-list
 budgets still apply. Larger HD radii can increase rendering and streaming cost;

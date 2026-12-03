@@ -185,6 +185,7 @@ inline bool BuildAssets() {
     if (!vehremix::IsReady()) return false;
     static const auto texture = Path(L"VCRTXRemix\\Textures\\vc_engine_smoke.dds");
     if (texture.empty() || GetFileAttributesW(texture.c_str()) == INVALID_FILE_ATTRIBUTES) return false;
+    static const auto tearGasTexture = Path(L"VCRTXRemix\\Textures\\vc_teargas_cloud.dds");
     static const auto waterTexture = Path(L"VCRTXRemix\\Textures\\vc_water_splash.dds");
     static const auto bloodTexture = Path(L"VCRTXRemix\\Textures\\vc_blood.dds");
     static const auto flashTexture = Path(L"VCRTXRemix\\Textures\\vc_muzzle.dds");
@@ -212,7 +213,7 @@ inline bool BuildAssets() {
         const bool blood = spec.type == 6 || spec.type == 7 || spec.type == 8;
         const bool fire=spec.type==27, explosion=(spec.type>=42 && spec.type<=45) || spec.type==100;
         const bool flash = isFlash(spec.type), spark = spec.type == 0 || spec.type == 1 || spec.type==102 || spec.type==106 || spec.type==107, debris = spec.type == 9;
-        const auto& selectedTexture = fire ? fireTexture : explosion ? explosionTexture : blood ? bloodTexture : flash ? flashTexture : spark ? sparkTexture : debris ? debrisTexture : water ? waterTexture : texture;
+        const auto& selectedTexture = tearGas ? tearGasTexture : fire ? fireTexture : explosion ? explosionTexture : blood ? bloodTexture : flash ? flashTexture : spark ? sparkTexture : debris ? debrisTexture : water ? waterTexture : texture;
         if (GetFileAttributesW(selectedTexture.c_str()) == INVALID_FILE_ATTRIBUTES) continue;
         if (water && GetFileAttributesW(waterTexture.c_str()) == INVALID_FILE_ATTRIBUTES) continue;
         if (!p.material) {
@@ -238,6 +239,10 @@ inline bool BuildAssets() {
             // ptfx_fire_v3 is a 7-column, 7-row atlas (49 frames).
             if(fire) {mat.spriteSheetRow=fireAtlasSide;mat.spriteSheetCol=fireAtlasSide;}
             if(explosion) {mat.spriteSheetRow=4;mat.spriteSheetCol=8;}
+            if (tearGas) {
+                mat.spriteSheetRow = mat.spriteSheetCol = 4;
+                mat.spriteSheetFps = 8;
+            }
             particlecfg::material(ini,section,mat,opaque,selectedTexture.c_str(),flash);
             p.material = vehremix::CreateMaterial(&mat);
             if (!p.material) {
@@ -297,17 +302,25 @@ inline bool BuildAssets() {
         d.spriteSheetMode = 1; // OverrideMaterial_Lifetime
         d.randomFlipAxis = 1;
         if (tearGas) {
-            d.maxNumParticles = 256;
-            d.initialVelocityConeAngleDegrees = 62.f;
-            d.dragCoefficient = .45f;
+            // A broad cone keeps the expanding cloud low. Larger old puffs become diffuse.
+            d.maxNumParticles = 144;
+            d.initialVelocityConeAngleDegrees = 112.f;
+            d.dragCoefficient = .14f;
+            d.useTurbulence = true;
+            d.turbulenceFrequency = .65f;
+            d.turbulenceForce = 9.f;
+            constexpr float opacityByAge[] = {0.f, .43f, .82f, 1.f, .86f, .70f, .48f, .22f, 0.f};
+            for (int i = 0; i < 9; ++i) p.color[i].w = opacityByAge[i] * spec.opacity;
+            p.size[0] = {spec.sizeCm[0], spec.sizeCm[0] * .8f};
+            p.size[1] = {spec.sizeCm[1], spec.sizeCm[1] * .67f};
         }
         particlecfg::particle(ini,section,d,p.configuredCurves);
         if (tearGas) {
-            // All canisters share this descriptor and one runtime particle pool.
-            d.maxNumParticles = (std::min)(d.maxNumParticles, 256u);
-            d.spawnRatePerSecond = (std::min)(d.spawnRatePerSecond, float((std::min)(d.maxNumParticles - 1, 22u)));
+            // These canisters share one runtime descriptor. Bound transparent overdraw.
+            d.maxNumParticles = (std::min)(d.maxNumParticles, 192u);
+            d.spawnRatePerSecond = (std::min)(d.spawnRatePerSecond, float((std::min)(d.maxNumParticles - 1, 18u)));
             d.spawnBurstDuration = 0.f;
-            d.maxTimeToLive = (std::min)(d.maxTimeToLive, 4.f);
+            d.maxTimeToLive = (std::min)(d.maxTimeToLive, 8.f);
             d.minTimeToLive = (std::min)(d.minTimeToLive, d.maxTimeToLive);
             d.enableCollisionDetection = false;
         }

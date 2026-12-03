@@ -1,6 +1,7 @@
 #pragma once
 
 bool ColorFix_OwnsEntityRender();
+unsigned int __cdecl ColorFix_GetSubmissionWetTag();
 
 extern "C"
 {
