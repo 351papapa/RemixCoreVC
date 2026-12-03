@@ -285,8 +285,8 @@ static bool             gTexLoaded = false;
 static bool             gTexFailed = false;
 static const int DISC_SEGMENTS = 32;
 static constexpr int DISC_RING_VERTS = DISC_SEGMENTS + 1;
-static constexpr float SUN_FEATHER_RADII[] = {0.55f, 0.72f, 0.87f, 1.0f};
-static constexpr float SUN_FEATHER_OPACITY[] = {1.0f, 0.80f, 0.32f, 0.0f};
+static constexpr float SUN_FEATHER_RADII[] = {0.26f, 0.47f, 0.67f, 0.85f, 1.0f};
+static constexpr float SUN_FEATHER_OPACITY[] = {0.89f, 0.72f, 0.46f, 0.19f, 0.0f};
 static constexpr int SUN_FEATHER_RINGS = static_cast<int>(std::size(SUN_FEATHER_RADII));
 static_assert(std::size(SUN_FEATHER_OPACITY) == SUN_FEATHER_RINGS);
 static constexpr int DISC_FAN_INDICES = DISC_SEGMENTS * 3;
@@ -685,7 +685,8 @@ static bool BuildBillboardDisc(const RwV3d& center, float radius, RwUInt8 r, RwU
         return false;
 
     RwIm3DVertexSetPos(&gDiscVerts[0], center.x, center.y, center.z);
-    RwIm3DVertexSetRGBA(&gDiscVerts[0], r, g, b, ClampByte((int)std::lround(255.0f * opacity)));
+    const float coreOpacity = opacity * Lerp(1.0f, 0.94f, feather);
+    RwIm3DVertexSetRGBA(&gDiscVerts[0], r, g, b, ClampByte((int)std::lround(255.0f * coreOpacity)));
     RwIm3DVertexSetU(&gDiscVerts[0], 0.5f);
     RwIm3DVertexSetV(&gDiscVerts[0], 0.5f);
 
@@ -854,6 +855,20 @@ static void RenderSunMoonDiscs()
         const float dusk = SmoothDiscRamp((timeOfDay - 17.9f) / 0.35f);
         const float feather = dusk * (1.0f - SmoothDiscRamp((sunDir.z - 0.018f) / 0.078f));
         const float opacity = Lerp(1.0f, SmoothDiscRamp((sunDir.z + 0.033f) / 0.042f), dusk);
+        if (feather > 0.0f) {
+            // Keep the authored color as the intensity reference, and grade the visible disk
+            // toward the surrounding warm sky. The distant light reads the original table.
+            const float crest = (std::max)({sunR, sunG, sunB});
+            const float hourlyBlend = CClock::ms_nGameClockMinutes / 60.0f;
+            const float extraSunny = Lerp(CWeather::OldWeatherType == 4 ? 1.0f : 0.0f,
+                GetNewWeatherType() == 4 ? 1.0f : 0.0f, hourlyBlend);
+            const float ember = 1.0f - SmoothDiscRamp((sunDir.z + 0.026f) / 0.062f);
+            const float green = Lerp(0.97f, 0.79f, ember) - 0.035f * extraSunny;
+            const float blue = Lerp(0.88f, 0.60f, ember) + 0.055f * extraSunny;
+            sunR = Lerp(sunR, crest, feather);
+            sunG = Lerp(sunG, crest * green, feather);
+            sunB = Lerp(sunB, crest * blue, feather);
+        }
         RenderDiscAt(sunCenter, g_sunDiscRadius, gSunTexture,
             ClampByte((int)(std::clamp(sunR, 0.0f, 1.0f) * 255.0f)),
             ClampByte((int)(std::clamp(sunG, 0.0f, 1.0f) * 255.0f)),
