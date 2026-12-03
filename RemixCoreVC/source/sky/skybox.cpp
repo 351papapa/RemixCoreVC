@@ -31,6 +31,7 @@
 static bool gSkyEnabled = true;
 static bool g_sunsetGradient = false;
 static bool g_sunriseGradient = false;
+static bool g_sunDustUseOriginalColor = false;
 
 // ============================================================================
 // GTA VC 1.0 timecycle
@@ -42,6 +43,12 @@ static int& m_nCurrentSkyTopBlue = *(int*)0x978D1C;
 static int& m_nCurrentSkyBottomRed = *(int*)0xA0D958;
 static int& m_nCurrentSkyBottomGreen = *(int*)0x97F208;
 static int& m_nCurrentSkyBottomBlue = *(int*)0x9B6DF4;
+
+// Vice City 1.0 EN, RGB bytes passed to RegisterCorona for SUN_CORONA (id 2).
+// CTimeCycle::Update supplies these values after weather and time interpolation.
+static const auto& m_nCurrentSunCoronaRed = *reinterpret_cast<const uint8_t*>(0x97F260);
+static const auto& m_nCurrentSunCoronaGreen = *reinterpret_cast<const uint8_t*>(0x974B38);
+static const auto& m_nCurrentSunCoronaBlue = *reinterpret_cast<const uint8_t*>(0x94DD18);
 
 static CVector* GetCamPos()
 {
@@ -200,6 +207,7 @@ static void LoadSkyboxINI() {
     gSkyEnabled = coreini::readIntA("Skybox", "DrawSkybox", 1, iniPath) != 0;
     g_sunsetGradient = coreini::readIntA("Skybox", "SunsetGradient", 0, iniPath) != 0;
     g_sunriseGradient = coreini::readIntA("Skybox", "SunriseGradient", 0, iniPath) != 0;
+    g_sunDustUseOriginalColor = coreini::readIntA("Skybox", "SunDustUseOriginalColor", 0, iniPath) != 0;
     g_useSkyTexture = coreini::readIntA("Skybox", "UseSkyTexture", 1, iniPath) != 0;
     g_skyGradientCenter = ReadFloatINI("Skybox", "SkyGradientCenter", 0.0f, iniPath);
     g_skyTopBlendFactor = ReadFloatINI("Skybox", "SkyTopBlendFactor", 0.7f, iniPath);
@@ -745,6 +753,29 @@ static void PublishTwilightGradient(bool drawSky)
         strcpy_s(previous, value);
 }
 
+static void PublishSunDustColor(bool drawSky)
+{
+    static char previous[16]{};
+    if (!g_remixInitialized || !g_remixInterface.SetGameValue) {
+        previous[0] = '\0';
+        return;
+    }
+
+    char value[sizeof(previous)] = "off";
+    RwV3d sun{};
+    if (drawSky && g_sunDustUseOriginalColor && IsDiscWeatherVisible() &&
+        IsSunDiscVisible(GetSkyTimeOfDay()) && g_sunDiscRadius > 0.0f && g_sunDiscDistance > 0.0f &&
+        std::isfinite(g_sunDiscRadius) && std::isfinite(g_sunDiscDistance) && GetDiscSunDirection(sun) &&
+        std::isfinite(sun.x) && std::isfinite(sun.y) && std::isfinite(sun.z))
+        _snprintf_s(value, sizeof(value), _TRUNCATE, "%d %d %d",
+            static_cast<int>(m_nCurrentSunCoronaRed), static_cast<int>(m_nCurrentSunCoronaGreen),
+            static_cast<int>(m_nCurrentSunCoronaBlue));
+
+    if (strcmp(previous, value) != 0 &&
+        g_remixInterface.SetGameValue("__vc.sunCoronaColor.v1", value) == REMIXAPI_ERROR_CODE_SUCCESS)
+        strcpy_s(previous, value);
+}
+
 bool GetClassicMoonAimDirection(CVector& direction)
 {
     RwV3d sunDir;
@@ -859,8 +890,10 @@ public:
             {
                 const bool drawSky = gSkyEnabled && corebench::enabled(corebench::SkyDome);
                 PublishTwilightGradient(drawSky);
+                PublishSunDustColor(drawSky);
                 if (drawSky) RenderSkyDome();
             };
+        plugin::Events::shutdownRwEvent.before += [] { PublishSunDustColor(false); };
     }
 } skyDomePlugin;
 
