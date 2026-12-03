@@ -12,14 +12,13 @@
 #include "CScene.h"
 #include "CSprite.h"
 #include "CTimer.h"
-#include "CWorld.h"
 #include "RenderWare.h"
 #include "bridge_remix_api.h"
 #include "plugin.h"
 
 #include <charconv>
 #include <cstdio>
-#include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <string_view>
 
@@ -92,7 +91,10 @@ public:
         return (status & 3u) == 1u && age <= 500;
     }
 
+    DWORD runtimePid() const { return runtimePid_; }
+
     void close() {
+        runtimePid_ = 0;
         if (view_) UnmapViewOfFile(const_cast<const LONG*>(view_));
         if (runtime_) CloseHandle(runtime_);
         view_ = nullptr;
@@ -118,63 +120,96 @@ private:
         view_ = static_cast<const volatile LONG*>(MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, sizeof(LONG)));
         CloseHandle(mapping);
         if (view_) runtime_ = OpenProcess(SYNCHRONIZE, FALSE, pid);
-        if (!runtime_) close();
+        if (runtime_) runtimePid_ = pid;
+        else close();
     }
 
     const volatile LONG* view_{};
     HANDLE runtime_{};
+    DWORD runtimePid_{};
     DWORD nextAttempt_{};
 };
 
 RemixReady remixReady;
 
-std::array<RwIm2DVertex, maxVertices> vertices;
-std::array<RwImVertexIndex, maxIndices> indices;
+// Wire layout shared with the Runtime's depth-tested world ribbon pass.
+struct RibbonVertex {
+    float x, y, z, opacity;
+};
 
-class RibbonRenderStates {
+struct RibbonPacket {
+    volatile LONG sequence;
+    DWORD tick;
+    std::uint32_t vertexCount, indexCount;
+    std::array<RibbonVertex, maxVertices> vertices;
+    std::array<std::uint32_t, maxIndices> indices;
+};
+static_assert(sizeof(RibbonVertex) == 16);
+static_assert(offsetof(RibbonPacket, vertices) == 16);
+static_assert(offsetof(RibbonPacket, indices) == 16 + 3294 * 16);
+static_assert(sizeof(RibbonPacket) == 16 + 3294 * 16 + 17280 * 4);
+
+std::array<RibbonVertex, maxVertices> vertices;
+std::array<std::uint32_t, maxIndices> indices;
+
+struct Batch {
+    unsigned vertexCount{}, indexCount{}, realTracks{}, distantTracks{};
+};
+
+class RibbonOutput {
 public:
-    bool apply() {
-        // Save all incoming values before changing any game render state.
-        for (auto& state : states_) {
-            if (!RwRenderStateGet(state.name, &state.previous)) return false;
+    bool publish(DWORD runtimePid, const Batch& batch) {
+        if (runtimePid != pid_) close();
+        if (!packet_ && (!batch.indexCount || !open(runtimePid))) return false;
+        if (!batch.indexCount && !hasRibbon_) return false;
+
+        InterlockedOr(&packet_->sequence, 1);
+        packet_->tick = GetTickCount();
+        packet_->vertexCount = batch.vertexCount;
+        packet_->indexCount = batch.indexCount;
+        if (batch.indexCount) {
+            std::memcpy(packet_->vertices.data(), vertices.data(), batch.vertexCount * sizeof(vertices[0]));
+            std::memcpy(packet_->indices.data(), indices.data(), batch.indexCount * sizeof(indices[0]));
         }
-        for (const auto& state : states_) {
-            ++changed_;
-            if (!RwRenderStateSet(state.name, reinterpret_cast<void*>(state.value))) return false;
-        }
-        return true;
+        InterlockedIncrement(&packet_->sequence);
+        hasRibbon_ = batch.indexCount != 0;
+        return hasRibbon_;
     }
 
-    ~RibbonRenderStates() {
-        while (changed_) {
-            const auto& state = states_[--changed_];
-            RwRenderStateSet(state.name, state.previous);
+    void clear() { publish(pid_, {}); }
+
+    void close() {
+        if (packet_) {
+            clear();
+            UnmapViewOfFile(packet_);
         }
+        if (mapping_) CloseHandle(mapping_);
+        packet_ = nullptr;
+        mapping_ = nullptr;
+        pid_ = 0;
     }
 
 private:
-    struct State {
-        RwRenderState name;
-        std::uintptr_t value;
-        void* previous{};
-    };
-    std::array<State, 7> states_{{
-        {rwRENDERSTATETEXTURERASTER, 0},
-        {rwRENDERSTATEVERTEXALPHAENABLE, TRUE},
-        {rwRENDERSTATESRCBLEND, rwBLENDSRCALPHA},
-        {rwRENDERSTATEDESTBLEND, rwBLENDINVSRCALPHA},
-        {rwRENDERSTATEZTESTENABLE, FALSE},
-        {rwRENDERSTATEZWRITEENABLE, FALSE},
-        {rwRENDERSTATECULLMODE, rwCULLMODECULLNONE},
-    }};
-    std::size_t changed_{};
-};
+    bool open(DWORD runtimePid) {
+        if (!runtimePid) return false;
+        wchar_t name[80]{};
+        if (swprintf_s(name, L"Local\\Remix.DepthRibbon.v1.%lu", runtimePid) < 0) return false;
+        mapping_ = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(RibbonPacket), name);
+        if (!mapping_) return false;
+        packet_ = static_cast<RibbonPacket*>(MapViewOfFile(mapping_, FILE_MAP_WRITE, 0, 0, sizeof(RibbonPacket)));
+        if (!packet_) {
+            close();
+            return false;
+        }
+        pid_ = runtimePid;
+        return true;
+    }
 
-struct Batch {
-    unsigned vertexCount{}, indexCount{}, realTracks{}, distantTracks{}, visibilityChecks{};
-};
-
-RwUInt8 channel(float value) { return static_cast<RwUInt8>(fraction(value) * 255.0f + 0.5f); }
+    RibbonPacket* packet_{};
+    HANDLE mapping_{};
+    DWORD pid_{};
+    bool hasRibbon_{};
+} ribbon;
 
 bool project(Vec position, RwV3d& screen) {
     RwReal width{}, height{};
@@ -182,35 +217,15 @@ bool project(Vec position, RwV3d& screen) {
         && std::isfinite(screen.x) && std::isfinite(screen.y) && std::isfinite(screen.z);
 }
 
-bool sightClear(Vec camera, Vec target) {
-    // The native LOS walks a bounded sector grid. Clip offshore endpoints inward
-    // along the actual view ray, keeping the traversed sectors and height correct.
-    constexpr float minX = WORLD_MIN_X + 0.25f, maxX = WORLD_MAX_X - 0.25f;
-    constexpr float minY = WORLD_MIN_Y + 0.25f, maxY = WORLD_MAX_Y - 0.25f;
-    if (!(camera.x >= minX && camera.x <= maxX && camera.y >= minY && camera.y <= maxY)) return false;
-    const Vec step = target - camera;
-    float end = 1.0f;
-    if (target.x < minX) end = (std::min)(end, (minX - camera.x) / step.x);
-    if (target.x > maxX) end = (std::min)(end, (maxX - camera.x) / step.x);
-    if (target.y < minY) end = (std::min)(end, (minY - camera.y) / step.y);
-    if (target.y > maxY) end = (std::min)(end, (maxY - camera.y) / step.y);
-    const Vec limited = camera + step * end;
-    return CWorld::GetIsLineOfSightClear({camera.x, camera.y, camera.z}, {limited.x, limited.y, limited.z},
-                                        true, true, false, true, true, true, false);
-}
-
 struct ProjectedStation {
-    Vec centre{};
     bool valid{};
     bool withinFrame{};
-    int visibility{-1};
 };
 
 Batch build(const RwMatrix& camera, float width, float height, const Appearance& look, std::uint32_t now) {
     const auto& tracks = *reinterpret_cast<const std::array<Track, trackCount>*>(trackArray);
     Batch batch{};
     const Vec position = vector(camera.pos), right = vector(camera.right);
-    const float screenZ = RwIm2DGetNearScreenZ();
     for (std::size_t track = 0; track < tracks.size(); ++track) {
         Samples stations{};
         const auto count = sample(tracks[track], now, stations);
@@ -225,7 +240,6 @@ Batch build(const RwMatrix& camera, float width, float height, const Appearance&
             const Vec across = current.side * current.halfWidth;
             RwV3d left{}, rightEdge{};
             if (!project(current.centre - across, left) || !project(current.centre + across, rightEdge)) continue;
-            projected[i].centre = current.centre;
             projected[i].valid = true;
             // Allow screen-edge triangles to leave the raster normally.
             constexpr float border = 80.0f;
@@ -236,39 +250,25 @@ Batch build(const RwMatrix& camera, float width, float height, const Appearance&
             const float opacity = settings.brightness * current.opacity * smooth((distance - 120.0f) / 90.0f);
             for (std::size_t j = 0; j < crossSamples; ++j) {
                 const float t = static_cast<float>(j) / (crossSamples - 1);
-                const RwUInt8 alpha = channel(opacity * profile(2.0f * t - 1.0f, current.separate));
-                auto& vertex = vertices[start + i * crossSamples + j];
-                RwIm2DVertexSetScreenX(&vertex, left.x + (rightEdge.x - left.x) * t);
-                RwIm2DVertexSetScreenY(&vertex, left.y + (rightEdge.y - left.y) * t);
-                RwIm2DVertexSetScreenZ(&vertex, screenZ);
-                RwIm2DVertexSetRecipCameraZ(&vertex, 1.0f);
-                RwIm2DVertexSetIntRGBA(&vertex, 255, 255, 255, alpha);
+                const float offset = 2.0f * t - 1.0f;
+                const Vec point = current.centre + across * offset;
+                vertices[start + i * crossSamples + j] = {point.x, point.y, point.z,
+                    fraction(opacity * profile(offset, current.separate))};
             }
         }
-        const auto checkPoint = [&](std::size_t index) {
-            auto& point = projected[index];
-            if (point.visibility < 0) {
-                ++batch.visibilityChecks;
-                point.visibility = sightClear(position, point.centre) ? 1 : 0;
-            }
-            return point.visibility == 1;
-        };
         const unsigned firstIndex = batch.indexCount;
-        // Reuse checks at group boundaries. Both boundary rays must be visible
-        // before drawing the group's interpolated station strips.
         for (std::size_t begin = 0; begin + 1 < count;) {
             const std::size_t end = (std::min)(begin + subdivisions, count - 1);
             const auto first = projected.begin() + begin;
             const auto after = projected.begin() + end + 1;
             if (std::all_of(first, after, [](const auto& p) { return p.valid; }) &&
-                std::any_of(first, after, [](const auto& p) { return p.withinFrame; }) &&
-                checkPoint(begin) && checkPoint(end)) {
+                std::any_of(first, after, [](const auto& p) { return p.withinFrame; })) {
                 for (std::size_t i = begin; i < end; ++i) {
                     for (std::size_t j = 0; j + 1 < crossSamples; ++j) {
                         const auto a = start + i * crossSamples + j;
                         const auto b = a + crossSamples;
                         for (const auto vertex : {a, a + 1, b, a + 1, b + 1, b})
-                            indices[batch.indexCount++] = static_cast<RwImVertexIndex>(vertex);
+                            indices[batch.indexCount++] = static_cast<std::uint32_t>(vertex);
                     }
                 }
             }
@@ -294,47 +294,29 @@ void log(const char* mode, Batch batch = {}, float visibility = 0.0f, bool submi
     const auto path = GameLogPathW(L"AirtrainContrails.log");
     FILE* file{};
     if (!*path || _wfopen_s(&file, path, L"a") || !file) return;
-    std::fprintf(file, "pid=%lu frame=%u mode=%s real=%u distant=%u lineOfSight=%u vertices=%u triangles=%u submitted=%u visibility=%.3f\n",
-        GetCurrentProcessId(), CTimer::m_FrameCounter, mode, batch.realTracks, batch.distantTracks, batch.visibilityChecks,
+    std::fprintf(file, "pid=%lu frame=%u mode=%s real=%u distant=%u vertices=%u triangles=%u submitted=%u visibility=%.3f\n",
+        GetCurrentProcessId(), CTimer::m_FrameCounter, mode, batch.realTracks, batch.distantTracks,
         batch.vertexCount, batch.indexCount / 3, unsigned(submitted), visibility);
     std::fclose(file);
 }
 
 void render() {
-    if (!Scene.m_pCamera || CGame::currArea != 0) return;
-    if (!remixReady.ready()) { log("native"); return; }
+    if (!Scene.m_pCamera || CGame::currArea != 0) { ribbon.clear(); return; }
+    if (!remixReady.ready()) { ribbon.clear(); log("native"); return; }
     const float hour = CClock::ms_nGameClockHours + CClock::ms_nGameClockMinutes / 60.0f;
     const auto channelAt = [](std::uintptr_t address) { return fraction(native<int>(address) / 256.0f); };
     const Colour sky{channelAt(skyTop[0]), channelAt(skyTop[1]), channelAt(skyTop[2])};
     const auto look = appearance(native<float>(fogginess), native<float>(cloudCoverage), native<float>(rain), native<float>(wind), sky, hour);
-    if (look.visibility <= 0.006f) { log("weather-or-night", {}, look.visibility); return; }
+    if (look.visibility <= 0.006f) { ribbon.clear(); log("weather-or-night", {}, look.visibility); return; }
     RwFrame* frame = RwCameraGetFrame(Scene.m_pCamera);
     const RwMatrix* matrix = frame ? RwFrameGetLTM(frame) : nullptr;
     const RwRaster* raster = RwCameraGetRaster(Scene.m_pCamera);
-    if (!matrix || !raster) return;
+    if (!matrix || !raster) { ribbon.clear(); return; }
     const std::uint32_t now = static_cast<std::uint32_t>(CTimer::m_snTimeInMilliseconds);
     const Batch batch = build(*matrix, static_cast<float>(RwRasterGetWidth(raster)),
                               static_cast<float>(RwRasterGetHeight(raster)), look, now);
-    if (!batch.indexCount) { log("empty", batch, look.visibility); return; }
-    RibbonRenderStates states;
-    bool submitted = false;
-    if (states.apply()) {
-        constexpr RwUInt32 projectionState = 3; // D3DTS_PROJECTION
-        std::array<float, 16> previousProjection{};
-        constexpr std::array<float, 16> orthographicProjection{
-            1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f,
-            0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f,
-        };
-        RwD3D8GetTransform(projectionState, previousProjection.data());
-        // These vertices already carry screen positions. Identify this one batch as
-        // an orthographic overlay while keeping the real scene projection for later draws.
-        if (RwD3D8SetTransform(projectionState, orthographicProjection.data())) {
-            submitted = RwIm2DRenderIndexedPrimitive(rwPRIMTYPETRILIST, vertices.data(), batch.vertexCount,
-                                                     indices.data(), batch.indexCount) != FALSE;
-        }
-        RwD3D8SetTransform(projectionState, previousProjection.data());
-    }
-    log("remix-screen", batch, look.visibility, submitted);
+    const bool submitted = ribbon.publish(remixReady.runtimePid(), batch);
+    log(batch.indexCount ? "remix-world-depth" : "empty", batch, look.visibility, submitted);
 }
 
 } // namespace
@@ -347,11 +329,12 @@ void install() {
         reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr)) != 0x400000u) return;
     // An upgrading installation may still have the original add-on loaded.
     if (GetModuleHandleW(L"AirtrainContrails.asi") || !readSettings()) return;
-    plugin::Events::drawFontsEvent.after += render;
+    plugin::Events::drawingEvent.before += render;
     installed = true;
 }
 
 void shutdown() {
+    ribbon.close();
     remixReady.close();
 }
 
