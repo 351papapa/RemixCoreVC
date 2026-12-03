@@ -284,9 +284,15 @@ static RwTexDictionary* gSkyTxd = nullptr;
 static bool             gTexLoaded = false;
 static bool             gTexFailed = false;
 static const int DISC_SEGMENTS = 32;
-static const int DISC_VERTS = DISC_SEGMENTS + 2;
-static RwIm3DVertex gDiscVerts[DISC_VERTS];
-static RwImVertexIndex gDiscIndices[DISC_SEGMENTS * 3];
+static constexpr int DISC_RING_VERTS = DISC_SEGMENTS + 1;
+static constexpr float SUN_FEATHER_RADII[] = {0.55f, 0.72f, 0.87f, 1.0f};
+static constexpr float SUN_FEATHER_OPACITY[] = {1.0f, 0.80f, 0.32f, 0.0f};
+static constexpr int SUN_FEATHER_RINGS = static_cast<int>(std::size(SUN_FEATHER_RADII));
+static_assert(std::size(SUN_FEATHER_OPACITY) == SUN_FEATHER_RINGS);
+static constexpr int DISC_FAN_INDICES = DISC_SEGMENTS * 3;
+static constexpr int SUN_FEATHER_INDICES = DISC_FAN_INDICES + (SUN_FEATHER_RINGS - 1) * DISC_SEGMENTS * 6;
+static RwIm3DVertex gDiscVerts[1 + SUN_FEATHER_RINGS * DISC_RING_VERTS];
+static RwImVertexIndex gDiscIndices[SUN_FEATHER_INDICES];
 static bool gDiscIndicesBuilt = false;
 
 #ifndef M_PI
@@ -451,6 +457,20 @@ static void BuildDiscIndices()
         gDiscIndices[idx] = 0;
         gDiscIndices[idx + 1] = (RwImVertexIndex)(i + 1);
         gDiscIndices[idx + 2] = (RwImVertexIndex)(i + 2);
+    }
+    int index = DISC_FAN_INDICES;
+    for (int ring = 1; ring < SUN_FEATHER_RINGS; ++ring) {
+        const int start = 1 + (ring - 1) * DISC_RING_VERTS;
+        for (int segment = 0; segment < DISC_SEGMENTS; ++segment) {
+            const auto inner = static_cast<RwImVertexIndex>(start + segment);
+            const auto outer = static_cast<RwImVertexIndex>(inner + DISC_RING_VERTS);
+            gDiscIndices[index++] = inner;
+            gDiscIndices[index++] = outer;
+            gDiscIndices[index++] = static_cast<RwImVertexIndex>(outer + 1);
+            gDiscIndices[index++] = inner;
+            gDiscIndices[index++] = static_cast<RwImVertexIndex>(outer + 1);
+            gDiscIndices[index++] = static_cast<RwImVertexIndex>(inner + 1);
+        }
     }
     gDiscIndicesBuilt = true;
 }
@@ -639,7 +659,7 @@ static bool IsMoonDiscVisible(float timeOfDay)
     return timeOfDay >= 18.5f || timeOfDay < 5.5f;
 }
 
-static bool BuildBillboardDisc(const RwV3d& center, float radius, RwUInt8 r, RwUInt8 g, RwUInt8 b)
+static bool BuildBillboardDisc(const RwV3d& center, float radius, RwUInt8 r, RwUInt8 g, RwUInt8 b, float feather, float opacity)
 {
     if (radius <= 0.0f)
         return false;
@@ -665,48 +685,66 @@ static bool BuildBillboardDisc(const RwV3d& center, float radius, RwUInt8 r, RwU
         return false;
 
     RwIm3DVertexSetPos(&gDiscVerts[0], center.x, center.y, center.z);
-    RwIm3DVertexSetRGBA(&gDiscVerts[0], r, g, b, 255);
+    RwIm3DVertexSetRGBA(&gDiscVerts[0], r, g, b, ClampByte((int)std::lround(255.0f * opacity)));
     RwIm3DVertexSetU(&gDiscVerts[0], 0.5f);
     RwIm3DVertexSetV(&gDiscVerts[0], 0.5f);
 
+    const int rings = feather > 0.0f ? SUN_FEATHER_RINGS : 1;
     for (int i = 0; i <= DISC_SEGMENTS; ++i)
     {
-        float angle = ((float)i / (float)DISC_SEGMENTS) * (float)(2.0 * M_PI);
-        float ca = cosf(angle);
-        float sa = sinf(angle);
-
-        RwV3d offset = {
+        const float angle = ((float)i / (float)DISC_SEGMENTS) * (float)(2.0 * M_PI);
+        const float ca = cosf(angle);
+        const float sa = sinf(angle);
+        const RwV3d offset = {
             (right.x * ca + up.x * sa) * radius,
             (right.y * ca + up.y * sa) * radius,
             (right.z * ca + up.z * sa) * radius
         };
 
-        int v = i + 1;
-        RwIm3DVertexSetPos(&gDiscVerts[v], center.x + offset.x, center.y + offset.y, center.z + offset.z);
-        RwIm3DVertexSetRGBA(&gDiscVerts[v], r, g, b, 255);
-        RwIm3DVertexSetU(&gDiscVerts[v], 0.5f + ca * 0.5f);
-        RwIm3DVertexSetV(&gDiscVerts[v], 0.5f + sa * 0.5f);
+        for (int ring = 0; ring < rings; ++ring) {
+            const float fraction = rings == 1 ? 1.0f : SUN_FEATHER_RADII[ring];
+            const auto alpha = ClampByte((int)std::lround(255.0f * opacity * Lerp(1.0f, SUN_FEATHER_OPACITY[ring], feather)));
+            auto* vertex = &gDiscVerts[1 + ring * DISC_RING_VERTS + i];
+            RwIm3DVertexSetPos(vertex, center.x + offset.x * fraction, center.y + offset.y * fraction, center.z + offset.z * fraction);
+            RwIm3DVertexSetRGBA(vertex, r, g, b, alpha);
+            RwIm3DVertexSetU(vertex, 0.5f + ca * fraction * 0.5f);
+            RwIm3DVertexSetV(vertex, 0.5f + sa * fraction * 0.5f);
+        }
     }
 
     return true;
 }
 
-static void RenderDiscAt(const RwV3d& center, float radius, RwTexture* tex, RwUInt8 r, RwUInt8 g, RwUInt8 b)
+static void RenderDiscAt(const RwV3d& center, float radius, RwTexture* tex, RwUInt8 r, RwUInt8 g, RwUInt8 b, float feather = 0.0f, float opacity = 1.0f)
 {
-    if (!BuildBillboardDisc(center, radius, r, g, b))
+    if (opacity <= 0.0f || !BuildBillboardDisc(center, radius, r, g, b, feather, opacity))
         return;
+
+    const bool softEdge = feather > 0.0f;
+    if (softEdge) {
+        // The dome uses opaque replacement. Blend the fading solar rim into its matte locally.
+        RwRenderStateSet(rwRENDERSTATEVERTEXALPHAENABLE, (void*)TRUE);
+        RwRenderStateSet(rwRENDERSTATESRCBLEND, (void*)rwBLENDSRCALPHA);
+        RwRenderStateSet(rwRENDERSTATEDESTBLEND, (void*)rwBLENDINVSRCALPHA);
+    }
 
     void* oldAddr = nullptr;
     RwRenderStateGet(rwRENDERSTATETEXTUREADDRESS, &oldAddr);
     RwRenderStateSet(rwRENDERSTATETEXTUREADDRESS, (void*)rwTEXTUREADDRESSCLAMP);
     RwRenderStateSet(rwRENDERSTATETEXTURERASTER, tex ? RwTextureGetRaster(tex) : nullptr);
-    if (RwIm3DTransform(gDiscVerts, DISC_VERTS, nullptr, rwIM3D_VERTEXRGBA | rwIM3D_VERTEXXYZ | rwIM3D_VERTEXUV))
+    const int rings = softEdge ? SUN_FEATHER_RINGS : 1;
+    if (RwIm3DTransform(gDiscVerts, 1 + rings * DISC_RING_VERTS, nullptr, rwIM3D_VERTEXRGBA | rwIM3D_VERTEXXYZ | rwIM3D_VERTEXUV))
     {
-        RwIm3DRenderIndexedPrimitive(rwPRIMTYPETRILIST, gDiscIndices, DISC_SEGMENTS * 3);
+        RwIm3DRenderIndexedPrimitive(rwPRIMTYPETRILIST, gDiscIndices, softEdge ? SUN_FEATHER_INDICES : DISC_FAN_INDICES);
         RwIm3DEnd();
     }
     RwRenderStateSet(rwRENDERSTATETEXTURERASTER, nullptr);
     RwRenderStateSet(rwRENDERSTATETEXTUREADDRESS, oldAddr);
+    if (softEdge) {
+        RwRenderStateSet(rwRENDERSTATEVERTEXALPHAENABLE, (void*)FALSE);
+        RwRenderStateSet(rwRENDERSTATESRCBLEND, (void*)rwBLENDONE);
+        RwRenderStateSet(rwRENDERSTATEDESTBLEND, (void*)rwBLENDZERO);
+    }
 }
 
 static bool GetDiscSunDirection(RwV3d& sunDir)
@@ -787,6 +825,12 @@ bool GetClassicMoonAimDirection(CVector& direction)
     return true;
 }
 
+static float SmoothDiscRamp(float t)
+{
+    t = std::clamp(t, 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+}
+
 static void RenderSunMoonDiscs()
 {
     RwV3d sunDir;
@@ -807,10 +851,14 @@ static void RenderSunMoonDiscs()
             camPos->y + sunDir.y * g_sunDiscDistance,
             camPos->z + sunDir.z * g_sunDiscDistance
         };
+        const float dusk = SmoothDiscRamp((timeOfDay - 17.9f) / 0.35f);
+        const float feather = dusk * (1.0f - SmoothDiscRamp((sunDir.z - 0.018f) / 0.078f));
+        const float opacity = Lerp(1.0f, SmoothDiscRamp((sunDir.z + 0.033f) / 0.042f), dusk);
         RenderDiscAt(sunCenter, g_sunDiscRadius, gSunTexture,
             ClampByte((int)(std::clamp(sunR, 0.0f, 1.0f) * 255.0f)),
             ClampByte((int)(std::clamp(sunG, 0.0f, 1.0f) * 255.0f)),
-            ClampByte((int)(std::clamp(sunB, 0.0f, 1.0f) * 255.0f)));
+            ClampByte((int)(std::clamp(sunB, 0.0f, 1.0f) * 255.0f)),
+            feather, opacity);
     }
 
     if (IsMoonDiscVisible(timeOfDay))
