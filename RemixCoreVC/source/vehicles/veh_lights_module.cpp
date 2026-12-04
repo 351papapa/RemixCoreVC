@@ -35,6 +35,7 @@
 #include "vehicle_exhaust_space.h"
 // MVL hooks are owned exclusively by MVLFixes.asi.
 #include "vehicle_remix_bridge.h"
+#include "remix_queued_frame_state.h"
 #include "CFont.h"
 #include "game_vc/CWeather.h"
 #include "game_vc/CGame.h"
@@ -1663,7 +1664,9 @@ static void PublishLensRainMotion() {
 
     char packet[160];
     sprintf_s(packet, "1 %llu %.6f %.6f %.6f", ++motionSequence, velocity.x, velocity.y, velocity.z);
-    hasPublished = vehremix::SetGameValue("__lensRain.motion_v1", packet);
+    static RemixQueuedFrameState channel;
+    hasPublished = vehremix::s_iface.SetGameValue
+        && vehremix::ApiSucceeded(channel.Send(vehremix::s_iface, "__lensRain.motion_v1", packet));
     if (hasPublished) {
         lastSentTick = now;
         lastVelocity = velocity;

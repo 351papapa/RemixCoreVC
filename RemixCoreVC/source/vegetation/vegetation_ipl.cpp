@@ -4,6 +4,7 @@
 #include "VcPluginConfigPath.h"
 #include "VegetationControl.h"
 #include "VegetationCol.h"
+#include "remix_queued_frame_state.h"
 #include "settings_panel/VegetationParameters.h"
 #include <plugin.h>
 #include <windows.h>
@@ -675,8 +676,9 @@ class VegetationIPLPlugin {
         if (m_lastPusherPacket == packet) return;
         constexpr DWORD retryMs = 250;
         if (m_pusherPublishFailed && GetTickCount() - m_pusherFailureTick < retryMs) return;
+        static RemixQueuedFrameState channel;
 
-        if (g_remixInterface.SetGameValue("__vegetation.pushers_v1", packet) == REMIXAPI_ERROR_CODE_SUCCESS) {
+        if (channel.Send(g_remixInterface, "__vegetation.pushers_v1", packet) == REMIXAPI_ERROR_CODE_SUCCESS) {
             m_lastPusherPacket = packet;
             m_pusherPublishFailed = false;
             return;
