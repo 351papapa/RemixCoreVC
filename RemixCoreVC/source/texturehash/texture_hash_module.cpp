@@ -11,6 +11,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <cwchar>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
@@ -23,6 +24,13 @@ namespace {
 using namespace texturehash_detail;
 constexpr unsigned MaxJobs=2048, MaxDictionaryTextures=16384, QueriesPerTick=4;
 constexpr std::uint64_t RetryMs=100, HashTimeoutMs=10000, LoadTimeoutMs=30000;
+// VC 1.0 native D3D texture pool (CTexturePool). The reuse return hands an existing
+// managed D3D texture to a new raster; the paired Runtime must drop the old hash.
+constexpr unsigned NativeTexturePoolEntry=0x627840;
+constexpr unsigned NativeTexturePoolReuseReturn=0x62798d;
+std::uintptr_t nativeTexturePoolEpilog=0x627992;
+// Marker accepted by the paired Runtime's D3D9Texture2D::AddDirtyRect.
+constexpr RECT PoolOwnershipMarker{-548430928,-271247816,-548430928,-271247816};
 struct PoolView { TxdDef* objects=nullptr; tPoolObjectFlags* flags=nullptr; int size=0; };
 struct SlotView { RwTexDictionary* dictionary=nullptr; unsigned short refs=0; unsigned char generation=0; char name[21]{}; };
 struct TextureView {
@@ -246,8 +254,62 @@ RwTexture* __cdecl created(RwRaster* raster) {
 RwTexture* __cdecl added(RwTexDictionary* dictionary,RwTexture* texture) {
   auto* result=originalAdd(dictionary,texture);if(result)enqueueAutomatic(result);return result;
 }
+void __cdecl notifyTexturePoolReuse(IUnknown* nativeTexture) {
+  IDirect3DTexture9* texture=nullptr;
+  __try {
+    __try {
+      if(nativeTexture && SUCCEEDED(nativeTexture->QueryInterface(__uuidof(IDirect3DTexture9),
+          reinterpret_cast<void**>(&texture))) && texture)texture->AddDirtyRect(&PoolOwnershipMarker);
+    } __finally { if(texture)texture->Release(); }
+  } __except(EXCEPTION_EXECUTE_HANDLER) {
+    // Let the original pool acquisition finish if the transport is unavailable.
+  }
+}
+__declspec(naked) void texturePoolReuseReturn() {
+  __asm {
+    pushfd
+    pushad
+    push dword ptr [eax]
+    call notifyTexturePoolReuse
+    add esp, 4
+    popad
+    popfd
+    xor eax, eax
+    add esp, 30h
+    jmp dword ptr [nativeTexturePoolEpilog]
+  }
+}
+bool matchNativeTexturePool() {
+  // Exact VC 1.0 image. The common epilogue is reached only after a pooled object was
+  // returned; fresh creations take the adjacent path at 0x627997.
+  constexpr unsigned char entry[]={0x53,0x56,0x57,0x55,0x83,0xec,0x30,0x8b,0x44,0x24,0x44};
+  constexpr unsigned char returned[]={0x8b,0x44,0x24,0x54,0x83,0x38,0x00,0x74,0x0a,0x31,0xc0,
+    0x83,0xc4,0x30,0x5d,0x5f,0x5e,0x5b,0xc3};
+  __try {
+    return !std::memcmp(reinterpret_cast<const void*>(NativeTexturePoolEntry),entry,sizeof(entry)) &&
+      !std::memcmp(reinterpret_cast<const void*>(NativeTexturePoolReuseReturn-9),returned,sizeof(returned));
+  } __except(EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+void installTexturePoolOwnership() {
+  static bool installed=false;
+  if(installed || plugin::GetGameVersion()!=GAME_10EN || !matchNativeTexturePool())return;
+  FILETIME creation{},exit{},kernel{},user{};
+  if(!GetProcessTimes(GetCurrentProcess(),&creation,&exit,&kernel,&user))return;
+  wchar_t name[96]{};
+  if(std::swprintf(name,96,L"Local\\RemixVCTexturePoolV1_%lu_%08lx%08lx",
+      GetCurrentProcessId(),creation.dwHighDateTime,creation.dwLowDateTime)<0)return;
+  // Only patch when the paired Runtime has published the capability.
+  const HANDLE ready=OpenEventW(SYNCHRONIZE,FALSE,name);
+  if(!ready)return;
+  const bool supported=WaitForSingleObject(ready,0)==WAIT_OBJECT_0;
+  CloseHandle(ready);
+  if(!supported)return;
+  plugin::patch::RedirectJump(NativeTexturePoolReuseReturn,texturePoolReuseReturn);
+  installed=true;
+}
 void install() {
   std::lock_guard<std::recursive_mutex> guard(mutex);
+  installTexturePoolOwnership();
   if(installAttempted)return;installAttempted=true;
   if(plugin::GetGameVersion()!=GAME_10EN)return;
   supportedGame=true;
@@ -466,6 +528,7 @@ void resetResources() {
 } // namespace
 void registerEvents() {
   if(registered)return;registered=true;
+  plugin::Events::initRwEvent += []{installTexturePoolOwnership();};
   plugin::Events::initGameEvent += []{install();};
   plugin::Events::gameProcessEvent.after += []{tick();};
   plugin::Events::restartGameEvent.before += []{resetResources();};
