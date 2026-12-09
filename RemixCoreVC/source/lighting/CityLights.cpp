@@ -129,6 +129,17 @@ struct CityAddCorona {
     // existing default; explicit zero disables only this light's volumetrics.
     bool hasVolumetric = false;
     float volumetric = 0.f;
+    // Optional canonical-row comment tag: @spot=dx,dy,dz,coneDeg[,coneSoft[,focusExp]]
+    // emits a shaped sphere spotlight and bypasses near-corona dedup.
+    bool hasSpot = false;
+    float spotDirX = 0.f, spotDirY = 0.f, spotDirZ = -1.f;
+    float spotConeDeg = 15.f, spotConeSoft = 0.f, spotFocusExp = 0.f;
+    // Optional canonical-row comment tag: @clubspot=<model>,<effect>
+    // assigns the club-spotlight Remix handle namespace (0x5643434c42000000 | model<<8 | effect)
+    // so NUMOS finite additive beam rendering recognizes the fixture.
+    bool hasClubSpot = false;
+    uint16_t clubModel = 0;
+    uint8_t clubEffect = 0;
     char section[48] = { 0 };
     bool streetFixture = false;
 };
@@ -324,7 +335,8 @@ static float CityTimeAlpha(unsigned int nTime) {
 }
 
 // Blink patterns, ported from LamppostInfo::IsBlinkingNeeded.
-static bool CityBlink(int type, unsigned int ms) {
+// Mode 8 matches native club spotlight FLASH1 phase-staggered strobe.
+static bool CityBlink(int type, unsigned int ms, unsigned int phase = 0u) {
     switch (type) {
         case 1: return (ms % 1000) < 500;      // RANDOM_FLASHING
         case 2: return (ms % 2000) < 1000;     // T_1S_ON_1S_OFF
@@ -333,6 +345,7 @@ static bool CityBlink(int type, unsigned int ms) {
         case 5: return (ms % 8000) < 4000;     // T_4S_ON_4S_OFF
         case 6: return (ms % 10000) < 5000;    // T_5S_ON_5S_OFF
         case 7: return (ms % 10000) < 6000;    // T_6S_ON_4S_OFF
+        case 8: return ((ms + phase * 0x80u) & 0x200u) != 0; // CLUB_STROBE
         default: return true;
     }
 }
@@ -461,9 +474,96 @@ static bool CityParseVolumetricTag(const char* tag, float& result) {
     return true;
 }
 
+static bool CityParseDecimalToken(const char* value, double& out) {
+    const char* p = value;
+    if (*p == '+' || *p == '-') ++p;
+    bool digit = false;
+    while (*p >= '0' && *p <= '9') { digit = true; ++p; }
+    if (*p == '.') {
+        ++p;
+        while (*p >= '0' && *p <= '9') { digit = true; ++p; }
+    }
+    if (!digit) return false;
+    if (*p == 'e' || *p == 'E') {
+        ++p;
+        if (*p == '+' || *p == '-') ++p;
+        const char* exponent = p;
+        while (*p >= '0' && *p <= '9') ++p;
+        if (p == exponent) return false;
+    }
+    if (*p) return false;
+    char* end = nullptr;
+    errno = 0;
+    const double parsed = std::strtod(value, &end);
+    if (errno == ERANGE || end == value || *end || !std::isfinite(parsed)) return false;
+    out = parsed;
+    return true;
+}
+
+// Optional comment metadata: @spot=dx,dy,dz,coneDeg[,coneSoft[,focusExp]]
+// Emits a shaped sphere spotlight oriented along normalized (dx,dy,dz).
+static bool CityParseSpotTag(const char* tag, CityAddCorona& c) {
+    static const char prefix[] = "@spot=";
+    if (strncmp(tag, prefix, sizeof(prefix) - 1) != 0) return false;
+    const char* p = tag + sizeof(prefix) - 1;
+    double vals[6] = { 0.0 };
+    int count = 0;
+    while (count < 6) {
+        const char* comma = strchr(p, ',');
+        char buf[64];
+        size_t len = comma ? static_cast<size_t>(comma - p) : strlen(p);
+        if (len == 0 || len >= sizeof(buf)) return false;
+        memcpy(buf, p, len);
+        buf[len] = 0;
+        if (!CityParseDecimalToken(buf, vals[count])) return false;
+        ++count;
+        if (!comma) break;
+        p = comma + 1;
+    }
+    if (count < 4 || strchr(p, ',') != nullptr) return false;
+    const double dx = vals[0], dy = vals[1], dz = vals[2];
+    const double lenSq = dx * dx + dy * dy + dz * dz;
+    if (!std::isfinite(lenSq) || lenSq < 1e-6) return false;
+    const double coneDeg = vals[3];
+    if (coneDeg < 0.5 || coneDeg > 180.0) return false;
+    constexpr double kDegToRad = 0.017453292519943295;
+    double coneSoft = (count >= 5)
+        ? vals[4]
+        : (std::cos(coneDeg * 0.78 * kDegToRad) - std::cos(coneDeg * kDegToRad));
+    double focusExp = (count >= 6) ? vals[5] : 0.0;
+    if (coneSoft < 0.0 || coneSoft > 2.0 || focusExp < 0.0 || focusExp > 100.0) return false;
+    const double invLen = 1.0 / std::sqrt(lenSq);
+    c.spotDirX = static_cast<float>(dx * invLen);
+    c.spotDirY = static_cast<float>(dy * invLen);
+    c.spotDirZ = static_cast<float>(dz * invLen);
+    c.spotConeDeg = static_cast<float>(coneDeg);
+    c.spotConeSoft = static_cast<float>(coneSoft);
+    c.spotFocusExp = static_cast<float>(focusExp);
+    return true;
+}
+
+static bool CityParseClubSpotTag(const char* tag, uint16_t& modelOut, uint8_t& effectOut) {
+    static const char prefix[] = "@clubspot=";
+    if (strncmp(tag, prefix, sizeof(prefix) - 1) != 0) return false;
+    const char* p = tag + sizeof(prefix) - 1;
+    const char* comma = strchr(p, ',');
+    if (!comma || strchr(comma + 1, ',') != nullptr) return false;
+    char* end1 = nullptr;
+    char* end2 = nullptr;
+    const long m = std::strtol(p, &end1, 10);
+    const long e = std::strtol(comma + 1, &end2, 10);
+    if (end1 != comma || end2 == comma + 1 || *end2 != 0) return false;
+    if (m <= 0 || m > 65535 || e < 0 || e > 255) return false;
+    modelOut = static_cast<uint16_t>(m);
+    effectOut = static_cast<uint8_t>(e);
+    return true;
+}
+
 static float CityAdditionalVolumetric(const CityAddCorona& c, float inherited) {
-    const float requested = c.hasVolumetric ? c.volumetric : inherited;
-    return RemixLights_AreaVolumetricScale(c.areaId, CGame::currArea, requested);
+    // Honor an explicit per-row @volumetric=<scale> tag even in interiors;
+    // untagged rows keep area-aware default suppression.
+    if (c.hasVolumetric) return c.volumetric;
+    return RemixLights_AreaVolumetricScale(c.areaId, CGame::currArea, inherited);
 }
 
 static bool CityParseCanonicalRow(char* ln, CityAddCorona& c, bool usdGroup) {
@@ -475,8 +575,18 @@ static bool CityParseCanonicalRow(char* ln, CityAddCorona& c, bool usdGroup) {
     bool explicitCorona = false;
     c.hasVolumetric = false;
     c.volumetric = 0.f;
+    c.hasSpot = false;
+    c.spotDirX = 0.f; c.spotDirY = 0.f; c.spotDirZ = -1.f;
+    c.spotConeDeg = 15.f; c.spotConeSoft = 0.f; c.spotFocusExp = 0.f;
+    c.hasClubSpot = false;
+    c.clubModel = 0;
+    c.clubEffect = 0;
     unsigned volumetricTags = 0;
     bool validVolumetric = false;
+    unsigned spotTags = 0;
+    bool validSpot = false;
+    unsigned clubSpotTags = 0;
+    bool validClubSpot = false;
     if (char* comment = strchr(ln, '#')) {
         *comment = 0;
         // Explicit per-light provenance survives moving a row out of a generated block.
@@ -489,9 +599,19 @@ static bool CityParseCanonicalRow(char* ln, CityAddCorona& c, bool usdGroup) {
                 ++volumetricTags;
                 validVolumetric = CityParseVolumetricTag(tag, c.volumetric);
             }
+            if (strncmp(tag, "@spot=", 6) == 0) {
+                ++spotTags;
+                validSpot = CityParseSpotTag(tag, c);
+            }
+            if (strncmp(tag, "@clubspot=", 10) == 0) {
+                ++clubSpotTags;
+                validClubSpot = CityParseClubSpotTag(tag, c.clubModel, c.clubEffect);
+            }
         }
     }
     c.hasVolumetric = volumetricTags == 1 && validVolumetric;
+    c.hasSpot = spotTags == 1 && validSpot;
+    c.hasClubSpot = clubSpotTags == 1 && validClubSpot;
     char* tok[17];
     int n = 0;
     char* p = ln;
@@ -537,7 +657,7 @@ static bool CityParseCanonicalRow(char* ln, CityAddCorona& c, bool usdGroup) {
     const float intensity = (std::max)({c.r, c.g, c.b, uint8_t(1)}) / 255.f;
     const bool pointOnly = c.hasRad && c.rad > 0.f &&
         fabsf(c.rad - intensity * 10.f) < fabsf(c.rad - intensity * 40.f);
-    c.drawCorona = explicitCorona || (!fromUsd && !pointOnly);
+    c.drawCorona = explicitCorona || (!fromUsd && !pointOnly && !c.hasSpot);
     return true;
 }
 
@@ -1038,8 +1158,9 @@ static void CityBuildOricoorState() {
 
         bool hit = false;
         // 1) another world-anchored dat corona at the original position
+        // Never suppress explicitly authored @spot rows (e.g. club fixtures near ambient lights).
         for (size_t j = 0; j < g_cityAddCoronas.size(); j++) {
-            if (j == i || BridgeFiltersAdditional(j)) continue;
+            if (j == i || BridgeFiltersAdditional(j) || g_cityAddCoronas[j].hasSpot) continue;
             const CityAddCorona& d = g_cityAddCoronas[j];
             float dx = d.x - c.oriX, dy = d.y - c.oriY, dz = d.z - c.oriZ;
             if (dx * dx + dy * dy + dz * dz <= r2) {
@@ -1086,7 +1207,7 @@ static void CityBuildDiskGrid() {
     s_diskSentinelRows = 0;
     for (size_t i = 0; i < g_cityAddCoronas.size(); i++) {
         const CityAddCorona& c = g_cityAddCoronas[i];
-        if (c.hasOricoor) continue;                    // explicit takeover rows keep their own logic
+        if (c.hasOricoor || c.hasSpot) continue;       // explicit takeover / @spot rows keep their own logic
         if (!FindDiskPresetPublic(c.r, c.g, c.b)) continue;   // not a DiskLights sentinel colour
         int gx = (int)floorf(c.x / kDiskGridCell);
         int gy = (int)floorf(c.y / kDiskGridCell);
@@ -1287,7 +1408,7 @@ static void CitySubmitAdditional(const RwV3d& cam, float farClip, float timeAlph
         // is active: the original source at the marker position is already
         // suppressed, and the moved light is deliberately output at its new
         // position. Degraded (original-not-found) lines keep the dedup.
-        if (!relocated && !diskTakeover && dist < kCityDedupNearDist) {
+        if (!relocated && !diskTakeover && !c.hasSpot && dist < kCityDedupNearDist) {
             if (cityNearCorona(c.x, c.y, c.z)) continue;
             if (cityNearPoint(c.x, c.y, c.z)) continue;
         }
@@ -1315,7 +1436,8 @@ static void CitySubmitAdditional(const RwV3d& cam, float farClip, float timeAlph
         if (normAlpha <= 0.003f) continue;
 
         bool lit = true;
-        if (c.coronaShowMode && g_cityBlinking && !CityBlink(c.coronaShowMode, ms))
+        const unsigned int blinkPhase = c.hasClubSpot ? unsigned(c.clubEffect) : unsigned(i);
+        if (c.coronaShowMode && g_cityBlinking && !CityBlink(c.coronaShowMode, ms, blinkPhase))
             lit = false;
         float radScale = lit ? normAlpha : 0.0f;
 
@@ -1333,7 +1455,10 @@ static void CitySubmitAdditional(const RwV3d& cam, float farClip, float timeAlph
         // (channel/max)*rad). Absent: legacy intensity * [CityLights] scale.
         float lumScale = c.hasRad ? c.rad : intensity * kCityRadianceScale;
 
-        uint64_t hash = HashCityCorona((int)i);
+        constexpr uint64_t kClubSpotHashPrefix = 0x5643434c42000000ull;
+        uint64_t hash = c.hasClubSpot
+            ? (kClubSpotHashPrefix | (uint64_t(c.clubModel) << 8) | uint64_t(c.clubEffect))
+            : HashCityCorona((int)i);
         LightSourceScope sourceScope("2_REMIXLOD", "additional_dat_row",
             uint64_t(i), -1, c.sourceLine);
         const DiskPreset* dp = FindDiskPresetPublic(c.r, c.g, c.b);
@@ -1343,7 +1468,17 @@ static void CitySubmitAdditional(const RwV3d& cam, float farClip, float timeAlph
                 coronaboard::kSrcDatLamp, coronaboard::CityStarKind(rp != nullptr, dp != nullptr, c.streetFixture), hash,
                 dp ? coronaboard::StarDiskRadius(dp->xRadius, dp->yRadius) : sr);
         }
-        if (rp) {
+        if (c.hasSpot) {
+            const float vol = lit ? CityAdditionalVolumetric(c, g_cityVolumetric) : 0.f;
+            SubmitCitySpotSphere(hash, c.x, c.y, c.z,
+                normR * lumScale * radScale,
+                normG * lumScale * radScale,
+                normB * lumScale * radScale,
+                sr, c.spotDirX, c.spotDirY, c.spotDirZ,
+                c.spotConeDeg, c.spotConeSoft, c.spotFocusExp, vol);
+            s_cityEmitted++;
+        }
+        else if (rp) {
             float er, eg, eb;
             if (rp->emitR == 0 && rp->emitG == 0 && rp->emitB == 0) {
                 er = normR * intensity * rp->radScale * radScale;

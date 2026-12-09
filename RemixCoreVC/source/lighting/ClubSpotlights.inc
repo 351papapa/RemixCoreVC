@@ -209,6 +209,7 @@ void EndFrame() {
 
 void ResetClubSpotlights() {
     club_spotlights::LeaveArea();
+    ResetSpotSphereCache();
     if (club_spotlights::traceLog) {
         std::fclose(club_spotlights::traceLog);
         club_spotlights::traceLog = nullptr;

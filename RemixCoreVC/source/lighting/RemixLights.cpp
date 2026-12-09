@@ -804,6 +804,86 @@ void SubmitSearchlightDisk(uint64_t hash, float px, float py, float pz,
         DrawLightInstanceTracked(it->second.handle,hash);
 }
 
+// Shaped sphere spotlights authored via RemixLodLights.dat @spot=... tags.
+struct SpotSphereLight {
+    remixapi_LightHandle handle = nullptr;
+    int frameLastUsed = 0;
+    float px = 0.f, py = 0.f, pz = 0.f;
+    float cr = 0.f, cg = 0.f, cb = 0.f;
+    float radius = 0.f;
+    float dx = 0.f, dy = 0.f, dz = -1.f;
+    float coneDeg = 15.f, coneSoft = 0.f, focusExp = 0.f;
+    float volumetricScale = 0.f;
+};
+static std::unordered_map<uint64_t, SpotSphereLight> g_spotSphereCache;
+
+static void ResetSpotSphereCache() {
+    for (auto& entry : g_spotSphereCache) {
+        if (entry.second.handle && g_remixInitialized && g_remixInterface.DestroyLight)
+            g_remixInterface.DestroyLight(entry.second.handle);
+        g_cullLastVisibleFrame.erase(entry.first);
+        g_cullLastObservedFrame.erase(entry.first);
+        g_cullNearLatched.erase(entry.first);
+    }
+    g_spotSphereCache.clear();
+}
+
+static bool SpotSphereParamsChanged(const SpotSphereLight& s, float px, float py, float pz,
+    float cr, float cg, float cb, float sr,
+    float dirX, float dirY, float dirZ, float coneDeg, float coneSoft, float focusExp,
+    float volumetricScale)
+{
+    const float ddx = px - s.px, ddy = py - s.py, ddz = pz - s.pz;
+    if (ddx * ddx + ddy * ddy + ddz * ddz > 0.0025f) return true;
+    if (fabsf(cr - s.cr) > 0.05f || fabsf(cg - s.cg) > 0.05f || fabsf(cb - s.cb) > 0.05f) return true;
+    if (fabsf(sr - s.radius) > 0.005f) return true;
+    if (fabsf(dirX - s.dx) > 0.001f || fabsf(dirY - s.dy) > 0.001f || fabsf(dirZ - s.dz) > 0.001f) return true;
+    if (fabsf(coneDeg - s.coneDeg) > 0.05f || fabsf(coneSoft - s.coneSoft) > 0.001f || fabsf(focusExp - s.focusExp) > 0.01f) return true;
+    return fabsf(volumetricScale - s.volumetricScale) > 0.001f;
+}
+
+static remixapi_LightHandle SubmitSpotSphereDefinition(uint64_t hash, float px, float py, float pz,
+    float cr, float cg, float cb, float sr,
+    float dirX, float dirY, float dirZ, float coneDeg, float coneSoft, float focusExp,
+    float volumetricScale, remixapi_LightHandle existing = nullptr)
+{
+    remixapi_LightInfoSphereEXT se; memset(&se, 0, sizeof(se));
+    se.sType = REMIXAPI_STRUCT_TYPE_LIGHT_INFO_SPHERE_EXT;
+    se.position.x = px; se.position.y = py; se.position.z = pz;
+    se.radius = sr;
+    se.shaping_hasvalue = 1;
+    se.shaping_value.direction.x = dirX;
+    se.shaping_value.direction.y = dirY;
+    se.shaping_value.direction.z = dirZ;
+    se.shaping_value.coneAngleDegrees = coneDeg;
+    se.shaping_value.coneSoftness = coneSoft;
+    se.shaping_value.focusExponent = focusExp;
+    se.volumetricRadianceScale = volumetricScale;
+
+    remixapi_LightInfo li; memset(&li, 0, sizeof(li));
+    li.sType = REMIXAPI_STRUCT_TYPE_LIGHT_INFO;
+    li.pNext = &se;
+    li.hash = hash;
+    li.radiance.x = cr; li.radiance.y = cg; li.radiance.z = cb;
+    li.isDynamic = true;
+    li.ignoreViewModel = false;
+
+    if (existing && g_remixInterface.UpdateLightDefinition &&
+        CanUpdateSphere(cr, cg, cb, sr, volumetricScale)) {
+        const auto status = g_remixInterface.UpdateLightDefinition(existing, &li);
+        if (status == REMIXAPI_ERROR_CODE_SUCCESS) {
+            SourceLogApi(hash, "SPOT_SPHERE", px, py, pz, cr, cg, cb, sr, int(status), true);
+            return existing;
+        }
+    }
+
+    remixapi_LightHandle h = nullptr;
+    auto sourceResult = g_remixInterface.CreateLight(&li, &h);
+    SourceLogApi(hash, "SPOT_SPHERE", px, py, pz, cr, cg, cb, sr, int(sourceResult));
+    DisableRemixApiOnFailure(sourceResult);
+    return h;
+}
+
 // ============================================================
 // Public wrappers (used by CityLights.cpp)
 // ============================================================
@@ -812,6 +892,50 @@ void SubmitCityLight(uint64_t hash, float px, float py, float pz,
 {
     if (!g_remixInitialized) return;
     EmitLight(hash, px, py, pz, cr, cg, cb, sr, volumetricScale, moving);
+}
+
+void SubmitCitySpotSphere(uint64_t hash, float px, float py, float pz,
+    float cr, float cg, float cb, float sr,
+    float dirX, float dirY, float dirZ, float coneDeg, float coneSoft, float focusExp,
+    float volumetricScale)
+{
+    if (!g_remixInitialized) return;
+    if (!LightVisible(hash, px, py, pz, CityLightKind::Sphere, false)) return;
+    SourceLogRequest(hash, "SPOT_SPHERE", px, py, pz, cr, cg, cb, sr);
+
+    auto it = g_spotSphereCache.find(hash);
+    if (it != g_spotSphereCache.end()) {
+        auto& s = it->second;
+        s.frameLastUsed = g_frameCounter;
+        if (!s.handle || SpotSphereParamsChanged(s, px, py, pz, cr, cg, cb, sr,
+                dirX, dirY, dirZ, coneDeg, coneSoft, focusExp, volumetricScale)) {
+            s.handle = SubmitSpotSphereDefinition(hash, px, py, pz, cr, cg, cb, sr,
+                dirX, dirY, dirZ, coneDeg, coneSoft, focusExp, volumetricScale, s.handle);
+            s.px = px; s.py = py; s.pz = pz;
+            s.cr = cr; s.cg = cg; s.cb = cb;
+            s.radius = sr;
+            s.dx = dirX; s.dy = dirY; s.dz = dirZ;
+            s.coneDeg = coneDeg; s.coneSoft = coneSoft; s.focusExp = focusExp;
+            s.volumetricScale = volumetricScale;
+        }
+        if (s.handle)
+            DrawLightInstanceTracked(s.handle, hash);
+        return;
+    }
+
+    SpotSphereLight s;
+    s.handle = SubmitSpotSphereDefinition(hash, px, py, pz, cr, cg, cb, sr,
+        dirX, dirY, dirZ, coneDeg, coneSoft, focusExp, volumetricScale);
+    s.frameLastUsed = g_frameCounter;
+    s.px = px; s.py = py; s.pz = pz;
+    s.cr = cr; s.cg = cg; s.cb = cb;
+    s.radius = sr;
+    s.dx = dirX; s.dy = dirY; s.dz = dirZ;
+    s.coneDeg = coneDeg; s.coneSoft = coneSoft; s.focusExp = focusExp;
+    s.volumetricScale = volumetricScale;
+    g_spotSphereCache[hash] = s;
+    if (s.handle)
+        DrawLightInstanceTracked(s.handle, hash);
 }
 
 void SubmitTrafficSphere(bool& passHasSphereDraw, uint64_t hash, float px, float py, float pz,
@@ -1138,6 +1262,12 @@ void SubmitAll() {
             if (g_frameCounter - s.frameLastUsed <= instanceGraceFrames)
                 DrawLightInstanceTracked(s.handle,entry.first);
         }
+        for (auto& entry : g_spotSphereCache) {
+            SpotSphereLight& s = entry.second;
+            if (!s.handle || s.frameLastUsed >= g_frameCounter) continue;
+            if (g_frameCounter - s.frameLastUsed <= instanceGraceFrames)
+                DrawLightInstanceTracked(s.handle, entry.first);
+        }
     }
 
     LightTraceEndFrame();
@@ -1212,6 +1342,40 @@ void SubmitAll() {
         }
         else {
             ++sit;
+        }
+    }
+
+    // Shaped @spot sphere cache: evict cleanly when culled or after leaving area.
+    auto spit = g_spotSphereCache.begin();
+    while (spit != g_spotSphereCache.end()) {
+        int lastActivity = spit->second.frameLastUsed;
+        auto observed = g_cullLastObservedFrame.find(spit->first);
+        if (observed != g_cullLastObservedFrame.end() && observed->second > lastActivity)
+            lastActivity = observed->second;
+        int unusedFrames = g_frameCounter - lastActivity;
+        bool evict = unusedFrames > evictAfterFrames ||
+            (!g_lightCullingEnabled && unusedFrames > DIM_AFTER_FRAMES);
+        if (!evict && g_lightCullingEnabled) {
+            auto visible = g_cullLastVisibleFrame.find(spit->first);
+            const int cullRetainFrames = 8;
+            if (visible != g_cullLastVisibleFrame.end() &&
+                g_frameCounter - visible->second > cullRetainFrames) {
+                evict = true;
+            }
+        }
+        if (evict) {
+            if (spit->second.handle) {
+                LightTraceDestroy(spit->first, "spot-expired");
+                SourceLogLifecycle("CACHE_DESTROY", spit->first);
+                g_remixInterface.DestroyLight(spit->second.handle);
+            }
+            g_cullLastVisibleFrame.erase(spit->first);
+            g_cullLastObservedFrame.erase(spit->first);
+            g_cullNearLatched.erase(spit->first);
+            spit = g_spotSphereCache.erase(spit);
+        }
+        else {
+            ++spit;
         }
     }
 
