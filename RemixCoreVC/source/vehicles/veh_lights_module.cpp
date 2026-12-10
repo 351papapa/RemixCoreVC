@@ -75,6 +75,8 @@ void CoreReloadScreenDrops() { screenlens::Reload(); }
 #include "authored_fire_ring.h"
 #include "authored_explosion_cards.h"
 #include "tire_sparks.h"
+#include "bullet_tracers.h"
+#include "fire_hydrant.h"
 
 using namespace plugin;
 using namespace vehlight;
@@ -2159,6 +2161,8 @@ static CParticle* __cdecl HookedAddParticle(
     const uintptr_t particleCaller = reinterpret_cast<uintptr_t>(_ReturnAddress());
     if (posn && Explosion_IsVehParticleType(type) && Explosion_NearActive(*posn, 10.0f))
         return nullptr;   // 屏蔽原版爆炸火球/烟雾粒子
+    if (firehydrant::ShouldSuppressNative(type, particleCaller))
+        return nullptr;   // 屏蔽原版消防栓微粒及 2D CMBlur 假水花
 
     // Observe the source event before VC's native allocation/rate-limit gate.
     // GPU emission has its own distance and capacity limits; a full native pool
