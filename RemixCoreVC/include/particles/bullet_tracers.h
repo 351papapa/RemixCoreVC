@@ -109,21 +109,30 @@ inline void LoadConfig() {
 inline bool BuildAssets() {
     if (assetsReady) return true;
     if (assetsFailed || !vehremix::IsReady()) return false;
-    static const auto texPath = engineparticles::Path(L"VCRTXRemix\\Textures\\vc_bullet_tracer.dds");
-    if (texPath.empty() || GetFileAttributesW(texPath.c_str()) == INVALID_FILE_ATTRIBUTES) {
+    static const auto baseTexPath = engineparticles::Path(L"VCRTXRemix\\Textures\\vc_bullet_tracer.dds");
+    if (baseTexPath.empty() || GetFileAttributesW(baseTexPath.c_str()) == INVALID_FILE_ATTRIBUTES) {
         assetsFailed = true;
         engineparticles::Log("BulletTracers: missing VCRTXRemix\\Textures\\vc_bullet_tracer.dds; native traces retained.");
         return false;
     }
+    auto pickTex = [](const wchar_t* rel) -> std::wstring {
+        auto p = engineparticles::Path(rel);
+        if (!p.empty() && GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES) return p;
+        return baseTexPath;
+    };
+    static const auto hotTexPath = pickTex(L"VCRTXRemix\\Textures\\vc_bullet_tracer_hot.dds");
+    static const auto sniperTexPath = pickTex(L"VCRTXRemix\\Textures\\vc_bullet_tracer_sniper.dds");
 
-    // Per-class GTA V warm amber / incendiary / supersonic emissive palettes.
-    struct Palette { remixapi_Float3D color; float emissive; };
-    constexpr Palette palettes[kClassCount] = {
-        {{1.00f, 0.78f, 0.30f}, 24.0f}, // Light (pistol/SMG: warm gold-amber)
-        {{1.00f, 0.68f, 0.22f}, 26.0f}, // Shotgun (fiery orange-gold pellets)
-        {{1.00f, 0.75f, 0.25f}, 32.0f}, // Heavy (rifle/LMG/minigun amber)
-        {{1.00f, 0.44f, 0.12f}, 40.0f}, // Hot military tracer belt accent
-        {{1.00f, 0.92f, 0.58f}, 38.0f}, // Sniper (crisp hot white-gold)
+    // Per-class GTA V warm amber / fiery military red-orange / supersonic gold palettes.
+    // Note: RTX Remix AperturePBR uses RGB baked in emissiveTexture directly, so each
+    // class selects a color-graded DXT5 texture while emissiveColorConstant acts as fallback.
+    struct Palette { remixapi_Float3D color; float emissive; const std::wstring* tex; };
+    const Palette palettes[kClassCount] = {
+        {{1.00f, 0.52f, 0.08f}, 11.0f, &baseTexPath},   // Light (pistol/SMG: warm gold-amber)
+        {{1.00f, 0.32f, 0.04f}, 13.0f, &hotTexPath},    // Shotgun (fiery orange-red pellets)
+        {{1.00f, 0.46f, 0.06f}, 13.0f, &baseTexPath},   // Heavy (rifle/LMG/minigun amber)
+        {{1.00f, 0.20f, 0.02f}, 15.0f, &hotTexPath},    // Hot military tracer belt accent (red-orange)
+        {{1.00f, 0.74f, 0.22f}, 15.0f, &sniperTexPath}, // Sniper (crisp hot champagne-gold)
     };
 
     const auto& ini = particlecfg::settings();
@@ -134,6 +143,7 @@ inline bool BuildAssets() {
 
     for (unsigned c = 0; c < kClassCount; ++c) {
         if (!materials[c]) {
+            const wchar_t* classTex = palettes[c].tex->c_str();
             remixapi_MaterialInfoOpaqueEXT opaque{};
             opaque.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_INFO_OPAQUE_EXT;
             opaque.albedoConstant = {1.0f, 1.0f, 1.0f};
@@ -148,8 +158,8 @@ inline bool BuildAssets() {
             mat.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_INFO;
             mat.pNext = &opaque;
             mat.hash = 0x564342544D000000ULL + c;
-            mat.albedoTexture = texPath.c_str();
-            mat.emissiveTexture = texPath.c_str();
+            mat.albedoTexture = classTex;
+            mat.emissiveTexture = classTex;
             mat.emissiveColorConstant = hasCustomColor ? tintOverride : palettes[c].color;
             mat.emissiveIntensity = palettes[c].emissive * cfg.emissiveScale;
             mat.spriteSheetCol = 1;
