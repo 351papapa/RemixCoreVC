@@ -255,10 +255,13 @@ inline void Observe(const CVector* startPtr, const CVector* endPtr, int weaponTy
     }
 
     // Weapon-specific GTA V ballistic tracer profile.
+    // vc_bullet_tracer.dds has a crisp hot core occupying ~15% of quad width
+    // with a soft radial bloom halo across ~35%, so halfWidth sets the full
+    // billboard half-extent while the glowing core stays thin and razor-sharp.
     uint8_t cls = kClassLight;
-    float speed = 230.0f;
-    float streakLen = 3.2f;
-    float halfWidth = 0.018f;
+    float speed = 185.0f;
+    float streakLen = 3.8f;
+    float halfWidth = 0.048f;
     bool isRapid = false;
 
     switch (weaponType) {
@@ -266,15 +269,15 @@ inline void Observe(const CVector* startPtr, const CVector* endPtr, int weaponTy
     case WEAPONTYPE_SPAS12_SHOTGUN:
     case WEAPONTYPE_STUBBY_SHOTGUN:
         cls = kClassShotgun;
-        speed = 205.0f;
-        streakLen = 1.8f;
-        halfWidth = 0.015f;
+        speed = 165.0f;
+        streakLen = 2.2f;
+        halfWidth = 0.042f;
         break;
     case WEAPONTYPE_PYTHON:
         cls = kClassHeavy;
-        speed = 265.0f;
-        streakLen = 4.2f;
-        halfWidth = 0.024f;
+        speed = 215.0f;
+        streakLen = 4.8f;
+        halfWidth = 0.064f;
         break;
     case WEAPONTYPE_TEC9:
     case WEAPONTYPE_UZI:
@@ -282,34 +285,34 @@ inline void Observe(const CVector* startPtr, const CVector* endPtr, int weaponTy
     case WEAPONTYPE_MP5:
     case WEAPONTYPE_UZI_DRIVEBY:
         cls = kClassLight;
-        speed = 235.0f;
-        streakLen = 3.0f;
-        halfWidth = 0.017f;
+        speed = 195.0f;
+        streakLen = 3.6f;
+        halfWidth = 0.046f;
         isRapid = true;
         break;
     case WEAPONTYPE_M4:
     case WEAPONTYPE_RUGER:
         cls = kClassHeavy;
-        speed = 290.0f;
-        streakLen = 5.4f;
-        halfWidth = 0.023f;
+        speed = 235.0f;
+        streakLen = 6.0f;
+        halfWidth = 0.062f;
         isRapid = true;
         break;
     case WEAPONTYPE_M60:
     case WEAPONTYPE_MINIGUN:
     case WEAPONTYPE_HELICANNON:
         cls = (++heavyShotCounter % 3u == 0u) ? kClassHot : kClassHeavy;
-        speed = weaponType == WEAPONTYPE_M60 ? 295.0f : 325.0f;
-        streakLen = weaponType == WEAPONTYPE_M60 ? 6.0f : 7.0f;
-        halfWidth = weaponType == WEAPONTYPE_M60 ? 0.026f : 0.032f;
+        speed = weaponType == WEAPONTYPE_M60 ? 240.0f : 265.0f;
+        streakLen = weaponType == WEAPONTYPE_M60 ? 6.8f : 7.8f;
+        halfWidth = weaponType == WEAPONTYPE_M60 ? 0.070f : 0.085f;
         isRapid = true;
         break;
     case WEAPONTYPE_SNIPERRIFLE:
     case WEAPONTYPE_LASERSCOPE:
         cls = kClassSniper;
-        speed = 420.0f;
-        streakLen = 8.5f;
-        halfWidth = 0.022f;
+        speed = 350.0f;
+        streakLen = 9.5f;
+        halfWidth = 0.058f;
         break;
     default:
         break;
@@ -358,8 +361,10 @@ inline void __cdecl HookedAddTrace4(CVector* start, CVector* end, int weaponType
 }
 
 inline void __cdecl HookedAddTrace5(CVector* start, CVector* end, float radius, uint32_t lifeTime, uint8_t alpha) {
-    // Runs only when AddTrace4 passed VC's stationary first-person checks (or on direct calls).
+    // Runs only when AddTrace4 passed VC's whiz-by audio & stationary 1st-person checks (or on direct calls).
     Observe(start, end, tl_inAddTrace4 ? tl_weaponType : -1, tl_inAddTrace4 ? tl_shooter : nullptr);
+    // Suppress both vanilla CBulletTraces slots and VCLodLights' ReplaceSmokeTrailWithBulletTrail hook.
+    if (ShouldSuppressNative()) return;
     originalAddTrace5(start, end, radius, lifeTime, alpha);
 }
 
@@ -436,10 +441,10 @@ inline void Render() {
         right = right * (1.0f / rightLen);
         const CVector faceNormal = Cross3(right, t.dir);
 
-        // Gentle distance floor keeps far tracers legible at 1440p/4K without bloating nearby.
-        const float effectiveHalfWidth = (std::min)(t.halfWidth * 3.2f,
-            (std::max)(t.halfWidth, distToCam * 0.0011f)) * shrink;
-        if (effectiveHalfWidth < 0.002f) continue;
+        // Gentle distance floor keeps far tracers legible under DLSS/RR at 1440p/4K without bloating nearby.
+        const float effectiveHalfWidth = (std::min)(t.halfWidth * 3.5f,
+            (std::max)(t.halfWidth, distToCam * 0.0026f)) * shrink;
+        if (effectiveHalfWidth < 0.003f) continue;
 
         // Pick UV clip bucket based on how far the head has buried past the impact surface.
         unsigned bucket = 0;
@@ -477,36 +482,73 @@ inline void Install(HMODULE mh) {
     LoadConfig();
     if (!cfg.enabled || !mh) return;
 
-    // Retail VC 1.0 prologues verified against gta-vc.exe.
-    const unsigned char add4Prologue[]   = {0x53,0x56,0x55,0x83,0xec,0x18,0x8b,0x6c,0x24,0x28};
-    const unsigned char add5Prologue[]   = {0x53,0x56,0x55,0x31,0xed,0xd9,0xee,0xd9,0xee,0xd9};
-    const unsigned char renderPrologue[] = {0x53,0x56,0x57,0x55,0x81,0xec,0x18,0x01,0x00,0x00};
+    // Retail VC 1.0 signatures verified against gta-vc.exe.
+    // Accept either the unmodified retail prologue OR an existing 5-byte relative JMP (0xE9)
+    // installed by another ASI (e.g. VCLodLights' ReplaceSmokeTrailWithBulletTrail @ 0x573910)
+    // as long as the untouched retail interior bytes right after the 5-byte hook site match.
+    const unsigned char add4Head[]   = {0x53,0x56,0x55,0x83,0xec,0x18};
+    const unsigned char add4Body[]   = {0x8b,0x6c,0x24,0x28,0x8b,0x74,0x24,0x34,0x8b,0x5c,0x24,0x2c};
+    const unsigned char add5Head[]   = {0x53,0x56,0x55,0x31,0xed};
+    const unsigned char add5Body[]   = {0xd9,0xee,0xd9,0xee,0xd9,0xee,0xd9,0xee,0xd9,0xee};
+    const unsigned char renderHead[] = {0x53,0x56,0x57,0x55,0x81,0xec,0x18,0x01,0x00,0x00};
+    const unsigned char renderBody[] = {0x31,0xed,0xc7,0x44,0x24,0x04,0x98,0x46,0x7e,0x00};
 
-    if (memcmp((void*)0x573D40, add4Prologue, sizeof(add4Prologue)) != 0 ||
-        memcmp((void*)0x573910, add5Prologue, sizeof(add5Prologue)) != 0 ||
-        memcmp((void*)0x5729F0, renderPrologue, sizeof(renderPrologue)) != 0) {
-        engineparticles::Log("BulletTracers: unsupported VC binary signature; native traces retained.");
+    const auto matchEntryOrJmp = [](uintptr_t addr, const unsigned char* head, size_t headLen,
+                                    size_t bodyOff, const unsigned char* body, size_t bodyLen) -> bool {
+        const auto* p = reinterpret_cast<const unsigned char*>(addr);
+        const bool entryOk = (memcmp(p, head, headLen) == 0) || (p[0] == 0xE9);
+        return entryOk && (memcmp(p + bodyOff, body, bodyLen) == 0);
+    };
+
+    const bool okAdd4   = matchEntryOrJmp(0x573D40, add4Head, sizeof(add4Head), 6, add4Body, sizeof(add4Body));
+    const bool okAdd5   = matchEntryOrJmp(0x573910, add5Head, sizeof(add5Head), 5, add5Body, sizeof(add5Body));
+    const bool okRender = matchEntryOrJmp(0x5729F0, renderHead, sizeof(renderHead), 10, renderBody, sizeof(renderBody));
+
+    if (!okAdd4 || !okAdd5 || !okRender) {
+        const auto* p4 = reinterpret_cast<const unsigned char*>(0x573D40);
+        const auto* p5 = reinterpret_cast<const unsigned char*>(0x573910);
+        const auto* pr = reinterpret_cast<const unsigned char*>(0x5729F0);
+        char msg[256];
+        snprintf(msg, sizeof(msg),
+            "BulletTracers: unsupported VC binary signature (ok=%d/%d/%d add4=%02X%02X%02X%02X%02X add5=%02X%02X%02X%02X%02X ren=%02X%02X%02X%02X%02X); native traces retained.",
+            int(okAdd4), int(okAdd5), int(okRender),
+            p4[0], p4[1], p4[2], p4[3], p4[4],
+            p5[0], p5[1], p5[2], p5[3], p5[4],
+            pr[0], pr[1], pr[2], pr[3], pr[4]);
+        engineparticles::Log(msg);
         return;
     }
+
+    const bool add5PreHooked = (*reinterpret_cast<const unsigned char*>(0x573910) == 0xE9);
 
     auto create = reinterpret_cast<int(WINAPI*)(void*, void*, void**)>(GetProcAddress(mh, "MH_CreateHook"));
     auto enable = reinterpret_cast<int(WINAPI*)(void*)>(GetProcAddress(mh, "MH_EnableHook"));
     if (!create || !enable) return;
 
-    if (create((void*)0x573D40, (void*)&HookedAddTrace4, (void**)&originalAddTrace4) != 0 ||
-        create((void*)0x573910, (void*)&HookedAddTrace5, (void**)&originalAddTrace5) != 0 ||
-        create((void*)0x5729F0, (void*)&HookedRender, (void**)&originalRender) != 0) {
-        engineparticles::Log("BulletTracers: MinHook create failed; native traces retained.");
+    const int c4 = create((void*)0x573D40, (void*)&HookedAddTrace4, (void**)&originalAddTrace4);
+    const int c5 = create((void*)0x573910, (void*)&HookedAddTrace5, (void**)&originalAddTrace5);
+    const int cr = create((void*)0x5729F0, (void*)&HookedRender, (void**)&originalRender);
+    if (c4 != 0 || c5 != 0 || cr != 0) {
+        char msg[160];
+        snprintf(msg, sizeof(msg), "BulletTracers: MinHook create failed (status=%d/%d/%d); native traces retained.", c4, c5, cr);
+        engineparticles::Log(msg);
         return;
     }
 
-    if (enable((void*)0x573D40) != 0 || enable((void*)0x573910) != 0 || enable((void*)0x5729F0) != 0) {
-        engineparticles::Log("BulletTracers: MinHook enable failed; native traces retained.");
+    const int e4 = enable((void*)0x573D40);
+    const int e5 = enable((void*)0x573910);
+    const int er = enable((void*)0x5729F0);
+    if (e4 != 0 || e5 != 0 || er != 0) {
+        char msg[160];
+        snprintf(msg, sizeof(msg), "BulletTracers: MinHook enable failed (status=%d/%d/%d); native traces retained.", e4, e5, er);
+        engineparticles::Log(msg);
         return;
     }
 
     installed = true;
-    engineparticles::Log("BulletTracers: hooks installed at CBulletTraces::AddTrace(0x573D40/0x573910) & Render(0x5729F0).");
+    engineparticles::Log(add5PreHooked
+        ? "BulletTracers: hooks installed at CBulletTraces::AddTrace(0x573D40/0x573910 [chained over existing JMP]) & Render(0x5729F0)."
+        : "BulletTracers: hooks installed at CBulletTraces::AddTrace(0x573D40/0x573910) & Render(0x5729F0).");
 }
 
 } // namespace bullettracers
