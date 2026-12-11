@@ -77,6 +77,7 @@ void CoreReloadScreenDrops() { screenlens::Reload(); }
 #include "tire_sparks.h"
 #include "bullet_tracers.h"
 #include "fire_hydrant.h"
+#include "crosshair_aim_fix.h"
 
 using namespace plugin;
 using namespace vehlight;
@@ -2375,6 +2376,7 @@ public:
             // Corona type filtering is dispatched by RTXLights
             // ★ 安装爆炸特效替换 hook（首帧或重试）
             InstallExplosionHooks();
+            crosshairaim::Install();
             screenlens::Poll();
             if (engineparticles::LoadEnabled()) {
                 // Require the existing real trampoline before suppressing native
