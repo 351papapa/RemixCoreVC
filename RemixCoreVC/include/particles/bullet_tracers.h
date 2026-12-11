@@ -119,11 +119,11 @@ inline bool BuildAssets() {
     // Per-class GTA V warm amber / incendiary / supersonic emissive palettes.
     struct Palette { remixapi_Float3D color; float emissive; };
     constexpr Palette palettes[kClassCount] = {
-        {{1.00f, 0.78f, 0.30f}, 14.0f}, // Light (pistol/SMG: warm gold-amber)
-        {{1.00f, 0.68f, 0.22f}, 16.0f}, // Shotgun (fiery orange-gold pellets)
-        {{1.00f, 0.75f, 0.25f}, 20.0f}, // Heavy (rifle/LMG/minigun amber)
-        {{1.00f, 0.46f, 0.14f}, 24.0f}, // Hot military tracer belt accent
-        {{1.00f, 0.90f, 0.56f}, 24.0f}, // Sniper (crisp hot white-gold)
+        {{1.00f, 0.78f, 0.30f}, 24.0f}, // Light (pistol/SMG: warm gold-amber)
+        {{1.00f, 0.68f, 0.22f}, 26.0f}, // Shotgun (fiery orange-gold pellets)
+        {{1.00f, 0.75f, 0.25f}, 32.0f}, // Heavy (rifle/LMG/minigun amber)
+        {{1.00f, 0.44f, 0.12f}, 40.0f}, // Hot military tracer belt accent
+        {{1.00f, 0.92f, 0.58f}, 38.0f}, // Sniper (crisp hot white-gold)
     };
 
     const auto& ini = particlecfg::settings();
@@ -259,9 +259,9 @@ inline void Observe(const CVector* startPtr, const CVector* endPtr, int weaponTy
     // with a soft radial bloom halo across ~35%, so halfWidth sets the full
     // billboard half-extent while the glowing core stays thin and razor-sharp.
     uint8_t cls = kClassLight;
-    float speed = 185.0f;
-    float streakLen = 3.8f;
-    float halfWidth = 0.048f;
+    float speed = 165.0f;
+    float streakLen = 4.2f;
+    float halfWidth = 0.056f;
     bool isRapid = false;
 
     switch (weaponType) {
@@ -269,15 +269,15 @@ inline void Observe(const CVector* startPtr, const CVector* endPtr, int weaponTy
     case WEAPONTYPE_SPAS12_SHOTGUN:
     case WEAPONTYPE_STUBBY_SHOTGUN:
         cls = kClassShotgun;
-        speed = 165.0f;
-        streakLen = 2.2f;
-        halfWidth = 0.042f;
+        speed = 150.0f;
+        streakLen = 2.6f;
+        halfWidth = 0.048f;
         break;
     case WEAPONTYPE_PYTHON:
         cls = kClassHeavy;
-        speed = 215.0f;
-        streakLen = 4.8f;
-        halfWidth = 0.064f;
+        speed = 195.0f;
+        streakLen = 5.2f;
+        halfWidth = 0.072f;
         break;
     case WEAPONTYPE_TEC9:
     case WEAPONTYPE_UZI:
@@ -285,34 +285,34 @@ inline void Observe(const CVector* startPtr, const CVector* endPtr, int weaponTy
     case WEAPONTYPE_MP5:
     case WEAPONTYPE_UZI_DRIVEBY:
         cls = kClassLight;
-        speed = 195.0f;
-        streakLen = 3.6f;
-        halfWidth = 0.046f;
+        speed = 175.0f;
+        streakLen = 4.0f;
+        halfWidth = 0.054f;
         isRapid = true;
         break;
     case WEAPONTYPE_M4:
     case WEAPONTYPE_RUGER:
         cls = kClassHeavy;
-        speed = 235.0f;
-        streakLen = 6.0f;
-        halfWidth = 0.062f;
+        speed = 210.0f;
+        streakLen = 6.5f;
+        halfWidth = 0.072f;
         isRapid = true;
         break;
     case WEAPONTYPE_M60:
     case WEAPONTYPE_MINIGUN:
     case WEAPONTYPE_HELICANNON:
         cls = (++heavyShotCounter % 3u == 0u) ? kClassHot : kClassHeavy;
-        speed = weaponType == WEAPONTYPE_M60 ? 240.0f : 265.0f;
-        streakLen = weaponType == WEAPONTYPE_M60 ? 6.8f : 7.8f;
-        halfWidth = weaponType == WEAPONTYPE_M60 ? 0.070f : 0.085f;
+        speed = weaponType == WEAPONTYPE_M60 ? 215.0f : 235.0f;
+        streakLen = weaponType == WEAPONTYPE_M60 ? 7.2f : 8.2f;
+        halfWidth = weaponType == WEAPONTYPE_M60 ? 0.080f : 0.095f;
         isRapid = true;
         break;
     case WEAPONTYPE_SNIPERRIFLE:
     case WEAPONTYPE_LASERSCOPE:
         cls = kClassSniper;
-        speed = 350.0f;
-        streakLen = 9.5f;
-        halfWidth = 0.058f;
+        speed = 320.0f;
+        streakLen = 10.0f;
+        halfWidth = 0.068f;
         break;
     default:
         break;
@@ -427,24 +427,29 @@ inline void Render() {
         if (!std::isfinite(distToCam) || distToCam < 0.15f) continue;
         const CVector viewDir = toCam * (1.0f / distToCam);
 
-        // GTA V directional alignment + collinear shrink guard (ptxdraw.cpp:2044-2069).
-        const float absDot = std::abs(Dot3(t.dir, viewDir));
-        if (absDot > 0.999f) continue;
-        float shrink = 1.0f;
-        if (absDot > 0.975f) {
-            shrink = (0.999f - absDot) / (0.999f - 0.975f);
-        }
-
+        // Camera-facing axis-aligned billboard along t.dir.
+        // Do NOT cull or shrink near-axis player shots: third-person / ClassicAxis
+        // aiming fires within 1-4 deg of the camera ray (absDot ~ 0.998-0.9998).
         CVector right = Cross3(t.dir, viewDir);
-        const float rightLen = right.Magnitude();
-        if (!std::isfinite(rightLen) || rightLen < 1e-5f) continue;
+        float rightLen = right.Magnitude();
+        if (!std::isfinite(rightLen) || rightLen < 1e-4f) {
+            // Exact camera-collinear fallback: project camera right orthogonal to t.dir.
+            const CVector camRight(camLtm.right.x, camLtm.right.y, camLtm.right.z);
+            right = camRight - t.dir * Dot3(camRight, t.dir);
+            rightLen = right.Magnitude();
+            if (!std::isfinite(rightLen) || rightLen < 1e-4f) {
+                const CVector camUp(camLtm.up.x, camLtm.up.y, camLtm.up.z);
+                right = camUp - t.dir * Dot3(camUp, t.dir);
+                rightLen = right.Magnitude();
+                if (!std::isfinite(rightLen) || rightLen < 1e-4f) continue;
+            }
+        }
         right = right * (1.0f / rightLen);
         const CVector faceNormal = Cross3(right, t.dir);
 
         // Gentle distance floor keeps far tracers legible under DLSS/RR at 1440p/4K without bloating nearby.
         const float effectiveHalfWidth = (std::min)(t.halfWidth * 3.5f,
-            (std::max)(t.halfWidth, distToCam * 0.0026f)) * shrink;
-        if (effectiveHalfWidth < 0.003f) continue;
+            (std::max)(t.halfWidth, distToCam * 0.0028f));
 
         // Pick UV clip bucket based on how far the head has buried past the impact surface.
         unsigned bucket = 0;
@@ -458,8 +463,7 @@ inline void Render() {
         inst.sType = REMIXAPI_STRUCT_TYPE_INSTANCE_INFO;
         inst.mesh = meshes[cls][bucket];
         inst.doubleSided = true;
-        inst.categoryFlags = REMIXAPI_INSTANCE_CATEGORY_BIT_PARTICLE |
-            REMIXAPI_INSTANCE_CATEGORY_BIT_IGNORE_MOTION_BLUR |
+        inst.categoryFlags = REMIXAPI_INSTANCE_CATEGORY_BIT_IGNORE_MOTION_BLUR |
             REMIXAPI_INSTANCE_CATEGORY_BIT_IGNORE_ANTI_CULLING;
 
         const CVector col0 = right * effectiveHalfWidth;
