@@ -2203,6 +2203,20 @@ static void __cdecl HookedRegCoronaType(unsigned int id, unsigned char r, unsign
         return;
     }
 
+    // CMovingThings::Update registers a huge 35m lighthouse glare corona (id=0x2B,
+    // offset ~10m toward the camera at Z~61.9m) whenever od_lightbeam sweeps near
+    // the camera. Under RTX Remix that becomes a 10.5m-radius sphere light that
+    // blows out the lighthouse tower and beach pure white; the rotating volumetric
+    // beam is already provided by LighthouseBeam.inc.
+    if (IsOriginalNativeLightCall(reinterpret_cast<uintptr_t>(_ReturnAddress()), 0x54EEDC, 0x5427A0)) {
+        static bool lighthouseCoronaLogged = false;
+        if (!lighthouseCoronaLogged) {
+            Fire_Log("RTXLights suppressed native lighthouse glare corona (id=0x2B)");
+            lighthouseCoronaLogged = true;
+        }
+        return;
+    }
+
     if (!VehLights_FilterCoronaType(id, r, g, b, a, p, rd, fc, ct, fl, rf, a11, a12, na, a14, a15))
         return;
     // 类型版：ct 是 gpCoronaTexture 的下标，反查贴图名后再判断。
