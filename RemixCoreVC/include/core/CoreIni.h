@@ -8,6 +8,8 @@
 #include <filesystem>
 #include <string>
 
+#include "GameRootPath.h"
+
 namespace coreini {
 
 struct Location {
@@ -39,18 +41,25 @@ inline constexpr Source sources[] = {
     {L"PluginLogging.ini", L"PluginLogging"},
 };
 
-// Logical module names share one physical file. The source path anchors the
-// game directory for isolated installations and configuration tools.
+// Logical module names share one physical file. Absolute paths keep their own
+// directory (for isolated installations and tests); relative paths anchor to
+// the game executable root so RemixCoreVC works from game root or modloader\.
 inline Location resolve(const std::filesystem::path& legacy, const std::wstring& section) {
-    const auto filename = legacy.filename().wstring();
+    std::filesystem::path anchored = legacy;
+    if (!anchored.empty() && !anchored.is_absolute()) {
+        const auto& root = gameroot::dirW();
+        if (!root.empty())
+            anchored = std::filesystem::path(root) / anchored.lexically_normal();
+    }
+    const auto filename = anchored.filename().wstring();
     for (const auto& source : sources) {
         if (_wcsicmp(filename.c_str(), source.name) != 0) continue;
-        auto directory = legacy.parent_path();
+        auto directory = anchored.parent_path();
         if (_wcsicmp(directory.filename().c_str(), L"VCRTXRemix") != 0)
             directory /= L"VCRTXRemix";
         return {directory / L"RemixCore.ini", std::wstring(source.prefix) + L"." + section, true};
     }
-    return {legacy, section, false};
+    return {anchored, section, false};
 }
 
 // The legacy Win32-A readers use ASCII section identifiers. Continue passing
@@ -74,7 +83,7 @@ inline DWORD readStringA(LPCSTR section, LPCSTR key, LPCSTR fallback, LPSTR out,
             return static_cast<DWORD>(length);
         }
     }
-    if (!item.unified) return GetPrivateProfileStringA(section, key, fallback, out, size, path);
+    if (!item.unified) return GetPrivateProfileStringA(section, key, fallback, out, size, item.path.string().c_str());
     const auto name = asciiSection(item.section);
     return GetPrivateProfileStringA(section ? name.c_str() : nullptr, key, fallback, out, size, item.path.string().c_str());
 }
@@ -100,7 +109,7 @@ inline UINT readIntA(LPCSTR section, LPCSTR key, INT fallback, LPCSTR path) {
         std::string value;
         if (read(item, key, value)) return static_cast<UINT>(std::strtol(value.c_str(), nullptr, 10));
     }
-    if (!item.unified) return GetPrivateProfileIntA(section, key, fallback, path);
+    if (!item.unified) return GetPrivateProfileIntA(section, key, fallback, item.path.string().c_str());
     const auto name = asciiSection(item.section);
     return GetPrivateProfileIntA(name.c_str(), key, fallback, item.path.string().c_str());
 }

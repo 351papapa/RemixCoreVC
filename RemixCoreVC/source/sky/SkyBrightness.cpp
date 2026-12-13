@@ -118,23 +118,8 @@ static float SB_ReadFloat(const char* section, const char* key, float def, const
 // INI Load
 // ============================================================
 static void SB_LoadINI() {
-    // Locate own module directory — mirrors LoadSunMoonINI pattern exactly.
     char dllPath[MAX_PATH] = { 0 };
-    HMODULE hMod = nullptr;
-    GetModuleHandleExA(
-        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-        (LPCSTR)&SB_LoadINI,
-        &hMod);
-    if (hMod)
-        GetModuleFileNameA(hMod, dllPath, MAX_PATH);
-    else
-        OutputDebugStringA("[SkyBrightness] WARNING: Could not locate own module; using defaults.");
-
-    char* lastSlash = strrchr(dllPath, '\\');
-    if (lastSlash)
-        *(lastSlash + 1) = '\0';
-    else
-        dllPath[0] = '\0';
+    gameroot::copyDirA(dllPath, sizeof(dllPath));
 
     char iniPath[MAX_PATH];
     _snprintf_s(iniPath, sizeof(iniPath), _TRUNCATE, "%sVCRTXRemix\\SkyBrightness.ini", dllPath);

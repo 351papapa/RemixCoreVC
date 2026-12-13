@@ -1,3 +1,4 @@
+#include "GameRootPath.h"
 #include "Utils.h"
 #include <cstdio>
 #include <cstring>
@@ -190,10 +191,11 @@ void LoadDatFile() {
             "data\\RemixLodLights.dat", "scripts\\RemixLodLights.dat", nullptr
         };
         for (int i = 0; fallbacks[i] && !f; i++) {
-            f = fopen(fallbacks[i], "r");
+            const std::string resolved = gameroot::resolveA(fallbacks[i]);
+            f = fopen(resolved.c_str(), "r");
             if (f) {
-                char buf[256];
-                sprintf(buf, "[RemixLights] Loaded dat (fallback): %s", fallbacks[i]);
+                char buf[384];
+                _snprintf_s(buf, sizeof(buf), _TRUNCATE, "[RemixLights] Loaded dat (fallback): %s", resolved.c_str());
                 OutputDebugStringA(buf);
             }
         }

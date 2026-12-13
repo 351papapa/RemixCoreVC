@@ -61,13 +61,23 @@ extern float kCityNearFadeReappearDist; // NoDistance=0 lamps stay hidden until 
 // ============================================================
 // Heli searchlight (from CHeli searchlight state, no plugin dependency)
 // ============================================================
-extern bool  g_heliSearchlightDisk;   // Master switch: RTX disk-light searchlight
-extern float kSearchlightDiskSize;     // Disk x/y radius at the heli head (m)
-extern float kSearchlightConeDeg;      // Beam cone angle (degrees)
+extern bool  g_heliSearchlightDisk;   // Master switch: RTX helicopter searchlight
+extern bool  g_heliSearchlightGobo;   // Use shaped sphere light with Gobo projection (0x4C474207)
+extern float kSearchlightDiskSize;     // Emitter radius at the heli head (m)
+extern float kSearchlightConeDeg;      // Beam half-cone angle (degrees)
 extern float kSearchlightRadiance;     // Radiance scale (white light)
 extern float kSearchlightVolumetric;   // Volumetric radiance scale
 extern float kSearchlightHeadForward;  // Beam origin along the heli forward axis (m)
 extern float kSearchlightHeadBelow;    // Beam origin below the heli (m)
+
+// ============================================================
+// Aiming spotlight (1st-person Ruger/M4/M60/Heli + ClassicAxis on-foot RMB aiming, night/rain/fog only)
+// ============================================================
+extern bool  g_aimSpotlightEnabled;    // Master switch (menu toggle)
+extern float kAimSpotlightConeDeg;     // Beam half-cone angle (degrees)
+extern float kAimSpotlightRadiance;    // On-foot / boat radiance scale
+extern float kAimSpotlightHeliRadiance;// Heli gunner (Phnom Penh '86) radiance scale
+extern float kAimSpotlightVolumetric;  // Volumetric radiance scale
 
 // ============================================================
 // Preload LOD models (ported from Project2DFX SA LodLights)
@@ -76,8 +86,10 @@ extern bool  g_preloadLODs;            // Request + keep every LOD model in memo
 
 // ============================================================
 // Fixed far clip (overrides the weather-dependent game far clip)
+// and minimum LOD distance scale (replaces CLEO ULTRA DRAW DISTANCE.cs)
 // ============================================================
 extern float g_fixedFarClip;           // 0 = disabled (keep game behaviour)
+extern float g_lodDistScale;           // 0 = disabled (minimum CRenderer::ms_lodDistScale, default 150.0)
 
 // ============================================================
 // Volumetric Radiance Scale (loaded from [Volumetric] INI section)

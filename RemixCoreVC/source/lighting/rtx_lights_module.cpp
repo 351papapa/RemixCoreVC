@@ -115,6 +115,16 @@ static void __cdecl HookedDoPickUpEffects(CEntity* entity) {
     fpDoPickUpEffects(entity); // Preserve the entire native update and registration.
 }
 
+// Keep CRenderer::ms_lodDistScale (0x690220) at or above g_lodDistScale without
+// touching CStreaming::ms_memoryAvailable (replaces CLEO ULTRA DRAW DISTANCE.cs).
+static inline void EnforceLodDistScale() {
+    if (g_lodDistScale > 0.f && plugin::GetGameVersion() == GAME_10EN) {
+        auto* const lodDistScale = reinterpret_cast<float*>(0x690220);
+        if (*lodDistScale < g_lodDistScale)
+            *lodDistScale = g_lodDistScale;
+    }
+}
+
 // CTimeCycle::Update — 游戏每帧按天气重算 far clip，hook 它以便立即覆盖为固定值
 typedef void(__cdecl* CTimeCycleUpdate_t)();
 static CTimeCycleUpdate_t fpTimeCycleUpdate = nullptr;
@@ -122,10 +132,12 @@ static void __cdecl HookedTimeCycleUpdate() {
     fpTimeCycleUpdate();
     if (g_fixedFarClip > 0.f)
         *(float*)0x9B6A6C = g_fixedFarClip;
+    EnforceLodDistScale();
     static int s_fc = 0;
     if (s_fc++ < 3) {
-        char dbg[96];
-        sprintf(dbg, "farclip: fixed=%.0f current=%.0f", g_fixedFarClip, *(float*)0x9B6A6C);
+        char dbg[128];
+        sprintf(dbg, "farclip: fixed=%.0f current=%.0f lodDistScale=%.1f",
+            g_fixedFarClip, *(float*)0x9B6A6C, *(float*)0x690220);
         OutputDebugStringA(dbg);
     }
 }
@@ -246,7 +258,7 @@ static bool CP_LoadTex()
     if (gCPTexFailed) return false;
     const char* paths[] = { "VCRTXRemix\\Textures\\corona_rtx.txd", "models\\corona_rtx.txd", "MODELS\\corona_rtx.txd", "corona_rtx.txd" };
     RwStream* s = nullptr;
-    for (const char* pth : paths) { s = RwStreamOpen(rwSTREAMFILENAME, rwSTREAMREAD, pth); if (s) break; }
+    for (const char* pth : paths) { const auto full = gameroot::resolveA(pth); s = RwStreamOpen(rwSTREAMFILENAME, rwSTREAMREAD, full.c_str()); if (s) break; }
     if (!s) { gCPTexFailed = true; OutputDebugStringA("[CP] txd open FAILED"); return false; }
     RwTexDictionary* txd = nullptr;
     if (RwStreamFindChunk(s, rwID_TEXDICTIONARY, nullptr, nullptr))
@@ -272,8 +284,9 @@ static bool gCPPickupStarAttempted = false;
 static RwRaster* CP_PickupStarRaster() {
     if (!gCPPickupStarAttempted) {
         gCPPickupStarAttempted = true;
+        const auto starPath = gameroot::resolveA("VCRTXRemix\\Textures\\rtx_pickup_star.txd");
         RwStream* stream = RwStreamOpen(rwSTREAMFILENAME, rwSTREAMREAD,
-            "VCRTXRemix\\Textures\\rtx_pickup_star.txd");
+            starPath.c_str());
         if (stream) {
             if (RwStreamFindChunk(stream, rwID_TEXDICTIONARY, nullptr, nullptr))
                 gCPPickupStarDictionary = RwTexDictionaryStreamRead(stream);
@@ -695,8 +708,9 @@ enum { FIRE_EFFECT_PARTICLE = 1, FIRE_POBJECT_SMALL = 3, FIRE_POBJECT_BIG = 4 };
 
 // 用 WIC 解码 PNG → RwRaster → RwTexture（与 VehLightsRemixPlus 的 Flame_LoadPngTexture 相同）
 static RwTexture* Rtx_LoadPngTexture(const char* path) {
+    const std::string resolved = gameroot::resolveA(path);
     WCHAR wpath[MAX_PATH];
-    if (MultiByteToWideChar(CP_ACP, 0, path, -1, wpath, MAX_PATH) == 0)
+    if (MultiByteToWideChar(CP_ACP, 0, resolved.c_str(), -1, wpath, MAX_PATH) == 0)
         return nullptr;
 
     HRESULT hrCo = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
@@ -780,7 +794,7 @@ static bool Fire_LoadTex()
     if (!gFlameTex) {
         const char* paths[] = { "models\\particle.txd", "MODELS\\particle.txd", "particle.txd" };
         RwStream* s = nullptr;
-        for (const char* p : paths) { s = RwStreamOpen(rwSTREAMFILENAME, rwSTREAMREAD, p); if (s) break; }
+        for (const char* p : paths) { const auto full = gameroot::resolveA(p); s = RwStreamOpen(rwSTREAMFILENAME, rwSTREAMREAD, full.c_str()); if (s) break; }
         if (s) {
             RwTexDictionary* txd = nullptr;
             if (RwStreamFindChunk(s, rwID_TEXDICTIONARY, nullptr, nullptr))
@@ -831,11 +845,8 @@ static void Fire_Collect()
                 // 固定 z：实体火 = spawn 位置 - 1（脚部，任何移动状态不变）；
                 // 位置火（地面火）已在 posGround，不减
                 s_fixedZ[i] = (target == nullptr) ? pos[2] : pos[2] - 1.0f;
-                // 只有"位置火"（无实体目标，燃烧弹地面火/脚本地面火）才出现爆炸圈
-                if (target == nullptr) {
-                    FireRing r = { pos[0], pos[1], pos[2], GetTickCount() };
-                    if (g_fireRings.size() < 64) g_fireRings.push_back(r);
-                }
+                // Legacy 18-card circular FireRing removed: Molotov now uses the organic
+                // ground-locked ignition burst in gtav_explosions.h + persistent LiveFire.
             }
             s_lastActive[i] = active;
             if (!active) continue;
@@ -1377,49 +1388,8 @@ static void Fire_Render()
         }
     }
 
-    // 燃烧瓶爆炸火焰圈：18 个小 quad 排成圆环，向外散开 + alpha 衰减后删除
-    {
-        unsigned int now = GetTickCount();
-        for (size_t i = 0; i < g_fireRings.size(); ) {
-            FireRing& r = g_fireRings[i];
-            unsigned int age = now - r.start;
-            if (age > 500) { g_fireRings.erase(g_fireRings.begin() + i); continue; }   // 加快：0.5s
-            float k = (float)age / 500.0f;
-            float rad = 2.0f + 3.0f * k;                 // 向外散开（最大 5 米）
-            unsigned char fa = (unsigned char)(255 - (int)(200 * k));
-            float h = 0.35f;
-            float cz = r.z + 0.3f;
-            if (!Im3DVisible(r.x, r.y, cz, rad + h * 1.4143f)) { ++i; continue; }
-            for (int j = 0; j < 18; j++) {
-                float ang = (float)j / 18.0f * (float)(2.0 * 3.14159265358979323846);
-                float cx = r.x + cosf(ang) * rad;
-                float cy = r.y + sinf(ang) * rad;
-                struct { float sr, su, u, v; } vtx[4] = {
-                    { -h, -h, 0.0f, 1.0f },
-                    {  h, -h, 1.0f, 1.0f },
-                    { -h,  h, 0.0f, 0.0f },
-                    {  h,  h, 1.0f, 0.0f },
-                };
-                for (int kk = 0; kk < 4; kk++) {
-                    RwIm3DVertex* v = &gFireVerts[kk];
-                    RwIm3DVertexSetPos(v,
-                        cx + camR.x * vtx[kk].sr + camU.x * vtx[kk].su,
-                        cy + camR.y * vtx[kk].sr + camU.y * vtx[kk].su,
-                        cz + camR.z * vtx[kk].sr + camU.z * vtx[kk].su);
-                    RwIm3DVertexSetRGBA(v, 255, 130, 20, fa);
-                    RwIm3DVertexSetU(v, vtx[kk].u);
-                    RwIm3DVertexSetV(v, vtx[kk].v);
-                }
-                if (RwIm3DTransform(gFireVerts, 4, nullptr,
-                    rwIM3D_VERTEXRGBA | rwIM3D_VERTEXXYZ | rwIM3D_VERTEXUV))
-                {
-                    RwIm3DRenderIndexedPrimitive(rwPRIMTYPETRILIST, gFireIndices, 6);
-                    RwIm3DEnd();
-                }
-            }
-            i++;
-        }
-    }
+    // Legacy 18-card circular Molotov FireRing removed (replaced by organic ground-locked GPU ignition).
+    g_fireRings.clear();
 
     // 两阶段细节（已删除）
     {
@@ -1467,7 +1437,7 @@ static void Explosion_LoadTex()
     gRtxSmokeTex = Rtx_LoadPngTexture("VCRTXRemix\\Textures\\rtx_smoke5.png");
     const char* paths[] = { "models\\particle.txd", "MODELS\\particle.txd", "particle.txd" };
     RwStream* s = nullptr;
-    for (const char* p : paths) { s = RwStreamOpen(rwSTREAMFILENAME, rwSTREAMREAD, p); if (s) break; }
+    for (const char* p : paths) { const auto full = gameroot::resolveA(p); s = RwStreamOpen(rwSTREAMFILENAME, rwSTREAMREAD, full.c_str()); if (s) break; }
     if (!s) { Fire_Log("explos: particle.txd open failed"); return; }
     RwTexDictionary* txd = nullptr;
     if (RwStreamFindChunk(s, rwID_TEXDICTIONARY, nullptr, nullptr))
@@ -1536,9 +1506,11 @@ static void Exp_DrawQuad(const RwV3d& camR, const RwV3d& camU, float x, float y,
 }
 
 extern "C" int __cdecl VehLights_IsExplosionActive(float x, float y, float z, float radius);
+extern "C" int __cdecl VCRTX_GtaVExplosionsActiveV1();
 
 static void Explosion_Spawn(float x, float y, float z, int kind)
 {
+    if (VCRTX_GtaVExplosionsActiveV1()) return;
     unsigned int now = GetTickCount();
     // 去重：同一爆炸的闪灯在 ~750ms 内每 2 帧重复触发，3m/900ms 内只生成一次
     for (auto& e : g_explosions) {
@@ -1830,13 +1802,7 @@ static void MoonLink_LoadINI()
     if (g_moonLinkIniLoaded) return;
     g_moonLinkIniLoaded = true;
     char dllPath[MAX_PATH] = { 0 };
-    HMODULE hMod = nullptr;
-    GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-                       GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                       reinterpret_cast<LPCSTR>(&MoonLink_LoadINI), &hMod);
-    if (hMod) GetModuleFileNameA(hMod, dllPath, MAX_PATH);
-    char* lastSlash = strrchr(dllPath, '\\');
-    if (lastSlash) *(lastSlash + 1) = '\0'; else dllPath[0] = '\0';
+    gameroot::copyDirA(dllPath, sizeof(dllPath));
     char iniPath[MAX_PATH];
     _snprintf_s(iniPath, sizeof(iniPath), _TRUNCATE, "%sVCRTXRemix\\RTXLights.ini", dllPath);
     char buf[64];
@@ -2070,6 +2036,22 @@ static void __cdecl HookedAddLight(uint8_t t, float px, float py, float pz,
         return;
     }
 
+    // Native traffic light night-time CPointLights::AddLight in CTrafficLights::DisplayActualLight:
+    //   0x464724 (MI_TRAFFICLIGHTS), 0x464E8A (MI_TRAFFICLIGHTS_VERTICAL),
+    //   0x465806 (MI_TRAFFICLIGHTS_MIAMI / MI_TRAFFICLIGHTS_TWOVERTICAL midpoint (pos1+pos2)/2).
+    // Traffic light lamp heads are already driven by coronas / CityLights; suppress the
+    // redundant (and mid-air midpoint) vanilla point light.
+    if (IsOriginalNativeLightCall(caller, 0x464724, 0x567700) ||
+        IsOriginalNativeLightCall(caller, 0x464E8A, 0x567700) ||
+        IsOriginalNativeLightCall(caller, 0x465806, 0x567700)) {
+        static bool trafficLogged = false;
+        if (!trafficLogged) {
+            Fire_Log("RTXLights suppressed native traffic-light CPointLights::AddLight call");
+            trafficLogged = true;
+        }
+        return;
+    }
+
     // ★ 警笛 halo：12m LIGHT_POINT 且靠近警笛开启的车 → 直接跳过
     //   （不收集、不注册；游戏侧点光源消费者已被 VehLightsRemixPlus stub）
     if (t == 0 && rad == 12.0f && SirenHaloNearActiveVehicle(px, py, pz))
@@ -2271,6 +2253,7 @@ public:
             SetUnhandledExceptionFilter(FireCrashHandler);
             InstallCreateFileHook();   // 尽早装——游戏加载 ide/ipl 前
             LoadINIConfig();
+            EnforceLodDistScale();
             // The merged host owns the occlusion/ray culling implementation;
             // load the same RTXLights.ini that supplies the other light keys.
             LightCulling_LoadConfig(".\\VCRTXRemix\\RTXLights.ini");
@@ -2361,6 +2344,7 @@ public:
             // 固定 far clip（覆盖随天气变化的原版 far clip；[FarClip] FixedFarClip 可调，0=关闭）
             if (g_fixedFarClip > 0.f)
                 *(float*)0x9B6A6C = g_fixedFarClip;
+            EnforceLodDistScale();
             if (corebench::enabled(corebench::City)) CityLights_Submit();
             else coronaboard::BeginLamps();
             if (corebench::enabled(corebench::Searchlight)) HeliSearchlight_Submit();

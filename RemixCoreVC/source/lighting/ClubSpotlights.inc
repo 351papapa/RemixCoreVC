@@ -59,7 +59,7 @@ float ReadFloat(const char* key, float fallback, float low, float high) {
 }
 
 bool LoadFixtures() {
-    std::ifstream input(kFixtureFile, std::ios::binary | std::ios::ate);
+    std::ifstream input(gameroot::resolveA(kFixtureFile), std::ios::binary | std::ios::ate);
     if (!input || input.tellg() > 64 * 1024) return false;
     input.seekg(0);
     std::vector<Fixture> loaded;

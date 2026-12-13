@@ -68,6 +68,7 @@ constexpr Option brightness[] = {
 };
 constexpr Option weather[] = {{"Enabled","同步 VC 天气到 Remix","Sync VC weather to Remix",0,0,1,true}};
 constexpr Option skybox[] = {{"DrawSkybox","绘制天空盒","Draw skybox",1,0,1,true}};
+constexpr Option vehiclePaint[] = {{"VehiclePaintCoat","车身主次车漆清漆效果","Vehicle primary/secondary paint clear coat",1,0,1,true}};
 constexpr Option scorch[] = {{"ScorchScale","烧毁车辆颜色倍率","Burnt vehicle color multiplier",.1f,.01f,1}};
 constexpr Option vegetation[] = {{"Enabled","显示地图植被（F5）","Show map vegetation (F5)",1,0,1,true}};
 constexpr Option lod[] = {
@@ -211,8 +212,11 @@ void refresh(const std::vector<host_ini::Key>& keys) {
     reset();
 }
 void drawBurntVehicles(const wchar_t* dir) {
+    const auto lights = std::filesystem::path(dir)/L"VCRTXRemix"/L"RTXLights.ini";
+    ImGui::SeparatorText(tr("车身清漆","Vehicle paint coat"));
+    controls(lights,"ColorFix",vehiclePaint,Apply::Color);
     ImGui::SeparatorText(tr("烧毁车辆","Burnt vehicles"));
-    controls(std::filesystem::path(dir)/L"VCRTXRemix"/L"RTXLights.ini","ColorFix",scorch,Apply::Color);
+    controls(lights,"ColorFix",scorch,Apply::Color);
     if (failed) ImGui::TextWrapped("%s",tr("配置有变动或无法写入，请重新调整。","The configuration changed or could not be written. Review the value and retry."));
 }
 void draw(Group group,const wchar_t* dir) {
@@ -288,8 +292,8 @@ const char* glyphs() {
         s+=vegetationHelpZh; s+=vegetationUnavailableZh; s+="远景模型生成与绘制限制";
         append(vegetation);append(lod);append(limits);
         s+="天空亮度同步开关在保存后生效。天气同步";
-        s+="经典渐变原版罪恶都市自定义角度天空模式";
-        append(sun);append(classicSky);append(legacySky);append(brightness);append(weather);append(skybox);append(scorch);append(particleGeneral);append(appearance);append(effects);
+        s+="经典渐变原版罪恶都市自定义角度天空模式车身清漆";
+        append(sun);append(classicSky);append(legacySky);append(brightness);append(weather);append(skybox);append(vehiclePaint);append(scorch);append(particleGeneral);append(appearance);append(effects);
         return s;
     }();
     return chars.c_str();

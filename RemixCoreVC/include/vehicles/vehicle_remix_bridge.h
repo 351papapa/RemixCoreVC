@@ -752,13 +752,15 @@ inline void BuildExhaustParticleDescriptorOnce() {
     static bool ExportSmokeTexture(const wchar_t* outPath) {
         unsigned int pngW = 0, pngH = 0;
         std::vector<unsigned char> pngRGBA;
-        if (LoadPngRGBA("VCRTXRemix\\Textures\\rtx_smoke.png", pngW, pngH, pngRGBA)) {
+        const auto smokePng = gameroot::resolveA("VCRTXRemix\\Textures\\rtx_smoke.png");
+        if (LoadPngRGBA(smokePng.c_str(), pngW, pngH, pngRGBA)) {
             if (SmokeWriteDDS(outPath, pngRGBA.data(), (int)pngW, (int)pngH)) {
                 OutputDebugStringA("[VehLightsRTX] rtx_smoke.dds <- rtx_smoke.png OK");
                 return true;
             }
         }
-        RwStream* s = RwStreamOpen(rwSTREAMFILENAME, rwSTREAMREAD, "models\\particle.txd");
+        const auto particleTxd = gameroot::resolveA("models\\particle.txd");
+        RwStream* s = RwStreamOpen(rwSTREAMFILENAME, rwSTREAMREAD, particleTxd.c_str());
         if (!s) return false;
         RwTexDictionary* txd = nullptr;
         if (RwStreamFindChunk(s, rwID_TEXDICTIONARY, nullptr, nullptr))

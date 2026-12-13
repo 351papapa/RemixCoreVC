@@ -32,14 +32,8 @@ void PublishPostFxTint(bool cameraReady)
 
 void WeatherBridge_LoadConfig()
 {
-    HMODULE module = nullptr;
-    GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-        GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-        reinterpret_cast<LPCSTR>(&WeatherBridge_LoadConfig), &module);
     char path[MAX_PATH] = {};
-    if (module) GetModuleFileNameA(module, path, MAX_PATH);
-    char* slash = strrchr(path, '\\');
-    if (slash) *(slash + 1) = '\0'; else path[0] = '\0';
+    gameroot::copyDirA(path, sizeof(path));
     strcat_s(path, "VCRTXRemix\\RTXLights.ini");
     g_wbEnabled = coreini::readIntA("WeatherBridge", "Enabled", 0, path) != 0;
     g_weatherMapping = {};

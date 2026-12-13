@@ -6,6 +6,14 @@
 #include "CGame.h"
 #include "CTimer.h"
 #include "CScene.h"
+#include "CCamera.h"
+#include "CPad.h"
+#include "CClock.h"
+#include "CCutsceneMgr.h"
+#include "CMenuManager.h"
+#include "CWeather.h"
+#include "CWorld.h"
+#include "common.h"
 #include "GameLogPath.h"
 #include "ModuleLogSwitch.h"
 #include "LightCulling.h"
@@ -657,19 +665,56 @@ static void RectDumpMatch(int presetIdx, unsigned int id,
 }
 
 // ============================================================
-// Helicopter searchlight (rotating disk light)
+// Helicopter searchlight (shaped Gobo sphere or legacy disk)
 // ============================================================
-// The game's CHeli searchlight head is a disk light whose direction must
-// track the ground light spot every frame, so the regular ParamsChanged
-// (position/color/radius only) does not apply here — this cache compares the
-// direction too and recreates the light when the beam moves.
+static remixapi_LightHandle SubmitSpotSphereDefinition(uint64_t hash, float px, float py, float pz,
+    float cr, float cg, float cb, float sr,
+    float dirX, float dirY, float dirZ, float coneDeg, float coneSoft, float focusExp,
+    float volumetricScale, remixapi_LightHandle existing);
+
+static uint64_t SearchlightApiHash(uint64_t cacheKey, bool useGobo) {
+    if (!useGobo) return cacheKey;
+    // Shared Gobo profile 0x07 -> over "light_4C47420700000000" in RemixCoreVC_Support/mod.usda
+    constexpr uint64_t kSearchlightGoboTag = 0x4C47420700000000ULL;
+    uint32_t inst = static_cast<uint32_t>(cacheKey ^ (cacheKey >> 32));
+    if (inst == 0) inst = 1;
+    return kSearchlightGoboTag | static_cast<uint64_t>(inst);
+}
+
 struct SearchlightLight {
-    remixapi_LightHandle handle;
-    float px, py, pz;
-    float dx, dy, dz;
-    int frameLastUsed;
+    remixapi_LightHandle handle = nullptr;
+    uint64_t apiHash = 0;
+    float px = 0.f, py = 0.f, pz = 0.f;
+    float dx = 0.f, dy = 0.f, dz = -1.f;
+    float radiance = 0.f, size = 0.f, coneDeg = 0.f, volumetricScale = 0.f;
+    bool useGobo = false;
+    int frameLastUsed = 0;
 };
 static std::unordered_map<uint64_t, SearchlightLight> g_searchlightCache;
+
+static remixapi_LightHandle SubmitSearchlightSphere(uint64_t apiHash, float px, float py, float pz,
+    float dirX, float dirY, float dirZ, float radiance, float size, float coneDeg,
+    float volumetricScale, remixapi_LightHandle existing = nullptr)
+{
+    float dLen = sqrtf(dirX * dirX + dirY * dirY + dirZ * dirZ);
+    if (dLen < 1e-6f) { dirX = 0.f; dirY = 0.f; dirZ = -1.f; }
+    else { dirX /= dLen; dirY /= dLen; dirZ /= dLen; }
+
+    const float radius = std::clamp(size, 0.01f, 10.0f);
+    const float clampedConeDeg = std::clamp(coneDeg, 1.0f, 89.0f);
+    const float coneRad = clampedConeDeg * (3.14159265f / 180.0f);
+    // Keep cosine softness proportional to (1 - cos(cone)) so the outer double ring of
+    // vehiclelight_misc_searchlight2.dds stays crisp while softly feathering at the cone rim.
+    const float coneSoft = std::clamp((1.0f - cosf(coneRad)) * 0.25f, 0.004f, 0.04f);
+    const float focusExp = 0.0f;
+    const float vol = std::max(0.0f, volumetricScale);
+    // Crisp cool-white police Nightsun xenon tint
+    const float cr = radiance * 0.97f;
+    const float cg = radiance * 0.99f;
+    const float cb = radiance * 1.00f;
+    return SubmitSpotSphereDefinition(apiHash, px, py, pz, cr, cg, cb, radius,
+        dirX, dirY, dirZ, clampedConeDeg, coneSoft, focusExp, vol, existing);
+}
 
 static remixapi_LightHandle CreateSearchlightDisk(uint64_t hash, float px, float py, float pz,
     float dirX, float dirY, float dirZ, float radiance, float size, float coneDeg,
@@ -739,8 +784,10 @@ static remixapi_LightHandle CreateSearchlightDisk(uint64_t hash, float px, float
 // The beam is instead exponentially smoothed toward the live target and only
 // recreated once the smoothed beam has moved beyond a visible threshold.
 static const float kSearchlightSmooth = 0.15f;           // per-frame follow factor
-static const float kSearchlightPosRecreateSq = 0.16f;    // 0.4 m of origin movement
-static const float kSearchlightDirRecreateDot = 0.994f;  // ~6.3 deg of rotation
+static const float kSearchlightPosRecreateSq = 0.16f;    // 0.4 m of origin movement (legacy disk)
+static const float kSearchlightDirRecreateDot = 0.994f;  // ~6.3 deg of rotation (legacy disk)
+static const float kSearchlightSpherePosUpdateSq = 0.0025f; // 0.05 m smooth in-place update
+static const float kSearchlightSphereDirUpdateDot = 0.99996f; // ~0.5 deg smooth in-place update
 
 void SubmitSearchlightDisk(uint64_t hash, float px, float py, float pz,
     float dirX, float dirY, float dirZ, float radiance, float size,
@@ -748,16 +795,25 @@ void SubmitSearchlightDisk(uint64_t hash, float px, float py, float pz,
 {
     if (!g_remixInitialized) return;
     if (!LightVisible(hash, px, py, pz, CityLightKind::Disk, true)) return;
-    LightSourceScope sourceScope("OTHER", "heli_searchlight", hash);
+
+    const bool useGobo = g_heliSearchlightGobo;
+    const uint64_t apiHash = SearchlightApiHash(hash, useGobo);
+    LightSourceScope sourceScope("OTHER", "heli_searchlight", apiHash);
 
     auto it = g_searchlightCache.find(hash);
     if (it == g_searchlightCache.end()) {
         // First frame: create directly with the raw beam.
         SearchlightLight s;
-        s.handle = CreateSearchlightDisk(hash, px, py, pz, dirX, dirY, dirZ,
-            radiance, size, coneDeg, volumetricScale);
+        s.apiHash = apiHash;
+        s.useGobo = useGobo;
+        s.handle = useGobo
+            ? SubmitSearchlightSphere(apiHash, px, py, pz, dirX, dirY, dirZ,
+                radiance, size, coneDeg, volumetricScale, nullptr)
+            : CreateSearchlightDisk(apiHash, px, py, pz, dirX, dirY, dirZ,
+                radiance, size, coneDeg, volumetricScale);
         s.px = px; s.py = py; s.pz = pz;
         s.dx = dirX; s.dy = dirY; s.dz = dirZ;
+        s.radiance = radiance; s.size = size; s.coneDeg = coneDeg; s.volumetricScale = volumetricScale;
         s.frameLastUsed = g_frameCounter;
         g_searchlightCache[hash] = s;
         it = g_searchlightCache.find(hash);
@@ -776,32 +832,50 @@ void SubmitSearchlightDisk(uint64_t hash, float px, float py, float pz,
         if (dLen < 1e-6f) { sdx = 0.f; sdy = 0.f; sdz = -1.f; }
         else { sdx /= dLen; sdy /= dLen; sdz /= dLen; }
 
+        const bool modeChanged = (s.useGobo != useGobo || s.apiHash != apiHash);
+        const bool paramsChanged =
+            fabsf(radiance - s.radiance) > 0.05f ||
+            fabsf(size - s.size) > 0.005f ||
+            fabsf(coneDeg - s.coneDeg) > 0.05f ||
+            fabsf(volumetricScale - s.volumetricScale) > 0.01f;
+
         float ddx = spx - s.px, ddy = spy - s.py, ddz = spz - s.pz;
-        bool recreate = (ddx * ddx + ddy * ddy + ddz * ddz > kSearchlightPosRecreateSq);
-        if (!recreate) {
+        const float posSq = useGobo ? kSearchlightSpherePosUpdateSq : kSearchlightPosRecreateSq;
+        const float dirDot = useGobo ? kSearchlightSphereDirUpdateDot : kSearchlightDirRecreateDot;
+        bool update = modeChanged || paramsChanged || !s.handle ||
+            (ddx * ddx + ddy * ddy + ddz * ddz > posSq);
+        if (!update) {
             float dot = sdx * s.dx + sdy * s.dy + sdz * s.dz;
-            if (dot < kSearchlightDirRecreateDot) recreate = true;
+            if (dot < dirDot) update = true;
         }
 
-        if (recreate) {
-            // Remix Plus: a same-hash CreateLight routes through addExternalLight ->
-            // updateLightStaticSleep on the server, which UPDATES the existing
-            // light in place (same behaviour the regular EmitLight/EmitDiskLight
-            // paths rely on). Do NOT DestroyLight here — both calls are
-            // EmitCs-queued onto the render thread and can execute out of order,
-            // deleting the light we just created. That left the searchlight
-            // blinking while the heli moved (each recreation killed the light
-            // until the next one) and permanently missing once the heli hovered
-            // still (no recreation, dead handle never replaced).
-            s.handle = CreateSearchlightDisk(hash, spx, spy, spz, sdx, sdy, sdz,
-                radiance, size, coneDeg, volumetricScale);
+        if (update) {
+            if (modeChanged && s.handle) {
+                LightTraceDestroy(s.apiHash, "searchlight-mode-switch");
+                SourceLogLifecycle("CACHE_DESTROY", s.apiHash);
+                g_remixInterface.DestroyLight(s.handle);
+                s.handle = nullptr;
+            }
+            s.apiHash = apiHash;
+            s.useGobo = useGobo;
+            if (useGobo) {
+                s.handle = SubmitSearchlightSphere(apiHash, spx, spy, spz, sdx, sdy, sdz,
+                    radiance, size, coneDeg, volumetricScale, s.handle);
+            } else {
+                // Remix Plus: a same-hash CreateLight routes through addExternalLight ->
+                // updateLightStaticSleep on the server, which updates the existing
+                // disk light in place without DestroyLight flicker.
+                s.handle = CreateSearchlightDisk(apiHash, spx, spy, spz, sdx, sdy, sdz,
+                    radiance, size, coneDeg, volumetricScale);
+            }
             s.px = spx; s.py = spy; s.pz = spz;
             s.dx = sdx; s.dy = sdy; s.dz = sdz;
+            s.radiance = radiance; s.size = size; s.coneDeg = coneDeg; s.volumetricScale = volumetricScale;
         }
         s.frameLastUsed = g_frameCounter;
     }
     if (it != g_searchlightCache.end() && it->second.handle)
-        DrawLightInstanceTracked(it->second.handle,hash);
+        DrawLightInstanceTracked(it->second.handle, it->second.apiHash);
 }
 
 // Shaped sphere spotlights authored via RemixLodLights.dat @spot=... tags.
@@ -817,7 +891,22 @@ struct SpotSphereLight {
 };
 static std::unordered_map<uint64_t, SpotSphereLight> g_spotSphereCache;
 
+static constexpr uint64_t kAimSpotlightHash = 0x41494D53504F5401ULL;
+static SpotSphereLight g_aimSpotlight;
+
+static void DestroyAimSpotlight() {
+    if (g_aimSpotlight.handle) {
+        if (g_remixInitialized && g_remixInterface.DestroyLight) {
+            LightTraceDestroy(kAimSpotlightHash, "aim-spot-off");
+            SourceLogLifecycle("CACHE_DESTROY", kAimSpotlightHash);
+            g_remixInterface.DestroyLight(g_aimSpotlight.handle);
+        }
+        g_aimSpotlight.handle = nullptr;
+    }
+}
+
 static void ResetSpotSphereCache() {
+    DestroyAimSpotlight();
     for (auto& entry : g_spotSphereCache) {
         if (entry.second.handle && g_remixInitialized && g_remixInterface.DestroyLight)
             g_remixInterface.DestroyLight(entry.second.handle);
@@ -938,6 +1027,399 @@ void SubmitCitySpotSphere(uint64_t hash, float px, float py, float pz,
         DrawLightInstanceTracked(s.handle, hash);
 }
 
+// ============================================================
+// Aiming spotlight (night / rain / fog only):
+//  1) First-person aiming (Ruger / M4 / M60 / Heli Cannon)
+//  2) ClassicAxis on-foot RMB precision aiming (all aimable firearms)
+// ============================================================
+static bool IsClassicAxisLoaded() {
+    static bool s_checkedAfterLoad = false;
+    static bool s_loaded = false;
+    if (!s_loaded && !s_checkedAfterLoad) {
+        if (GetModuleHandleA("ClassicAxisVC.asi") != nullptr ||
+            GetModuleHandleA("ClassicAxis.asi") != nullptr) {
+            s_loaded = true;
+        }
+        if (!FrontEndMenuManager.m_bGameNotLoaded) {
+            s_checkedAfterLoad = true;
+        }
+    }
+    return s_loaded;
+}
+
+static bool IsClassicAxisAimSpotlightWeapon(eWeaponType wep) {
+    switch (wep) {
+    case WEAPONTYPE_PISTOL:
+    case WEAPONTYPE_PYTHON:
+    case WEAPONTYPE_SHOTGUN:
+    case WEAPONTYPE_SPAS12_SHOTGUN:
+    case WEAPONTYPE_STUBBY_SHOTGUN:
+    case WEAPONTYPE_TEC9:
+    case WEAPONTYPE_UZI:
+    case WEAPONTYPE_SILENCED_INGRAM:
+    case WEAPONTYPE_MP5:
+    case WEAPONTYPE_M4:
+    case WEAPONTYPE_RUGER:
+    case WEAPONTYPE_M60:
+    case WEAPONTYPE_MINIGUN:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static bool IsLongBarrelSpotlightWeapon(eWeaponType wep) {
+    switch (wep) {
+    case WEAPONTYPE_SHOTGUN:
+    case WEAPONTYPE_SPAS12_SHOTGUN:
+    case WEAPONTYPE_MP5:
+    case WEAPONTYPE_M4:
+    case WEAPONTYPE_RUGER:
+    case WEAPONTYPE_M60:
+    case WEAPONTYPE_MINIGUN:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static bool ComputeCrosshairRay(const CCam& cam, CVector& outOrigin, CVector& outDir, CVector& outRight) {
+    auto dot3 = [](const CVector& a, const CVector& b) {
+        return a.x * b.x + a.y * b.y + a.z * b.z;
+    };
+    auto cross3 = [](const CVector& a, const CVector& b) {
+        return CVector(
+            a.y * b.z - a.z * b.y,
+            a.z * b.x - a.x * b.z,
+            a.x * b.y - a.y * b.x);
+    };
+    auto norm3 = [&](CVector& v) {
+        const float lenSq = dot3(v, v);
+        if (!std::isfinite(lenSq) || lenSq < 1e-10f) return false;
+        const float inv = 1.0f / sqrtf(lenSq);
+        v.x *= inv; v.y *= inv; v.z *= inv;
+        return true;
+    };
+
+    RwCamera* rwCam = Scene.m_pCamera ? Scene.m_pCamera : TheCamera.m_pRwCamera;
+    RwFrame* frame = rwCam ? RwCameraGetFrame(rwCam) : nullptr;
+    if (rwCam && frame) {
+        const float vwX = rwCam->viewWindow.x;
+        const float vwY = rwCam->viewWindow.y;
+        const float voX = rwCam->viewOffset.x;
+        const float voY = rwCam->viewOffset.y;
+        const RwMatrix* ltm = RwFrameGetLTM(frame);
+        if (ltm && std::isfinite(vwX) && std::isfinite(vwY) && vwX > 0.01f && vwY > 0.01f &&
+            std::isfinite(voX) && std::isfinite(voY)) {
+            CVector camPos(ltm->pos.x, ltm->pos.y, ltm->pos.z);
+            CVector camFront(ltm->at.x, ltm->at.y, ltm->at.z);
+            CVector camUp(ltm->up.x, ltm->up.y, ltm->up.z);
+            if (std::isfinite(camPos.x) && std::isfinite(camPos.y) && std::isfinite(camPos.z) &&
+                norm3(camFront)) {
+                // RenderWare left-handed camera: Cross(front, up) == screen RIGHT.
+                CVector camRight = cross3(camFront, camUp);
+                if (norm3(camRight)) {
+                    camUp = cross3(camRight, camFront);
+                    if (norm3(camUp)) {
+                        const float u = CCamera::m_f3rdPersonCHairMultX;
+                        const float v = CCamera::m_f3rdPersonCHairMultY;
+                        if (std::isfinite(u) && std::isfinite(v)) {
+                            const float ndcX = 2.0f * u - 1.0f;
+                            const float ndcY = 1.0f - 2.0f * v;
+                            CVector rayDir(
+                                camFront.x + camRight.x * (ndcX * vwX + voX) + camUp.x * (ndcY * vwY + voY),
+                                camFront.y + camRight.y * (ndcX * vwX + voX) + camUp.y * (ndcY * vwY + voY),
+                                camFront.z + camRight.z * (ndcX * vwX + voX) + camUp.z * (ndcY * vwY + voY));
+                            if (norm3(rayDir)) {
+                                outOrigin = camPos;
+                                outDir = rayDir;
+                                outRight = camRight;
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Fallback to CCam vectors
+    CVector fwd = cam.m_vecFront;
+    if (!norm3(fwd)) return false;
+    CVector right = cross3(fwd, CVector(0.0f, 0.0f, 1.0f));
+    if (!norm3(right)) right = CVector(1.0f, 0.0f, 0.0f);
+    outOrigin = cam.m_vecSource;
+    outDir = fwd;
+    outRight = right;
+    return true;
+}
+
+static void SubmitFirstPersonAimSpotlight() {
+    if (!g_remixInitialized || !g_aimSpotlightEnabled ||
+        CCutsceneMgr::ms_running ||
+        FrontEndMenuManager.m_bMenuActive ||
+        FrontEndMenuManager.m_bGameNotLoaded) {
+        DestroyAimSpotlight();
+        return;
+    }
+
+    CPlayerPed* player = FindPlayerPed();
+    if (!player || player->m_nCurrentWeapon >= 10) {
+        DestroyAimSpotlight();
+        return;
+    }
+
+    if (TheCamera.m_nActiveCam >= 3) {
+        DestroyAimSpotlight();
+        return;
+    }
+    const CCam& cam = TheCamera.m_asCams[TheCamera.m_nActiveCam];
+    const bool isHeliCannon = (cam.m_nCamMode == MODE_HELI_CANNON_1ST_PERSON);
+    const bool isFirstPersonAimCam = isHeliCannon ||
+        cam.m_nCamMode == MODE_M16_1ST_PERSON ||
+        cam.m_nCamMode == MODE_M16_1ST_PERSON_RUNABOUT;
+
+    CWeapon& curWeapon = player->m_aWeapons[player->m_nCurrentWeapon];
+    const eWeaponType wep = curWeapon.m_eWeaponType;
+
+    // ClassicAxis defines MODE_AIMWEAPON = MODE_CAMERA + 1 for on-foot RMB precision aiming.
+    static constexpr short kClassicAxisAimCamMode = static_cast<short>(MODE_CAMERA) + 1;
+    CPad* pad = CPad::GetPad(0);
+    const bool isClassicAxisAim =
+        !isFirstPersonAimCam &&
+        IsClassicAxisLoaded() &&
+        !player->m_bInVehicle &&
+        player->m_fHealth > 0.0f &&
+        cam.m_nCamMode == kClassicAxisAimCamMode &&
+        pad != nullptr &&
+        !pad->DisablePlayerControls &&
+        pad->GetTarget() &&
+        !pad->GetSprint() &&
+        !pad->GetLookBehindForPed() &&
+        TheCamera.GetLookDirection() != 0 &&
+        curWeapon.HasWeaponAmmoToBeUsed() &&
+        IsClassicAxisAimSpotlightWeapon(wep);
+
+    if (!isFirstPersonAimCam && !isClassicAxisAim) {
+        DestroyAimSpotlight();
+        return;
+    }
+
+    if (isFirstPersonAimCam) {
+        const bool isAllowedWeapon =
+            wep == WEAPONTYPE_RUGER ||
+            wep == WEAPONTYPE_M4 ||
+            wep == WEAPONTYPE_M60 ||
+            wep == WEAPONTYPE_HELICANNON;
+        if (!isAllowedWeapon) {
+            DestroyAimSpotlight();
+            return;
+        }
+    }
+
+    // Only enable at night (19:00..06:59), or during rain/hurricane, or during fog.
+    const bool isNight = CClock::GetIsTimeInRange(19, 7);
+    const float rainLevel = *reinterpret_cast<const float*>(0x975340);
+    const float fogLevel = *reinterpret_cast<const float*>(0x94DDC0);
+    const bool isRain = (rainLevel > 0.05f) ||
+        CWeather::OldWeatherType == 2 || CWeather::NewWeatherType == 2 ||
+        CWeather::OldWeatherType == 5 || CWeather::NewWeatherType == 5;
+    const bool isFog = (fogLevel > 0.05f) ||
+        CWeather::OldWeatherType == 3 || CWeather::NewWeatherType == 3;
+    if (!isNight && !isRain && !isFog) {
+        DestroyAimSpotlight();
+        return;
+    }
+
+    CVector lightPos;
+    CVector dir;
+
+    if (isClassicAxisAim) {
+        CVector rayOrigin, aimDir, camRight;
+        if (!ComputeCrosshairRay(cam, rayOrigin, aimDir, camRight)) {
+            DestroyAimSpotlight();
+            return;
+        }
+
+        const CVector playerPos = player->GetPosition();
+        const float crouchZ = player->bIsDucking ? 0.12f : 0.46f;
+        const CVector anchorPos(playerPos.x, playerPos.y, playerPos.z + crouchZ);
+
+        // Find exact 3D world aim point along the live crosshair ray (starting past Tommy).
+        const CVector relToCam(playerPos.x - rayOrigin.x, playerPos.y - rayOrigin.y, playerPos.z - rayOrigin.z);
+        float playerProj = relToCam.x * aimDir.x + relToCam.y * aimDir.y + relToCam.z * aimDir.z;
+        if (!std::isfinite(playerProj) || playerProj < 0.0f) playerProj = 0.0f;
+
+        const CVector traceStart(
+            rayOrigin.x + aimDir.x * (playerProj + 0.65f),
+            rayOrigin.y + aimDir.y * (playerProj + 0.65f),
+            rayOrigin.z + aimDir.z * (playerProj + 0.65f));
+        const CVector traceEnd(
+            traceStart.x + aimDir.x * 120.0f,
+            traceStart.y + aimDir.y * 120.0f,
+            traceStart.z + aimDir.z * 120.0f);
+
+        CEntity* prevIgnore = CWorld::pIgnoreEntity;
+        CWorld::pIgnoreEntity = player;
+
+        CVector aimTarget(
+            traceStart.x + aimDir.x * 80.0f,
+            traceStart.y + aimDir.y * 80.0f,
+            traceStart.z + aimDir.z * 80.0f);
+        {
+            CColPoint hitCol;
+            CEntity* hitEntity = nullptr;
+            if (CWorld::ProcessLineOfSight(traceStart, traceEnd, hitCol, hitEntity,
+                    true, true, true, true, false, false, true)) {
+                const float hx = hitCol.m_vecPoint.x - traceStart.x;
+                const float hy = hitCol.m_vecPoint.y - traceStart.y;
+                const float hz = hitCol.m_vecPoint.z - traceStart.z;
+                const float hitDist = sqrtf(hx * hx + hy * hy + hz * hz);
+                if (std::isfinite(hitDist) && hitDist >= 3.5f) {
+                    aimTarget = hitCol.m_vecPoint;
+                } else {
+                    aimTarget = CVector(
+                        traceStart.x + aimDir.x * 3.5f,
+                        traceStart.y + aimDir.y * 3.5f,
+                        traceStart.z + aimDir.z * 3.5f);
+                }
+            }
+        }
+
+        // Place emitter at Tommy's weapon hand/muzzle (pushed forward past barrel tip so
+        // Tommy's own torso/arm never catches blowback or occludes the tactical beam).
+        CVector gunBase(
+            anchorPos.x + camRight.x * 0.20f,
+            anchorPos.y + camRight.y * 0.20f,
+            anchorPos.z + camRight.z * 0.20f);
+        if (player->m_pCurWeaponAtomic) {
+            if (RwFrame* wf = RpAtomicGetFrame(player->m_pCurWeaponAtomic)) {
+                if (const RwMatrix* wl = RwFrameGetLTM(wf)) {
+                    const CVector wp(wl->pos.x, wl->pos.y, wl->pos.z);
+                    const float dx = wp.x - playerPos.x;
+                    const float dy = wp.y - playerPos.y;
+                    const float dz = wp.z - playerPos.z;
+                    const float dSq = dx * dx + dy * dy + dz * dz;
+                    if (std::isfinite(dSq) && dSq < 2.25f) {
+                        gunBase = wp;
+                    }
+                }
+            }
+        }
+
+        const float barrelForward = IsLongBarrelSpotlightWeapon(wep) ? 0.56f : 0.38f;
+        lightPos = CVector(
+            gunBase.x + aimDir.x * barrelForward,
+            gunBase.y + aimDir.y * barrelForward,
+            gunBase.z + aimDir.z * barrelForward);
+
+        // Guarantee minimum forward clearance ahead of Tommy's torso even during aim-in blend frames.
+        const float fwdClear =
+            (lightPos.x - anchorPos.x) * aimDir.x +
+            (lightPos.y - anchorPos.y) * aimDir.y +
+            (lightPos.z - anchorPos.z) * aimDir.z;
+        if (fwdClear < 0.52f) {
+            const float push = 0.52f - fwdClear;
+            lightPos.x += aimDir.x * push;
+            lightPos.y += aimDir.y * push;
+            lightPos.z += aimDir.z * push;
+        }
+
+        // Prevent the emitter from poking through a close wall or vehicle right in front of Tommy.
+        {
+            CColPoint wallCol;
+            CEntity* wallEnt = nullptr;
+            if (CWorld::ProcessLineOfSight(anchorPos, lightPos, wallCol, wallEnt,
+                    true, true, false, true, false, false, true)) {
+                lightPos.x = anchorPos.x + (wallCol.m_vecPoint.x - anchorPos.x) * 0.80f;
+                lightPos.y = anchorPos.y + (wallCol.m_vecPoint.y - anchorPos.y) * 0.80f;
+                lightPos.z = anchorPos.z + (wallCol.m_vecPoint.z - anchorPos.z) * 0.80f;
+            }
+        }
+
+        CWorld::pIgnoreEntity = prevIgnore;
+
+        dir = CVector(
+            aimTarget.x - lightPos.x,
+            aimTarget.y - lightPos.y,
+            aimTarget.z - lightPos.z);
+        const float dirLen = sqrtf(dir.x * dir.x + dir.y * dir.y + dir.z * dir.z);
+        if (std::isfinite(dirLen) && dirLen > 0.25f) {
+            dir.x /= dirLen; dir.y /= dirLen; dir.z /= dirLen;
+        } else {
+            dir = aimDir;
+        }
+    } else {
+        CVector fwd = cam.m_vecFront;
+        const float fwdLen = sqrtf(fwd.x * fwd.x + fwd.y * fwd.y + fwd.z * fwd.z);
+        if (fwdLen < 1e-4f || !std::isfinite(fwdLen)) {
+            DestroyAimSpotlight();
+            return;
+        }
+        fwd.x /= fwdLen; fwd.y /= fwdLen; fwd.z /= fwdLen;
+
+        const CVector camPos = cam.m_vecSource;
+        const float forwardOffset = isHeliCannon ? 1.40f : 0.70f;
+        lightPos = CVector(
+            camPos.x + fwd.x * forwardOffset,
+            camPos.y + fwd.y * forwardOffset,
+            camPos.z + fwd.z * forwardOffset);
+
+        // Prevent the emitter from poking through a close wall or object in front of the player.
+        CColPoint colPoint;
+        CEntity* colEntity = nullptr;
+        if (CWorld::ProcessLineOfSight(camPos, lightPos, colPoint, colEntity,
+                true, !isHeliCannon, false, true, false, false, true)) {
+            lightPos.x = camPos.x + (colPoint.m_vecPoint.x - camPos.x) * 0.8f;
+            lightPos.y = camPos.y + (colPoint.m_vecPoint.y - camPos.y) * 0.8f;
+            lightPos.z = camPos.z + (colPoint.m_vecPoint.z - camPos.z) * 0.8f;
+        }
+
+        dir = fwd;
+    }
+
+    const float radScale = isHeliCannon ? kAimSpotlightHeliRadiance : kAimSpotlightRadiance;
+    if (radScale <= 0.0f) {
+        DestroyAimSpotlight();
+        return;
+    }
+    const float radius = isHeliCannon ? 0.20f : 0.07f;
+    const float coneDeg = std::clamp(kAimSpotlightConeDeg, 2.0f, 60.0f);
+    const float coneRad = coneDeg * (3.14159265f / 180.0f);
+    // Keep cosine softness proportional to (1 - cos(cone)) so the outer gobo bezel ring
+    // (torch.dds) stays crisp and uncrushed while preserving a soft outer cone edge.
+    const float coneSoft = std::clamp((1.0f - cosf(coneRad)) * 0.25f, 0.004f, 0.04f);
+    const float focusExp = 0.0f;
+    const float volScale = RemixLights_AreaVolumetricScale(0, CGame::currArea,
+        std::max(0.0f, kAimSpotlightVolumetric));
+    // Neutral-warm tactical tint (torch.dds already carries its warm golden outer ring)
+    const float cr = radScale * 1.00f;
+    const float cg = radScale * 0.99f;
+    const float cb = radScale * 0.97f;
+
+    LightSourceScope sourceScope("1_NATIVE", "aim_spotlight", kAimSpotlightHash);
+    SourceLogRequest(kAimSpotlightHash, "SPOT_SPHERE",
+        lightPos.x, lightPos.y, lightPos.z, cr, cg, cb, radius);
+
+    if (!g_aimSpotlight.handle || SpotSphereParamsChanged(g_aimSpotlight,
+            lightPos.x, lightPos.y, lightPos.z, cr, cg, cb, radius,
+            dir.x, dir.y, dir.z, coneDeg, coneSoft, focusExp, volScale)) {
+        g_aimSpotlight.handle = SubmitSpotSphereDefinition(kAimSpotlightHash,
+            lightPos.x, lightPos.y, lightPos.z, cr, cg, cb, radius,
+            dir.x, dir.y, dir.z, coneDeg, coneSoft, focusExp, volScale,
+            g_aimSpotlight.handle);
+        g_aimSpotlight.px = lightPos.x; g_aimSpotlight.py = lightPos.y; g_aimSpotlight.pz = lightPos.z;
+        g_aimSpotlight.cr = cr; g_aimSpotlight.cg = cg; g_aimSpotlight.cb = cb;
+        g_aimSpotlight.radius = radius;
+        g_aimSpotlight.dx = dir.x; g_aimSpotlight.dy = dir.y; g_aimSpotlight.dz = dir.z;
+        g_aimSpotlight.coneDeg = coneDeg; g_aimSpotlight.coneSoft = coneSoft; g_aimSpotlight.focusExp = focusExp;
+        g_aimSpotlight.volumetricScale = volScale;
+    }
+    g_aimSpotlight.frameLastUsed = g_frameCounter;
+    if (g_aimSpotlight.handle)
+        DrawLightInstanceTracked(g_aimSpotlight.handle, kAimSpotlightHash);
+}
+
 void SubmitTrafficSphere(bool& passHasSphereDraw, uint64_t hash, float px, float py, float pz,
     float cr, float cg, float cb, float radius, float volumetricScale)
 {
@@ -975,6 +1457,7 @@ const RectPreset* FindRectPresetPublic(float x, float y, float z) {
 void SubmitAll() {
     if (!g_remixInitialized || !corebench::enabled(corebench::NativeLights)) {
         club_spotlights::LeaveArea();
+        DestroyAimSpotlight();
         // Collection hooks and CityLights still run without the API. Discard
         // this frame's samples after CityLights consumes them so its scans
         // cannot grow with the length of the session.
@@ -1158,6 +1641,9 @@ void SubmitAll() {
 
     club_spotlights::EndFrame();
 
+    // 2b. First-person aiming spotlight (Ruger / M4 / M60, night/rain/fog only)
+    SubmitFirstPersonAimSpotlight();
+
     // 3. 2DFX coronas
     // Suppressed when CityLights takes over the dat lamps (it emits the same
     // lights directly from the .dat, without sprite-capture artifacts).
@@ -1331,8 +1817,9 @@ void SubmitAll() {
     while (sit != g_searchlightCache.end()) {
         if (g_frameCounter - sit->second.frameLastUsed > evictAfterFrames) {
             if (sit->second.handle) {
-                LightTraceDestroy(sit->first,"searchlight-expired");
-                SourceLogLifecycle("CACHE_DESTROY", sit->first);
+                const uint64_t logHash = sit->second.apiHash ? sit->second.apiHash : sit->first;
+                LightTraceDestroy(logHash,"searchlight-expired");
+                SourceLogLifecycle("CACHE_DESTROY", logHash);
                 g_remixInterface.DestroyLight(sit->second.handle);
             }
             g_cullLastVisibleFrame.erase(sit->first);

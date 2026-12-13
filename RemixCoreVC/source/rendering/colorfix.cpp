@@ -29,19 +29,25 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <cstdint>
+#include <cstddef>
 #include <atomic>
 #include <cstring>
 #include <cstdio>
 #include <cstdlib>
 #include <cstdarg>
 #include <charconv>
+#include <unordered_map>
 
 #include "colorfix.h"
 #include "DiagnosticLog.h"
 #include "CEntity.h"
 #include "CVehicle.h"
+#include "CVehicleModelInfo.h"
 #include "CSimpleModelInfo.h"
 #include "plugin.h"
+
+static_assert(offsetof(RpMaterial, color) == 4 && offsetof(RpMaterial, surfaceProps) == 12,
+    "RpMaterial layout mismatch for RwD3D8SetSurfaceProperties car-paint lookup");
 
 // ============================================================
 // 诊断日志（测试用，可随时移除）
@@ -187,7 +193,74 @@ static unsigned int g_rainStrength = 0;
 static unsigned int g_wetClass = 2;
 static unsigned int g_wetSurfaceFlags = 0x200u;
 static constexpr unsigned int kGlobalWetStrength = 0x00100000u;
+static constexpr unsigned int kWetTagVehiclePaintPrimary = 0x00010000u;
+static constexpr unsigned int kWetTagVehiclePaintSecondary = 0x00020000u;
 static constexpr unsigned int kUnpublishedWetStrength = 256u;
+
+// Per-material primary/secondary vehicle car-paint registry (1 = primary, 2 = secondary).
+// Populated from CVehicleModelInfo::m_apMaterialsPrimary / m_apMaterialsSecondary via
+// FindEditableMaterialList + lazy vehicle-model scans (covers vanilla + MVL + detached parts)
+// and pruned in RpMaterialDestroy when a material is actually freed.
+static std::unordered_map<const void*, uint8_t> g_paintMaterials;
+static std::unordered_map<const void*, const void*> g_scannedVehicleClumps;
+static bool g_vehiclePaintTagEnabled = true;
+static unsigned int g_currentPaintFlags = 0;
+static unsigned int s_paintPrimaryHits = 0;
+static unsigned int s_paintSecondaryHits = 0;
+
+static void RegisterVehiclePaintMaterials(CVehicleModelInfo* vmi)
+{
+    if (!vmi) return;
+    g_scannedVehicleClumps[vmi] = vmi->m_pClump;
+    unsigned int addedPrimary = 0;
+    unsigned int addedSecondary = 0;
+    for (int i = 0; i < 24; ++i) {
+        RpMaterial* mat = vmi->m_apMaterialsPrimary[i];
+        if (!mat) break;
+        auto it = g_paintMaterials.find(mat);
+        if (it == g_paintMaterials.end() || it->second != 1u) {
+            g_paintMaterials[mat] = 1u;
+            ++addedPrimary;
+        }
+    }
+    for (int i = 0; i < 20; ++i) {
+        RpMaterial* mat = vmi->m_apMaterialsSecondary[i];
+        if (!mat) break;
+        auto it = g_paintMaterials.find(mat);
+        if (it == g_paintMaterials.end()) {
+            g_paintMaterials[mat] = 2u;
+            ++addedSecondary;
+        }
+    }
+    if (addedPrimary || addedSecondary) {
+        static unsigned int s_loggedModels = 0;
+        if (++s_loggedModels <= 24) {
+            CF_Log("[carpaint] registered model='%.10s' primary=+%u secondary=+%u (tracked=%zu)\n",
+                vmi->m_szGameName, addedPrimary, addedSecondary, g_paintMaterials.size());
+        }
+    }
+}
+
+typedef int(__fastcall* tFindEditableMaterialList)(CVehicleModelInfo* self, void* edx);
+static tFindEditableMaterialList oFindEditableMaterialList = nullptr;
+
+static int __fastcall hkFindEditableMaterialList(CVehicleModelInfo* self, void* edx)
+{
+    int result = oFindEditableMaterialList(self, edx);
+    RegisterVehiclePaintMaterials(self);
+    return result;
+}
+
+typedef RwBool(__cdecl* tRpMaterialDestroy)(RpMaterial* material);
+static tRpMaterialDestroy oRpMaterialDestroy = nullptr;
+
+static RwBool __cdecl hkRpMaterialDestroy(RpMaterial* material)
+{
+    if (material && material->refCount <= 1 && !g_paintMaterials.empty()) {
+        g_paintMaterials.erase(material);
+    }
+    return oRpMaterialDestroy(material);
+}
 enum class WetStrengthCapability { Unknown, Supported, Unsupported };
 static WetStrengthCapability s_wetStrengthCapability = WetStrengthCapability::Unknown;
 static unsigned int s_publishedWetStrength = kUnpublishedWetStrength;
@@ -262,6 +335,8 @@ unsigned int __cdecl ColorFix_GetSubmissionWetTag()
     // Keep the strength on each draw until that value has been published.
     if (tag && s_publishedWetStrength == g_rainStrength)
         tag = (tag & ~0xFFu) | kGlobalWetStrength;
+    if (g_vehiclePaintTagEnabled && g_currentPaintFlags)
+        tag |= g_currentPaintFlags;
     return tag;
 }
 
@@ -310,6 +385,8 @@ static bool IsModifiedColor(const ColorFixRGBA* c)
 void ColorFix_SetScorchedFlag(bool scorched)
 {
     g_scorched = scorched && corebench::enabled(corebench::Color);
+    if (g_scorched)
+        g_currentPaintFlags = 0u;
 }
 
 // ============================================================
@@ -318,6 +395,7 @@ void ColorFix_SetScorchedFlag(bool scorched)
 void ColorFix_SetForcedColor(unsigned char r, unsigned char g, unsigned char b, unsigned char a)
 {
     g_colored = corebench::enabled(corebench::Color);
+    g_currentPaintFlags = 0u;
     g_R = r;
     g_G = g;
     g_B = b;
@@ -365,6 +443,7 @@ void ColorFix_SetRenderClass(unsigned int cls)
     if (g_wetClass != 1)
         g_scorched = false;
     g_wetSurfaceFlags = 0x200u;
+    g_currentPaintFlags = 0u;
 }
 
 // ============================================================
@@ -377,6 +456,7 @@ static int __cdecl hkSurfProps(const ColorFixRGBA* color, const void* sp, int mo
 {
     int result = oSurfProps(color, sp, mod);
 
+    g_currentPaintFlags = 0u;
     // 始终记录最近一次材质颜色（烧毁变黑需要覆盖所有材质，即使颜色为白色）
     if (color)
     {
@@ -385,6 +465,33 @@ static int __cdecl hkSurfProps(const ColorFixRGBA* color, const void* sp, int mo
         g_B = color->b;
         g_A = color->a;
         g_colored = corebench::enabled(corebench::Color) && IsModifiedColor(color);
+
+        if (g_vehiclePaintTagEnabled && sp && !g_scorched && color->a >= 250u && !g_paintMaterials.empty())
+        {
+            const uintptr_t colorAddr = reinterpret_cast<uintptr_t>(color);
+            const uintptr_t spAddr = reinterpret_cast<uintptr_t>(sp);
+            if (spAddr - colorAddr == (offsetof(RpMaterial, surfaceProps) - offsetof(RpMaterial, color)))
+            {
+                const void* mat = reinterpret_cast<const void*>(colorAddr - offsetof(RpMaterial, color));
+                auto it = g_paintMaterials.find(mat);
+                if (it != g_paintMaterials.end())
+                {
+                    if (it->second == 1u) {
+                        g_currentPaintFlags = kWetTagVehiclePaintPrimary;
+                        if (++s_paintPrimaryHits <= 8) {
+                            CF_Log("[carpaint] primary draw hit #%u (mat=%p rgba=%u,%u,%u,%u cls=%u)\n",
+                                s_paintPrimaryHits, mat, color->r, color->g, color->b, color->a, g_wetClass);
+                        }
+                    } else if (it->second == 2u) {
+                        g_currentPaintFlags = kWetTagVehiclePaintSecondary;
+                        if (++s_paintSecondaryHits <= 8) {
+                            CF_Log("[carpaint] secondary draw hit #%u (mat=%p rgba=%u,%u,%u,%u cls=%u)\n",
+                                s_paintSecondaryHits, mat, color->r, color->g, color->b, color->a, g_wetClass);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     return result;
@@ -497,6 +604,7 @@ extern "C" __declspec(dllexport) int __cdecl RemixCoreVC_EvaluateMaterialColorV1
 // Keep completion identical to both original draw hooks, including its predicate.
 static void CompleteMaterialDraw()
 {
+    g_currentPaintFlags = 0u;
     if (g_colored || g_scorched)
     {
         RwSetRS(D3DRS_TEXTUREFACTOR, 0xFFFFFFFF);
@@ -563,6 +671,7 @@ static int __cdecl hkDrawIP(unsigned int pt, unsigned int mi,
     int result = oDrawIP(pt, mi, nv, si, ni);
 
     EndNativeMaterialOverride(saved);
+    g_currentPaintFlags = 0u;
 
     return result;
 }
@@ -583,6 +692,7 @@ static int __cdecl hkDrawP(unsigned int pt, unsigned int sv, unsigned int nv)
     int result = oDrawP(pt, sv, nv);
 
     EndNativeMaterialOverride(saved);
+    g_currentPaintFlags = 0u;
 
     return result;
 }
@@ -625,13 +735,21 @@ extern "C" __declspec(dllexport) void __cdecl RemixCoreVC_ClassifyEntityV1(void*
     // the next entity/effects/world transition clears it.
     ColorFix_SetScorchedFlag(_this && entType == 2u &&
         static_cast<CVehicle*>(_this)->bRenderScorched);
-    if (_this && entType != 2u) {
+    if (_this) {
         const int model = static_cast<CEntity*>(_this)->m_nModelIndex;
         const int count = *reinterpret_cast<const int*>(0x40B818);
         auto** models = *reinterpret_cast<CBaseModelInfo***>(0x40B824);
         if (models && model >= 0 && model < count) {
             CBaseModelInfo* info = models[model];
-            if (info && (info->m_nType == MODEL_INFO_SIMPLE || info->m_nType == MODEL_INFO_TIME) &&
+            if (entType == 2u) {
+                if (info && info->m_nType == MODEL_INFO_VEHICLE) {
+                    auto* vmi = static_cast<CVehicleModelInfo*>(info);
+                    auto it = g_scannedVehicleClumps.find(vmi);
+                    if (it == g_scannedVehicleClumps.end() || it->second != vmi->m_pClump) {
+                        RegisterVehiclePaintMaterials(vmi);
+                    }
+                }
+            } else if (info && (info->m_nType == MODEL_INFO_SIMPLE || info->m_nType == MODEL_INFO_TIME) &&
                 static_cast<CSimpleModelInfo*>(info)->m_nFlags.bIsRoad) {
                 g_wetSurfaceFlags |= 0x100u;
             }
@@ -696,18 +814,7 @@ static void __cdecl hkRubbishRender()
 static void ColorFix_LoadINI()
 {
     char dllPath[MAX_PATH] = { 0 };
-    HMODULE hMod = nullptr;
-    GetModuleHandleExA(
-        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-        (LPCSTR)&ColorFix_LoadINI,
-        &hMod);
-    if (hMod)
-        GetModuleFileNameA(hMod, dllPath, MAX_PATH);
-    char* lastSlash = strrchr(dllPath, '\\');
-    if (lastSlash)
-        *(lastSlash + 1) = '\0';
-    else
-        dllPath[0] = '\0';
+    gameroot::copyDirA(dllPath, sizeof(dllPath));
 
     char iniPath[MAX_PATH];
     _snprintf_s(iniPath, sizeof(iniPath), _TRUNCATE, "%sVCRTXRemix\\RTXLights.ini", dllPath);
@@ -718,8 +825,17 @@ static void ColorFix_LoadINI()
     if (v < 0.01f) v = 0.01f;
     if (v > 1.0f)  v = 1.0f;
     g_scorchScale = v;
+    g_vehiclePaintTagEnabled = coreini::readIntA("ColorFix", "VehiclePaintCoat", 1, iniPath) != 0;
+    if (!g_vehiclePaintTagEnabled)
+        g_currentPaintFlags = 0u;
+    if (g_remixInitialized && g_remixInterface.SetConfigVariable) {
+        g_remixInterface.SetConfigVariable(
+            "rtx.opaqueMaterial.vehiclePaintCoat.enabled",
+            g_vehiclePaintTagEnabled ? "True" : "False");
+    }
 
-    CF_Log("[colorfix] ScorchScale=%.3f (from %s)\n", g_scorchScale, iniPath);
+    CF_Log("[colorfix] ScorchScale=%.3f VehiclePaintCoat=%d (from %s)\n",
+        g_scorchScale, g_vehiclePaintTagEnabled ? 1 : 0, iniPath);
 }
 
 // ============================================================
@@ -759,6 +875,10 @@ void ColorFix_Install()
     CF_Log("[colorfix] MH_CreateHook(EntityRender)=%d\n", r);
     r = fnCreate((void*)0x567F20, (void*)hkRubbishRender, (void**)&oRubbishRender);
     CF_Log("[colorfix] MH_CreateHook(RubbishRender)=%d\n", r);
+    r = fnCreate((void*)0x579390, (void*)hkFindEditableMaterialList, (void**)&oFindEditableMaterialList);
+    CF_Log("[colorfix] MH_CreateHook(FindEditableMaterialList)=%d\n", r);
+    r = fnCreate((void*)0x655830, (void*)hkRpMaterialDestroy, (void**)&oRpMaterialDestroy);
+    CF_Log("[colorfix] MH_CreateHook(RpMaterialDestroy)=%d\n", r);
     r = fnEnable(nullptr);
     CF_Log("[colorfix] MH_EnableHook(all)=%d\n", r);
 }

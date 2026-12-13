@@ -75,6 +75,10 @@ void CoreReloadScreenDrops() { screenlens::Reload(); }
 #include "authored_fire_ring.h"
 #include "authored_explosion_cards.h"
 #include "tire_sparks.h"
+#include "bullet_tracers.h"
+#include "fire_hydrant.h"
+#include "molotov_puddle.h"
+#include "gtav_explosions.h"
 
 using namespace plugin;
 using namespace vehlight;
@@ -381,7 +385,8 @@ static bool VehicleHasExhaustFlag(CVehicle* v, unsigned int bit) {
     static RpClump* Exhaust_GetPlateClump() {
         if (g_exhaustPlateClumpTried) return g_exhaustPlateClump;
         g_exhaustPlateClumpTried = true;
-        RwStream* s = RwStreamOpen(rwSTREAMFILENAME, rwSTREAMREAD, "VCRTXRemix\\Models\\exhaust_quad.dff");
+        const auto exhaustDff = gameroot::resolveA("VCRTXRemix\\Models\\exhaust_quad.dff");
+        RwStream* s = RwStreamOpen(rwSTREAMFILENAME, rwSTREAMREAD, exhaustDff.c_str());
         if (!s) return nullptr;
         RpClump* clump = nullptr;
         if (RwStreamFindChunk(s, rwID_CLUMP, nullptr, nullptr))
@@ -1225,8 +1230,9 @@ static bool g_flameTexLoaded = false, g_flameTexFailed = false;
 
 // 用 WIC 解码 PNG → RwRaster → RwTexture
 static RwTexture* Flame_LoadPngTexture(const char* path) {
+    const std::string resolved = gameroot::resolveA(path);
     WCHAR wpath[MAX_PATH];
-    if (MultiByteToWideChar(CP_ACP, 0, path, -1, wpath, MAX_PATH) == 0)
+    if (MultiByteToWideChar(CP_ACP, 0, resolved.c_str(), -1, wpath, MAX_PATH) == 0)
         return nullptr;
 
     HRESULT hrCo = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
@@ -1333,7 +1339,7 @@ static bool Flame_LoadTex() {
     if (!g_flameTex) {
         const char* paths[] = { "models\\particle.txd", "MODELS\\particle.txd", "particle.txd" };
         RwStream* s = nullptr;
-        for (const char* p : paths) { s = RwStreamOpen(rwSTREAMFILENAME, rwSTREAMREAD, p); if (s) break; }
+        for (const char* p : paths) { const auto full = gameroot::resolveA(p); s = RwStreamOpen(rwSTREAMFILENAME, rwSTREAMREAD, full.c_str()); if (s) break; }
         if (s) {
             RwTexDictionary* txd = nullptr;
             if (RwStreamFindChunk(s, rwID_TEXDICTIONARY, nullptr, nullptr))
@@ -1479,7 +1485,8 @@ static bool      g_flamePlateTried = false;
 static RpClump* Flame_GetPlateClump() {
     if (g_flamePlateTried) return g_flamePlateSrcClump;
     g_flamePlateTried = true;
-    RwStream* s = RwStreamOpen(rwSTREAMFILENAME, rwSTREAMREAD, "VCRTXRemix\\Models\\flamethrower_quad.dff");
+    const auto flameDff = gameroot::resolveA("VCRTXRemix\\Models\\flamethrower_quad.dff");
+    RwStream* s = RwStreamOpen(rwSTREAMFILENAME, rwSTREAMREAD, flameDff.c_str());
     if (!s) return nullptr;
     RpClump* clump = nullptr;
     if (RwStreamFindChunk(s, rwID_CLUMP, nullptr, nullptr))
@@ -1772,6 +1779,7 @@ static bool Explosion_IsVehParticleType(int type) {
 }
 static bool Explosion_NearActive(const CVector& p, float r) {
     if (!g_explosionEnabled) return false;
+    if (gtavexplosions::IsNearActiveBlast(p, r)) return true;
     float rsq = r * r;
     int now = CTimer::m_snTimeInMilliseconds;
     for (size_t i = 0; i < g_activeExplosions.size(); i++) {
@@ -2076,7 +2084,7 @@ static void Explosion_Render() {
 //   +0x30 fadeAlpha。CCoronas::Render 会跳过 id==0 的条目。
 // 优点：不 patch 任何函数头，与 RTXLights.asi 对 0x542490/0x5427A0 的 MinHook 不冲突。
 static void Explosion_PurgeVanillaCoronas() {
-    if (!g_explosionEnabled || g_activeExplosions.empty()) return;
+    if (!g_explosionEnabled || (g_activeExplosions.empty() && !gtavexplosions::IsActive())) return;
     // The native entries are 0x68 bytes, not the 0x18-byte prefix.
     auto* arr = reinterpret_cast<VCRegisteredCoronaView*>(0x815128);
     for (int i = 0; i < 56; i++) {
@@ -2157,8 +2165,11 @@ static CParticle* __cdecl HookedAddParticle(
     const RwRGBA* color, int rs, int rot, int sf, int life)
 {
     const uintptr_t particleCaller = reinterpret_cast<uintptr_t>(_ReturnAddress());
-    if (posn && Explosion_IsVehParticleType(type) && Explosion_NearActive(*posn, 10.0f))
-        return nullptr;   // 屏蔽原版爆炸火球/烟雾粒子
+    const bool isMolotovRing = (type == 42 && particleCaller == 0x005C545Bu);
+    if (posn && !isMolotovRing && Explosion_IsVehParticleType(type) && Explosion_NearActive(*posn, 10.0f))
+        return nullptr;   // 屏蔽原版爆炸火球/烟雾粒子（保留燃烧瓶环状火焰）
+    if (firehydrant::ShouldSuppressNative(type, particleCaller))
+        return nullptr;   // 屏蔽原版消防栓微粒及 2D CMBlur 假水花
 
     // Observe the source event before VC's native allocation/rate-limit gate.
     // GPU emission has its own distance and capacity limits; a full native pool
@@ -2357,6 +2368,7 @@ public:
             if (migrationfx::JetOwns()) migrationfx::RenderJet();
             else Flame_RenderPlate();
             Explosion_Render();
+            gtavexplosions::SubmitLights();
             };
 
         // ------------------------

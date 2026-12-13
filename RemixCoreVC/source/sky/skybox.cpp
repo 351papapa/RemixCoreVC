@@ -139,50 +139,12 @@ static float ReadFloatINI(const char* section, const char* key, float def, const
 }
 
 static void LoadSkyboxINI() {
-    char dllPath[MAX_PATH] = { 0 };
     char exePath[MAX_PATH] = { 0 };
-    HMODULE hMod = nullptr;
-    GetModuleHandleExA(
-        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-        (LPCSTR)&LoadSkyboxINI,
-        &hMod);
-    if (hMod)
-        GetModuleFileNameA(hMod, dllPath, MAX_PATH);
-    else
-        OutputDebugStringA("[Skybox] WARNING: Could not locate own module; using defaults.");
+    gameroot::copyDirA(exePath, sizeof(exePath));
 
-    char* lastSlash = strrchr(dllPath, '\\');
-    if (lastSlash)
-        *(lastSlash + 1) = '\0';
-    else
-        dllPath[0] = '\0';
-
-    if (GetModuleFileNameA(NULL, exePath, MAX_PATH))
-    {
-        char* exeSlash = strrchr(exePath, '\\');
-        if (exeSlash)
-            *(exeSlash + 1) = '\0';
-        else
-            exePath[0] = '\0';
-    }
-
-    char moduleIniPath[MAX_PATH];
     char exeIniPath[MAX_PATH];
-    char cwdIniPath[MAX_PATH];
-    _snprintf_s(moduleIniPath, sizeof(moduleIniPath), _TRUNCATE, "%sVCRTXRemix\\RTXLights.ini", dllPath);
     _snprintf_s(exeIniPath, sizeof(exeIniPath), _TRUNCATE, "%sVCRTXRemix\\RTXLights.ini", exePath);
-    _snprintf_s(cwdIniPath, sizeof(cwdIniPath), _TRUNCATE, "VCRTXRemix\\RTXLights.ini");
-
-    const char* iniPath = moduleIniPath;
-    const char* candidates[] = { moduleIniPath, exeIniPath, cwdIniPath };
-    for (const char* candidate : candidates)
-    {
-        if (GetFileAttributesW(coreini::resolve(candidate, L"Skybox").path.c_str()) != INVALID_FILE_ATTRIBUTES)
-        {
-            iniPath = candidate;
-            break;
-        }
-    }
+    const char* iniPath = exeIniPath;
 
     // SkyMode wins when present; SkyTopBlendFactor doubles as the legacy marker
     // because the configs written for it always carry that key, which keeps an
@@ -391,7 +353,8 @@ static bool LoadSkyTexture()
     RwStream* stream = nullptr;
     for (const char* p : paths)
     {
-        stream = RwStreamOpen(rwSTREAMFILENAME, rwSTREAMREAD, p);
+        const auto full = gameroot::resolveA(p);
+        stream = RwStreamOpen(rwSTREAMFILENAME, rwSTREAMREAD, full.c_str());
         if (stream) break;
     }
     if (!stream) { gTexFailed = true; return false; }

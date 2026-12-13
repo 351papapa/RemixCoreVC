@@ -363,8 +363,9 @@ static std::string FindCityDatPath() {
         nullptr
     };
     for (int i = 0; candidates[i]; i++) {
-        FILE* t = fopen(candidates[i], "r");
-        if (t) { fclose(t); return candidates[i]; }
+        const std::string resolved = gameroot::resolveA(candidates[i]);
+        FILE* t = fopen(resolved.c_str(), "r");
+        if (t) { fclose(t); return resolved; }
     }
     return "";
 }

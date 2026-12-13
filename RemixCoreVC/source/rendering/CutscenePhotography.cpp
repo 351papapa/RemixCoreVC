@@ -104,12 +104,13 @@ bool traceEnabled(const char* name) {
 }
 
 void readSettings() {
-    g_settings.focus = GetPrivateProfileIntA(lightingSection, "AutoFocus", 0, kIniPath) != 0;
-    g_settings.lighting = coreini::readIntA(lightingSection, lightingKey, 0, kIniPath) != 0;
-    g_settings.diagnostics = GetPrivateProfileIntA(lightingSection, "Diagnostics", 0, kIniPath) != 0;
+    const std::string ini = gameroot::resolveA(kIniPath);
+    g_settings.focus = GetPrivateProfileIntA(lightingSection, "AutoFocus", 0, ini.c_str()) != 0;
+    g_settings.lighting = coreini::readIntA(lightingSection, lightingKey, 0, ini.c_str()) != 0;
+    g_settings.diagnostics = GetPrivateProfileIntA(lightingSection, "Diagnostics", 0, ini.c_str()) != 0;
     g_settings.focusTrace = traceEnabled("REMIXCORE_CUTSCENE_FOCUS_TRACE");
     g_settings.lightingTrace = traceEnabled("REMIXCORE_CUTSCENE_LIGHT_TRACE");
-    g_settings.actors = std::clamp(GetPrivateProfileIntA(lightingSection, "Actors", g_settings.lighting ? 2 : 1, kIniPath), 1u, 2u);
+    g_settings.actors = std::clamp(GetPrivateProfileIntA(lightingSection, "Actors", g_settings.lighting ? 2 : 1, ini.c_str()), 1u, 2u);
 }
 
 float dot(const CVector& a, const CVector& b) {
@@ -443,7 +444,8 @@ void update() {
     if (changed) {
         clear();
         char value[24]{};
-        GetPrivateProfileStringA("CutscenePhotography.Scale", name.data(), "1", value, sizeof(value), kIniPath);
+        const std::string ini = gameroot::resolveA(kIniPath);
+        GetPrivateProfileStringA("CutscenePhotography.Scale", name.data(), "1", value, sizeof(value), ini.c_str());
         const float scale = std::strtof(value, nullptr);
         g_shot.intensity = std::isfinite(scale) ? std::clamp(scale, 0.0f, 2.0f) : 1.0f;
     }

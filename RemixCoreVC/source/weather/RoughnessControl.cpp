@@ -88,20 +88,7 @@ static float ReadFloat(const char* section, const char* key, float def,
 void RoughnessControl_LoadConfig()
 {
     char dllPath[MAX_PATH] = { 0 };
-    HMODULE hMod = nullptr;
-    GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-                       GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                       reinterpret_cast<LPCSTR>(&RoughnessControl_LoadConfig), &hMod);
-    if (hMod)
-        GetModuleFileNameA(hMod, dllPath, MAX_PATH);
-    else
-        OutputDebugStringA("[RoughnessControl] WARNING: Could not locate RTXLights module; using defaults.");
-
-    char* lastSlash = strrchr(dllPath, '\\');
-    if (lastSlash)
-        *(lastSlash + 1) = '\0';
-    else
-        dllPath[0] = '\0';
+    gameroot::copyDirA(dllPath, sizeof(dllPath));
 
     char iniPath[MAX_PATH];
     _snprintf_s(iniPath, sizeof(iniPath), _TRUNCATE, "%sVCRTXRemix\\RTXLights.ini", dllPath);

@@ -49,14 +49,22 @@ float kCityNearFadeReappearDist = 300.0f;
 bool  g_preloadLODs = true;
 
 bool  g_heliSearchlightDisk = true;
+bool  g_heliSearchlightGobo = true;
 float kSearchlightDiskSize = 0.5f;
-float kSearchlightConeDeg = 8.0f;
-float kSearchlightRadiance = 300.0f;
-float kSearchlightVolumetric = 2.0f;
+float kSearchlightConeDeg = 15.0f;
+float kSearchlightRadiance = 2500.0f;
+float kSearchlightVolumetric = 5.0f;
 float kSearchlightHeadForward = 2.5f;
 float kSearchlightHeadBelow = 2.0f;
 
+bool  g_aimSpotlightEnabled = true;
+float kAimSpotlightConeDeg = 18.0f;
+float kAimSpotlightRadiance = 800.0f;
+float kAimSpotlightHeliRadiance = 2500.0f;
+float kAimSpotlightVolumetric = 0.2f;
+
 float g_fixedFarClip = 10000.0f;
+float g_lodDistScale = 150.0f;
 
 float g_pointLightVolumetric = 1.0f;
 float g_corona2DFXVolumetric = 1.0f;
@@ -80,23 +88,9 @@ static float ReadFloat(const char* section, const char* key, float def,
 // ============================================================
 void LoadINIConfig()
 {
-    // Resolve INI path relative to this DLL's directory
+    // Resolve INI path relative to the game executable directory (works from game root or modloader\)
     char dllPath[MAX_PATH] = { 0 };
-    HMODULE hMod = nullptr;
-    GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-                       GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                       reinterpret_cast<LPCSTR>(&LoadINIConfig), &hMod);
-    if (hMod)
-        GetModuleFileNameA(hMod, dllPath, MAX_PATH);
-    else
-        OutputDebugStringA("[RemixLights] WARNING: Could not locate RTXLights module; using defaults.");
-
-    // Strip filename, leave only directory (with trailing backslash)
-    char* lastSlash = strrchr(dllPath, '\\');
-    if (lastSlash)
-        *(lastSlash + 1) = '\0';
-    else
-        dllPath[0] = '\0'; // no directory separator; fall back to empty prefix
+    gameroot::copyDirA(dllPath, sizeof(dllPath));
 
     char iniPath[MAX_PATH];
     _snprintf_s(iniPath, sizeof(iniPath), _TRUNCATE, "%sVCRTXRemix\\RTXLights.ini", dllPath);
@@ -151,15 +145,24 @@ void LoadINIConfig()
 
     // Read [FarClip] section
     g_fixedFarClip = ReadFloat("FarClip", "FixedFarClip", 10000.0f, iniPath);
+    g_lodDistScale = ReadFloat("FarClip", "LodDistScale", 150.0f, iniPath);
 
     // Read [Searchlight] section
     g_heliSearchlightDisk = (coreini::readIntA("Searchlight", "Enabled", 1, iniPath) != 0);
+    g_heliSearchlightGobo = (coreini::readIntA("Searchlight", "UseGobo", 1, iniPath) != 0);
     kSearchlightDiskSize = ReadFloat("Searchlight", "DiskSize", 0.5f, iniPath);
-    kSearchlightConeDeg = ReadFloat("Searchlight", "ConeDeg", 8.0f, iniPath);
-    kSearchlightRadiance = ReadFloat("Searchlight", "RadianceScale", 300.0f, iniPath);
-    kSearchlightVolumetric = ReadFloat("Searchlight", "VolumetricScale", 2.0f, iniPath);
+    kSearchlightConeDeg = ReadFloat("Searchlight", "ConeDeg", 15.0f, iniPath);
+    kSearchlightRadiance = ReadFloat("Searchlight", "RadianceScale", 2500.0f, iniPath);
+    kSearchlightVolumetric = ReadFloat("Searchlight", "VolumetricScale", 5.0f, iniPath);
     kSearchlightHeadForward = ReadFloat("Searchlight", "HeadForward", 2.5f, iniPath);
     kSearchlightHeadBelow = ReadFloat("Searchlight", "HeadBelow", 2.0f, iniPath);
+
+    // Read [AimSpotlight] section
+    g_aimSpotlightEnabled = (coreini::readIntA("AimSpotlight", "Enabled", 1, iniPath) != 0);
+    kAimSpotlightConeDeg = ReadFloat("AimSpotlight", "ConeDeg", 18.0f, iniPath);
+    kAimSpotlightRadiance = ReadFloat("AimSpotlight", "RadianceScale", 800.0f, iniPath);
+    kAimSpotlightHeliRadiance = ReadFloat("AimSpotlight", "HeliRadianceScale", 2500.0f, iniPath);
+    kAimSpotlightVolumetric = ReadFloat("AimSpotlight", "VolumetricScale", 0.2f, iniPath);
 
     // Read [Volumetric] section
     g_pointLightVolumetric = ReadFloat("Volumetric", "PointLightVolumetricScale", 1.0f, iniPath);
@@ -343,10 +346,18 @@ vc_lighting::List vc_lighting::world() {
         {"LightCulling", "Enabled", "启用灯光剔除", "Enable light culling", 1, 0, 1, &g_lightCullingEnabled},
         {"LightCulling", "FrustumMarginDegrees", "剔除视锥余量（度）", "Culling frustum margin (degrees)", 12, 0, 45, &kCullFrustumMarginDegrees},
         {"Searchlight", "Enabled", "直升机探照灯", "Helicopter searchlight", 1, 0, 1, &g_heliSearchlightDisk},
-        {"Searchlight", "DiskSize", "探照灯发光盘尺寸", "Searchlight disk size", .5f, .01f, 10, &kSearchlightDiskSize},
-        {"Searchlight", "ConeDeg", "探照灯锥角（度）", "Searchlight cone (degrees)", 8, 1, 89, &kSearchlightConeDeg},
-        {"Searchlight", "RadianceScale", "探照灯强度", "Searchlight intensity", 300, 0, 50000, &kSearchlightRadiance},
-        {"Searchlight", "VolumetricScale", "探照灯体积光", "Searchlight volumetric scale", 2, 0, 100, &kSearchlightVolumetric},
+        {"Searchlight", "UseGobo", "探照灯 Gobo 投影", "Searchlight Gobo projection", 1, 0, 1, &g_heliSearchlightGobo},
+        {"Searchlight", "DiskSize", "探照灯发光尺寸", "Searchlight emitter size", .5f, .01f, 10, &kSearchlightDiskSize},
+        {"Searchlight", "ConeDeg", "探照灯锥角（度）", "Searchlight cone (degrees)", 15, 1, 89, &kSearchlightConeDeg},
+        {"Searchlight", "RadianceScale", "探照灯亮度", "Searchlight brightness", 2500, 0, 100000, &kSearchlightRadiance},
+        {"Searchlight", "VolumetricScale", "探照灯体积光", "Searchlight volumetric scale", 5, 0, 100, &kSearchlightVolumetric},
+        {"Searchlight", "HeadForward", "探照灯前移（米）", "Searchlight forward offset (m)", 2.5f, -10, 15, &kSearchlightHeadForward},
+        {"Searchlight", "HeadBelow", "探照灯下移（米）", "Searchlight below offset (m)", 2.0f, -10, 15, &kSearchlightHeadBelow},
+        {"AimSpotlight", "Enabled", "瞄准战术灯", "Aim spotlight", 1, 0, 1, &g_aimSpotlightEnabled},
+        {"AimSpotlight", "ConeDeg", "瞄准灯锥角（度）", "Aim spotlight cone (degrees)", 18, 2, 60, &kAimSpotlightConeDeg},
+        {"AimSpotlight", "RadianceScale", "瞄准灯亮度", "Aim spotlight brightness", 800, 0, 50000, &kAimSpotlightRadiance},
+        {"AimSpotlight", "HeliRadianceScale", "直升机瞄准灯亮度", "Heli aim spotlight brightness", 2500, 0, 50000, &kAimSpotlightHeliRadiance},
+        {"AimSpotlight", "VolumetricScale", "瞄准灯体积光", "Aim spotlight volumetric scale", .2f, 0, 20, &kAimSpotlightVolumetric},
     };
     return items;
 }

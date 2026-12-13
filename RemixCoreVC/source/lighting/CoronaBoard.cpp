@@ -357,12 +357,7 @@ static void LoadConfig()
     g_cfgLoaded = true;
 
     char dllPath[MAX_PATH] = { 0 };
-    HMODULE hMod = GetModuleHandleA("RemixCoreVC.asi");
-    if (!hMod) hMod = GetModuleHandleA("RTXLights.asi");
-    if (!hMod) hMod = GetModuleHandleA("RTXLights.dll");
-    if (hMod) GetModuleFileNameA(hMod, dllPath, MAX_PATH);
-    char* slash = strrchr(dllPath, '\\');
-    if (slash) *(slash + 1) = '\0'; else dllPath[0] = '\0';
+    gameroot::copyDirA(dllPath, sizeof(dllPath));
 
     char iniPath[MAX_PATH];
     _snprintf_s(iniPath, sizeof(iniPath), _TRUNCATE,
@@ -735,7 +730,7 @@ static void DumpCoronaRasterOnce()
 
     RwRasterUnlock(raster);
 
-    WriteDdsBgra(L"VCRTXRemix\\Textures\\corona_vanilla.dds", w, h, out.data());
+    WriteDdsBgra(gameroot::resolveW(L"VCRTXRemix\\Textures\\corona_vanilla.dds").c_str(), w, h, out.data());
 
     char dbg[192];
     _snprintf_s(dbg, sizeof(dbg), _TRUNCATE,

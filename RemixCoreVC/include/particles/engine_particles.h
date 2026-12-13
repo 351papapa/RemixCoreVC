@@ -20,6 +20,10 @@
 // existing AddParticle hook; does not install a second creation hook.
 namespace contactfx { inline void Install(HMODULE); inline void Render(); inline void ObserveNative(int,const CVector*); inline void Probe(const RwMatrix&); }
 namespace wallblood { inline void Hit(const CVector&,const CVector&); inline void Render(); }
+namespace bullettracers { inline void Install(HMODULE); inline void Render(); extern uint32_t observedCount; extern uint32_t renderedCount; }
+namespace firehydrant { inline void Install(); inline void Render(); inline bool ShouldSuppressNative(int, uintptr_t); extern uint32_t activeCount; extern uint32_t suppressedNativeCount; }
+namespace gtavexplosions { inline void Install(HMODULE); inline bool BuildAssets(); inline void Render(); inline void SubmitLights(); inline void TriggerBlast(const CVector&, int, uint32_t, float, bool); inline bool IsActive(); inline bool IsNearActiveBlast(const CVector&, float); extern uint32_t triggeredCount; extern uint32_t molotovRescuedCount; }
+namespace molotovpuddle { inline bool BuildAssets(); inline void Render(); extern uint32_t spawnedCount; extern uint32_t activeCount; extern uint32_t drawCallsTotal; extern uint32_t drawFailCount; }
 
 namespace engineparticles {
 inline Pool pool;
@@ -112,6 +116,7 @@ inline std::array<Burst,32> bursts;
 inline unsigned nextBurst=0;
 inline bool QueueExplosion(const CVector& pos) {
     if(!enabled || !ready)return false;
+    if(gtavexplosions::IsActive()) { gtavexplosions::TriggerBlast(pos, 3, 0, 1.0f, true); return true; }
     for(int k=0;k<presetCount;++k) if(specs[k].type==100 && !presets[k].mesh)return false;
     bursts[nextBurst++%bursts.size()]={pos,uint32_t(CTimer::m_snTimeInMilliseconds),true};
     return true;
@@ -365,6 +370,8 @@ inline bool BuildAssets() {
         }
     }
     particlecfg::report();
+    gtavexplosions::BuildAssets();
+    molotovpuddle::BuildAssets();
     ready = true;
     Log("Assets ready: vehicle and weapon presets; flashes use event-timed emissive meshes, smoke/impacts use GPU particles; missing optional textures retain native effects.");
     return true;
@@ -476,6 +483,10 @@ inline void Observe(int type, const CVector* pos, const CVector* dir, uintptr_t 
         pos = &wheelPosition; dir = &wheelDirection;
     }
     if (!acceptsSource(type, heliDownwash) || !acceptsImpact(type,bulletImpact,chainsawContact)) return;
+    // Preserve vanilla Molotov's circular PARTICLE_EXPLOSION_MEDIUM ring (CExplosion::Update @ 0x5C545B);
+    // suppress legacy explosion sprites (42..45) only for non-Molotov blasts handled by GtaVExplosions.
+    const bool isMolotovRing = (type == 42 && caller == 0x005C545Bu);
+    if (!isMolotovRing && (type >= 42 && type <= 45) && gtavexplosions::IsNearActiveBlast(*pos, 14.0f)) return;
     CVector hullDirection;
     const bool hullLocalAzimuth=boatparticles::redirect(type,caller,dir,hullDirection);
     if (hullLocalAzimuth) dir=&hullDirection;
@@ -726,6 +737,10 @@ inline void __cdecl Render() {
     }
     contactfx::Render();
     wallblood::Render();
+    molotovpuddle::Render();
+    firehydrant::Render();
+    bullettracers::Render();
+    gtavexplosions::Render();
     unsigned submitted = 0;
     for (auto& e : pool.entries) {
         if (e.kind < 0 || !presets[e.kind].mesh) continue;
@@ -830,7 +845,12 @@ inline void __cdecl Render() {
     if (uint32_t(now-lastLog) >= 5000) {
         lastLog = now;
         char text[2048];
-        int used = sprintf_s(text, "t=%u active=%u preview=%d liveFire=%u provider=%d types:event/submission=", now, submitted, preview ? 1 : 0, liveFireDraws,liveFireProvider?1:0);
+        int used = sprintf_s(text, "t=%u active=%u preview=%d liveFire=%u provider=%d tracers=%u/%u hydrant=%u/%u gtavExpl=%u molFix=%u puddle=%u/%u/%u/%u types:event/submission=",
+            now, submitted, preview ? 1 : 0, liveFireDraws, liveFireProvider?1:0,
+            bullettracers::observedCount, bullettracers::renderedCount,
+            firehydrant::activeCount, firehydrant::suppressedNativeCount,
+            gtavexplosions::triggeredCount, gtavexplosions::molotovRescuedCount,
+            molotovpuddle::spawnedCount, molotovpuddle::activeCount, molotovpuddle::drawCallsTotal, molotovpuddle::drawFailCount);
         for (int k=0; k<presetCount && used > 0 && used < 1900; ++k)
             used += sprintf_s(text+used, sizeof(text)-used, " %d:%u/%u", specs[k].type, observed[k], submittedTotal[k]);
         Log(text);
@@ -885,6 +905,9 @@ inline void Install() {
     }
     Log(seawaysSitesVerified?"SEAWAYS four wheel splash call sites verified.":"SEAWAYS enhancement unavailable; native effects retained.");
     contactfx::Install(mh);
+    bullettracers::Install(mh);
+    firehydrant::Install();
+    gtavexplosions::Install(mh);
     Log("Live fire provider ready for RTXLights: new GTA V flame core at 18 FPS, continuous GPU smoke, no duplicate core or fire ember spray.");
     const unsigned char meleePrologue[]={0x53,0x56,0x57,0x55,0x81,0xec,0x60,0x01,0,0};
     if(installed && !memcmp((void*)0x5d2ce0,meleePrologue,sizeof(meleePrologue)) &&

@@ -123,21 +123,7 @@ static void InstallMoonAimHook();
 
 static void LoadSunMoonINI() {
     char dllPath[MAX_PATH] = { 0 };
-    HMODULE hMod = nullptr;
-    GetModuleHandleExA(
-        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-        (LPCSTR)&LoadSunMoonINI,
-        &hMod);
-    if (hMod)
-        GetModuleFileNameA(hMod, dllPath, MAX_PATH);
-    else
-        OutputDebugStringA("[SunMoon] WARNING: Could not locate own module; using defaults.");
-
-    char* lastSlash = strrchr(dllPath, '\\');
-    if (lastSlash)
-        *(lastSlash + 1) = '\0';
-    else
-        dllPath[0] = '\0';
+    gameroot::copyDirA(dllPath, sizeof(dllPath));
 
     char iniPath[MAX_PATH];
     _snprintf_s(iniPath, sizeof(iniPath), _TRUNCATE, "%sVCRTXRemix\\RTXLights.ini", dllPath);
@@ -252,7 +238,7 @@ static bool ParseSunColorDat() {
 
     std::ifstream file;
     for (const char* p : paths) {
-        file.open(p);
+        file.open(gameroot::resolveA(p));
         if (file.is_open()) break;
     }
 

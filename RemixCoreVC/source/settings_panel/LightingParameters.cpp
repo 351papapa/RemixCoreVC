@@ -29,9 +29,9 @@ constexpr const char* focusHelpEn = "Has no effect inside a hard cone (softness 
 constexpr const char* cutsceneLightingZh = "过场补光";
 constexpr const char* cutsceneLightingHelpZh = "控制过场摄影添加的主光和补光。原场景灯光和自动对焦继续独立运行。";
 constexpr const char* cutsceneLightingHelpEn = "Controls the key and fill lights added by cutscene photography. Scene lights and autofocus are independent.";
-constexpr const char* groupTitlesZh[] = {"游戏光源", "二维灯源", "城市灯", "灯光剔除", "探照灯", "光晕灯芯", "车辆灯具", "出租车", "警灯"};
-constexpr const char* sectionNames[] = {"Lights","2DFX Extension","CityLights","LightCulling","Searchlight","CoronaBoard","RTXLights","TaxiLight","Siren"};
-constexpr const char* groupTitlesEn[] = {"Game lights","2DFX","City lights","Light culling","Searchlight","Corona boards","Vehicle lights","Taxi","Emergency lights"};
+constexpr const char* groupTitlesZh[] = {"游戏光源", "二维灯源", "城市灯", "灯光剔除", "探照灯", "瞄准战术灯", "光晕灯芯", "车辆灯具", "出租车", "警灯"};
+constexpr const char* sectionNames[] = {"Lights","2DFX Extension","CityLights","LightCulling","Searchlight","AimSpotlight","CoronaBoard","RTXLights","TaxiLight","Siren"};
+constexpr const char* groupTitlesEn[] = {"Game lights","2DFX","City lights","Light culling","Searchlight","Aim spotlight","Corona boards","Vehicle lights","Taxi","Emergency lights"};
 struct FieldState { host_ini::Value token; float value=0; bool readable=false, valid=false; };
 struct Page { std::filesystem::path file; std::vector<FieldState> fields; int lastFrame=-2; bool failed=false; };
 struct Change { const Control* field; float value; };
