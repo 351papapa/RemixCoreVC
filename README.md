@@ -28,31 +28,33 @@ The plugin manages and extends city lights, streetlights, traffic lights, vehicl
 
 Native sphere lights and distant traffic lights can reuse a visible light handle when their position, color or radius changes. The plugin checks for bridge support and preserves the first draw of each lighting pass. Set `UpdateVisibleSpheres=0` in `[RTXLights.Lights]` to use the original submission path.
 
-The lighthouse spotlight follows the rotation of the original `od_lightbeam` model (ID 3101). With a Runtime that supports its local volumetric beam, the default reach is 450 m and `VolumetricScale` defaults to 192. Set `ConeHalfAngle` under `[RTXLights.Lighthouse]` in `RemixCore.ini` to adjust its width. The default half-angle is 6°, giving a 12° full cone. The plugin hides the original beam mesh on frames where it successfully submits the RTX spotlight. The native corona and IDE and DAT files are preserved.
+The lighthouse spotlight follows the rotation of the original `od_lightbeam` model (ID 3101). With a Runtime that supports its local volumetric beam, the default reach is 450 m and `VolumetricScale` defaults to 192. Set `ConeHalfAngle` under `[RTXLights.Lighthouse]` in `RemixCore.ini` to adjust its width. The default half-angle is 6°, giving a 12° full cone. The plugin hides the original beam mesh and suppresses the native lighthouse glare corona on frames where it submits the RTX spotlight, while keeping IDE and DAT files intact.
+
+`RemixLodLights.dat` supports `@spot`, `@volumetric`, and `@clubspot` tags (including club strobe mode). Additional Gobo-shaped spotlights include the police helicopter searchlight (`[RTXLights.Searchlight]`) and the first-person aiming tactical spotlight (`[RTXLights.AimSpotlight]`).
 
 ### Vehicles
 
-This module handles vehicle light nodes, texture-switched lights, headlights, taillights, brake and reverse lights, fog lights, turn signals, hazard lights, emergency lights, taxi lights, license plate lights, and additional physical lights. It binds lights to damageable parts, supports trailers and custom MVL models, and handles exhaust flames, exhaust smoke, tire smoke, and other vehicle particles.
+This module handles vehicle light nodes, texture-switched lights, headlights (with Gobo shaping and orientation corrections), taillights, brake and reverse lights, fog lights, turn signals, hazard lights, emergency lights, taxi lights, license plate lights, and additional physical lights. It binds lights to damageable parts, supports trailers and custom MVL models, hides zero-alpha rotor atomics during vehicle rendering to prevent RTX coplanar clipping, and handles exhaust flames, exhaust smoke, tire smoke, and other vehicle particles.
 
 ### Particle effects
 
-The plugin converts native particles and custom effects into meshes, materials, and emissive data that Remix can render. Effects include fire, explosions, smoke, sparks, blood, splashes, dust, tire smoke, exhaust, and muzzle effects. A global distance limit and per-effect brightness, opacity, size, and visibility distance are configurable.
+The plugin converts native particles and custom effects into meshes, materials, and emissive data that Remix can render. Effects include fire, multi-layer GPU explosions, conformal Molotov spilled-petrol ground puddles, emissive bullet tracers, 3-layer fire hydrant jets/splashes/mist, smoke, sparks, blood, splashes, dust, tire smoke, exhaust, and muzzle effects. A global distance limit and per-effect brightness, opacity, size, and visibility distance are configurable.
 
-RemixCoreVC also renders soft white Airtrain contrails from the game's flight paths. The effect fades in beyond 120 world units in clear daylight and checks world occlusion. Its settings are in `[AirtrainContrails]` in `RemixCore.ini`. If upgrading from the standalone add-on, remove `AirtrainContrails.asi` from the game directory. Keys missing from the unified section can still be read from the former INI.
+RemixCoreVC also renders soft white Airtrain contrails from the game's flight paths with world-space depth submission. The effect fades in beyond 120 world units in clear daylight and checks world occlusion. Its settings are in `[AirtrainContrails]` in `RemixCore.ini`. If upgrading from the standalone add-on, remove `AirtrainContrails.asi` from the game directory. Keys missing from the unified section can still be read from the former INI.
 
 ### Rendering and materials
 
-This module corrects material color, roughness, and post-processing state in Remix. It also handles rain wetness, interior and exterior material differences, color shifts, and 2DFX size. The Rendering Mode page selects how WorldMesh submits geometry.
+This module corrects material color, roughness, vehicle paint clearcoat, and post-processing state in Remix. It also handles rain wetness, interior and exterior material differences, color shifts, 2DFX size, and clearing stale Remix texture hashes when the VC texture pool reuses a D3D object. The Rendering Mode page selects how WorldMesh submits geometry.
 
 ### Sky, sun, and moon
 
-The plugin synchronizes game time with the Remix sky, sun, and moon. It supports sky modes, transition settings, skyboxes, and controls for celestial intensity, angular diameter, azimuth, and elevation. Time-jump detection and smoothing keep the sky in sync during cutscenes and after loading a save.
+The plugin synchronizes game time with the Remix sky, sun, and moon. It supports sky modes, transition settings, skyboxes, horizon sun feathering, sunset disk glow blending, publishing native `SunCorona` RGB for optional NUMOS Dust Tint, and controls for celestial intensity, angular diameter, azimuth, and elevation. Time-jump detection and smoothing keep the sky in sync during cutscenes and after loading a save.
 
 ### Weather and world state
 
 The plugin sends Vice City weather types, rain intensity, interiors, and world changes to Remix. The weather module manages transition timing, wetness, surface roughness, puddles, and wetness tags. The world-state module tells Remix to refresh the environment when the player changes areas.
 
-With a compatible Runtime, rain intensity updates independently of draw state and the screen-droplet query can return without waiting for the renderer's command stream to finish. Weather presets, screen droplets, and wet surface effects remain active.
+With a compatible Runtime, rain intensity updates independently of draw state, vegetation and lens-rain snapshots are queued per frame, and the screen-droplet query can return without waiting for the renderer's command stream to finish. Weather presets, screen droplets, and wet surface effects remain active.
 
 ### Water
 
@@ -68,7 +70,7 @@ Native map placements can be managed by IPL file. The F10 Native IPL page lists 
 
 ### WorldMesh
 
-WorldMesh submits world buildings and skinned meshes to Remix. It supports native and retained rendering modes, material caching, draw observation, and stable skin identities. DFF Capture can include stable character and vehicle mesh keys in replacement lists.
+WorldMesh submits world buildings and skinned meshes to Remix. It supports native and retained rendering modes, multi-surface paired GPU skinning, material caching, draw observation, and stable skin identities. DFF Capture can include stable character and vehicle mesh keys in replacement lists.
 
 ### View frustum, LOD, and streaming
 
