@@ -11,7 +11,7 @@
   std::map<uint64_t,SkinResource> skinResources;
   size_t skinBytes=0;
   bool skinHookAttempted=false,skinHookInstalled=false,skinHookActive=false;
-  bool pairedSkinChecked=false,pairedSkinSupported=false,nativeSkinFrame=false;
+  bool pairedSkinChecked=false,pairedSkinSupported=false,pairedSkinMultiDrawSupported=false,nativeSkinFrame=false;
   bool pairedSkinScopeOpen=false;
   unsigned pairedSkinNativeDepth=0;
   uint64_t pairedSkinSubmissions=0;
@@ -43,8 +43,17 @@
     pairedSkinSupported=api.SetConfigVariable &&
       api.GetGameValue("__remix.pairedLegacyDraw.version",version,sizeof(version),&size)==REMIXAPI_ERROR_CODE_SUCCESS &&
       size==sizeof(version) && version[0]=='1' && version[1]==0;
+    char multiVersion[2]{};
+    uint32_t multiSize=0;
+    pairedSkinMultiDrawSupported=pairedSkinSupported &&
+      api.GetGameValue("__remix.pairedLegacyDraw.multiDrawVersion",multiVersion,sizeof(multiVersion),&multiSize)==REMIXAPI_ERROR_CODE_SUCCESS &&
+      multiSize==sizeof(multiVersion) && multiVersion[0]=='1' && multiVersion[1]==0;
     pairedSkinChecked=true;
-    log(pairedSkinSupported?"native-world GPU skin pairing available":"native-world GPU skin pairing unavailable");
+    log(pairedSkinSupported
+      ? (pairedSkinMultiDrawSupported
+          ? "native-world GPU skin pairing available (multi-surface)"
+          : "native-world GPU skin pairing available")
+      : "native-world GPU skin pairing unavailable");
   }
   bool beginPairedSkinScope() {
     if(pairedSkinScopeOpen) { return false; }
@@ -233,7 +242,8 @@
         *reinterpret_cast<int32_t*>(0x78A0B4),*reinterpret_cast<int32_t*>(0x78A0B8),view)!=vcskin::Failure::None) { return reject(1); }
     auto geometry=reinterpret_cast<GeometryVC*>(atomic->geometry);
     if(!geometry || geometry->locked || !geometry->mesh || !geometry->morph) { return reject(2); }
-    if(usePair && (!readable(geometry->mesh,sizeof(*geometry->mesh)) || geometry->mesh->numMeshes!=1)) { return reject(2); }
+    if(usePair && (!readable(geometry->mesh,sizeof(*geometry->mesh)) || !geometry->mesh->numMeshes ||
+        (!pairedSkinMultiDrawSupported && geometry->mesh->numMeshes!=1))) { return reject(2); }
     uint32_t cull=0,zwrite=0,ztest=0;
     if(!pendingRenderState(D3DRS_CULLMODE,cull) || cull<1 || cull>3 ||
         !pendingRenderState(D3DRS_ZWRITEENABLE,zwrite) || !pendingRenderState(D3DRS_ZENABLE,ztest) || !zwrite || !ztest) { return reject(3); }
