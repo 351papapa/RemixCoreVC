@@ -37,6 +37,7 @@
 #include <cstdarg>
 #include <charconv>
 #include <unordered_map>
+#include <vector>
 
 #include "colorfix.h"
 #include "DiagnosticLog.h"
@@ -759,15 +760,49 @@ extern "C" __declspec(dllexport) void __cdecl RemixCoreVC_ClassifyEntityV1(void*
 
 namespace lighthouse { bool ShouldHide(const void* entity); }
 
+// Helicopter / Skimmer rotor atomics: VC's CAutomobile::Render / CBoat::Render
+// fade static/moving rotors via CVehicle::SetComponentAtomicAlpha(atomic, 0)
+// without clearing rpATOMICRENDER, so alpha=0 rotor geometry is still submitted
+// to D3D9/RTX Remix. When static and moving rotors share identical DE blade
+// meshes at angle=0 (e.g. parked rcgoblin / rcraider), the coplanar alpha=0
+// mesh occludes/clips the opaque alpha=255 rotor in RTX. Temporarily clear
+// rpATOMICRENDER when alpha <= 0 and restore right after CEntity::Render so
+// VC's GetCurrentAtomicObjectCB (0x59F1E0) still finds the atomic next frame.
+static std::vector<RpAtomic*> s_hiddenZeroAlphaAtomics;
+
+static void RestoreZeroAlphaAtomics()
+{
+    for (RpAtomic* a : s_hiddenZeroAlphaAtomics) {
+        if (a) a->object.object.flags |= rpATOMICRENDER;
+    }
+    s_hiddenZeroAlphaAtomics.clear();
+}
+
+typedef void(__fastcall* tSetComponentAtomicAlpha)(CVehicle* self, void* edx, RpAtomic* atomic, int alpha);
+static tSetComponentAtomicAlpha oSetComponentAtomicAlpha = nullptr;
+
+static void __fastcall hkSetComponentAtomicAlpha(CVehicle* self, void* edx, RpAtomic* atomic, int alpha)
+{
+    oSetComponentAtomicAlpha(self, edx, atomic, alpha);
+    if (atomic && alpha <= 0 && (atomic->object.object.flags & rpATOMICRENDER)) {
+        atomic->object.object.flags &= ~rpATOMICRENDER;
+        s_hiddenZeroAlphaAtomics.push_back(atomic);
+    }
+}
+
 static void __fastcall hkEntityRender(void* _this, void*)
 {
-    if (lighthouse::ShouldHide(_this)) return;
+    if (lighthouse::ShouldHide(_this)) {
+        RestoreZeroAlphaAtomics();
+        return;
+    }
     RemixCoreVC_ClassifyEntityV1(_this);
     // Classification precedes interception; the supplied trampoline retains native render lifetime handling.
     if (const auto interceptor = s_entityRenderInterceptor.load(std::memory_order_acquire))
         interceptor(_this, oEntityRender);
     else
         oEntityRender(_this, nullptr);
+    RestoreZeroAlphaAtomics();
 }
 
 bool ColorFix_OwnsEntityRender()
@@ -848,6 +883,8 @@ void ColorFix_Install()
     plugin::Events::d3dLostEvent.before += ResetWetTagDevice;
     plugin::Events::d3dResetEvent.after += ResetWetTagDevice;
     plugin::Events::shutdownRwEvent.before += ResetWetTagDevice;
+    plugin::Events::vehicleRenderEvent.after += [](CVehicle*) { RestoreZeroAlphaAtomics(); };
+    plugin::Events::renderSceneEvent.after += RestoreZeroAlphaAtomics;
 
     CF_Log("[colorfix] Install begin\n");
     ColorFix_LoadINI();
@@ -879,6 +916,8 @@ void ColorFix_Install()
     CF_Log("[colorfix] MH_CreateHook(FindEditableMaterialList)=%d\n", r);
     r = fnCreate((void*)0x655830, (void*)hkRpMaterialDestroy, (void**)&oRpMaterialDestroy);
     CF_Log("[colorfix] MH_CreateHook(RpMaterialDestroy)=%d\n", r);
+    r = fnCreate((void*)0x5B45D0, (void*)hkSetComponentAtomicAlpha, (void**)&oSetComponentAtomicAlpha);
+    CF_Log("[colorfix] MH_CreateHook(SetComponentAtomicAlpha)=%d\n", r);
     r = fnEnable(nullptr);
     CF_Log("[colorfix] MH_EnableHook(all)=%d\n", r);
 }
