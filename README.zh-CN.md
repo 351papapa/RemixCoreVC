@@ -5,6 +5,8 @@
 RemixCoreVC 是 GTA Vice City Remix Plus 的一体化游戏端插件。它负责读取游戏状态、向
 Remix 提供灯光和材质数据，并通过 F10 面板提供运行时配置。
 
+配套 Runtime 仓库：[351papapa/dxvk-remix](https://github.com/351papapa/dxvk-remix)
+
 ## 菜单
 
 - `F10`：打开或关闭 RemixCore 设置。

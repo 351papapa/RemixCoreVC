@@ -4,6 +4,8 @@ English · [简体中文](README.zh-CN.md)
 
 RemixCoreVC is the game-side plugin for GTA Vice City Remix Plus. It reads game state, sends lighting and material data to Remix, and provides in-game settings through the F10 panel.
 
+Companion Runtime: [351papapa/dxvk-remix](https://github.com/351papapa/dxvk-remix)
+
 ## Controls
 
 - `F10` opens or closes the RemixCore settings panel.
