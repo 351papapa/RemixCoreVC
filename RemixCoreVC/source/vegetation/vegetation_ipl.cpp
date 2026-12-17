@@ -1835,13 +1835,109 @@ public:
         }
     }
 
+    static bool ReplaceIniKeyBytesPreservingEncoding(const std::filesystem::path& file,
+                                                     std::string_view targetSection,
+                                                     std::string_view key,
+                                                     std::string_view newValue) {
+        std::ifstream in(file, std::ios::binary);
+        if (!in) return false;
+        std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        in.close();
+        if (content.empty()) return false;
+
+        std::string currentSection;
+        size_t pos = 0;
+        bool replaced = false;
+        while (pos < content.size()) {
+            size_t eol = content.find('\n', pos);
+            const size_t lineEnd = (eol == std::string::npos) ? content.size() : eol;
+            size_t trimEnd = lineEnd;
+            while (trimEnd > pos && content[trimEnd - 1] == '\r') --trimEnd;
+            std::string_view line(content.data() + pos, trimEnd - pos);
+
+            size_t first = 0;
+            while (first < line.size() && (line[first] == ' ' || line[first] == '\t')) ++first;
+            size_t last = line.size();
+            while (last > first && (line[last - 1] == ' ' || line[last - 1] == '\t')) --last;
+            std::string_view trimmed = line.substr(first, last - first);
+
+            if (trimmed.size() >= 2 && trimmed.front() == '[' && trimmed.back() == ']') {
+                currentSection.assign(trimmed.substr(1, trimmed.size() - 2));
+                std::transform(currentSection.begin(), currentSection.end(), currentSection.begin(), density::lower);
+            } else if (!trimmed.empty() && trimmed.front() != ';' && trimmed.front() != '#' &&
+                       currentSection == targetSection) {
+                const size_t eq = trimmed.find('=');
+                if (eq != std::string_view::npos) {
+                    std::string_view k = trimmed.substr(0, eq);
+                    while (!k.empty() && (k.back() == ' ' || k.back() == '\t')) k.remove_suffix(1);
+                    if (k.size() == key.size() &&
+                        std::equal(k.begin(), k.end(), key.begin(),
+                                   [](char a, char b) { return density::lower(a) == density::lower(b); })) {
+                        std::string replacement(key);
+                        replacement += '=';
+                        replacement.append(newValue);
+                        content.replace(pos, trimEnd - pos, replacement);
+                        replaced = true;
+                        break;
+                    }
+                }
+            }
+            if (eol == std::string::npos) break;
+            pos = eol + 1;
+        }
+        if (!replaced) return false;
+
+        std::filesystem::path tmp = file;
+        tmp += L".tmp";
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        if (!out) return false;
+        out.write(content.data(), static_cast<std::streamsize>(content.size()));
+        out.close();
+        if (!out) {
+            DeleteFileW(tmp.c_str());
+            return false;
+        }
+        if (!MoveFileExW(tmp.c_str(), file.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            DeleteFileW(tmp.c_str());
+            return false;
+        }
+        return true;
+    }
+
+    static std::string MaybeUpgradeLegacyDensityExempt(const std::string& ini, std::string raw, bool initialLoad) {
+        if (!initialLoad || coreini::previewReader.load() != nullptr) return raw;
+        static constexpr std::string_view kLegacyV0 =
+            "hedge,flower,ivy,group=intd_docks_podocarpus,group=haiti_pharmacy";
+        static constexpr std::string_view kLegacyV1 =
+            "hedge,flower,ivy,group=intd_docks_podocarpus,group=haiti_pharmacy,"
+            "pharmacy_shelf,pharm_shelf,ph_shelf,displaycase,shop_disp1,"
+            "jewelrydisplay,jewelrycurve,chaindisplay,manndisplay";
+        static constexpr std::string_view kDefaultV2 =
+            "hedge,flower,ivy,group=intd_docks_podocarpus,group=haiti_pharmacy,"
+            "pharmacy_shelf,pharm_shelf,ph_shelf,displaycase,shop_disp1,"
+            "jewelrydisplay,jewelrycurve,chaindisplay,manndisplay,"
+            "ff_worktop,ff_cooker,ff_fryer,ff_stand02,pizza_oven,pizzawarm,pizza_dispf,"
+            "prop_micro,ff_microw,fridge,donutcase,shelve,shlf2_cab,shlf3_cab,shlf4_cab,"
+            "shlf5_till,vend_snak,vend_soda,gap_counter,gap_table,gap_stand,shoestand,"
+            "venice_counter,man_sdr_tables,med_office5_de,ceilingsquare,gen_doorext,"
+            "adam_v_door,petroldoor,cj_mlight,sconce2";
+        const std::string canon = density::canonical(raw);
+        if (canon != kLegacyV0 && canon != kLegacyV1) return raw;
+        const auto loc = coreini::resolve(ini, L"Settings");
+        std::string sec = coreini::asciiSection(loc.section);
+        std::transform(sec.begin(), sec.end(), sec.begin(), density::lower);
+        ReplaceIniKeyBytesPreservingEncoding(loc.path, sec, "DensityExemptModels", kDefaultV2);
+        return std::string(kDefaultV2);
+    }
+
     void ReloadEnabled() {
         const auto ini = IniPath();
         m_vegetationEnabled = IsTrue(ReadString(ini, "Settings", "Enabled", "on").c_str(), true);
         m_offscreenLod = IsTrue(ReadString(ini, "Lod", "OffscreenLod", "off").c_str());
         m_density = density::clamp(ReadFloat(ini, "Settings", "Density", 1.0f));
-        ReadDensityExemptions(ReadString(ini, "Settings", "DensityExemptModels", ""),
-            m_densityExemptModels, m_densityExemptGroups);
+        const std::string exemptRaw = MaybeUpgradeLegacyDensityExempt(
+            ini, ReadString(ini, "Settings", "DensityExemptModels", ""), !m_initialStateRead);
+        ReadDensityExemptions(exemptRaw, m_densityExemptModels, m_densityExemptGroups);
         m_grassPushersEnabled = IsTrue(ReadString(ini, "Interaction", "Enabled", "on").c_str(), true);
         m_grassTrailIntervalMs = static_cast<DWORD>((std::max)(1, ReadInt(ini, "Interaction", "TrailIntervalMs", 120)));
         m_grassTrailLifeSeconds = (std::max)(0.05f, ReadFloat(ini, "Interaction", "TrailLifeSeconds", 1.2f));
