@@ -66,6 +66,8 @@ extern "C" int __cdecl VehLights_FilterCoronaTex(
     unsigned char flare, unsigned char reflection, unsigned char arg11,
     unsigned char arg12, float normalAngle, bool arg14, float arg15);
 extern "C" int __cdecl VCRTX_DrawAuthoredFireV1(float x, float y, float z, float size, uint32_t rgb);
+extern "C" int __cdecl VCRTX_DrawAuthoredFireV2(float x, float y, float z, float size, uint32_t rgb, float alpha);
+extern "C" int __cdecl VCRTX_IsNearMolotovPuddleV1(float x, float y, float z);
 
 // ============================================================
 // Hook function pointers
@@ -412,7 +414,14 @@ static void CP_Render()
 //   POBJECT_SMALL_FIRE/BIG_FIRE），在火焰世界位置画 billboard quad。
 //   火焰由游戏 2d effect 驱动：effect 存在即画（lifetime 由游戏管理）。
 // ============================================================
-struct FireQuad { float x, y, z; float size; unsigned char r, g, b; bool pedBone = false; };
+struct FireQuad {
+    float x, y, z;
+    float size;
+    unsigned char r, g, b;
+    bool pedBone = false;
+    float alpha = 1.0f;
+    bool useAuthored = false;
+};
 static unsigned g_pedBoneCollected = 0, g_pedBoneExpected = 0, g_pedBoneApi = 0, g_pedBoneRw = 0, g_pedBoneCulled = 0;
 static std::vector<FireQuad> g_fireQuads;
 static RwTexture* gFlameTex = nullptr;
@@ -829,60 +838,154 @@ static void Fire_Collect()
     if (g_fireManagerAddr) {
         __try {
         unsigned char* base = (unsigned char*)g_fireManagerAddr + 4;  // m_aFires@+4
-        static unsigned char s_lastActive[40] = { 0 };
-        static float s_fixedZ[40] = { 0.0f };
-        static CEntity* s_lastTarget[40] = {};
-        static pedfire::Selection s_bones[40] = {};
+        struct FireFadeSlot {
+            bool active = false;
+            bool isPed = false;
+            bool isScript = false;
+            bool ghosting = false;
+            uint32_t startMs = 0;
+            uint32_t totalLifeMs = 10000;
+            uint32_t ghostStartMs = 0;
+            float ghostStartAlpha = 0.0f;
+            float lastAlpha = 0.0f;
+            float lastX = 0.0f, lastY = 0.0f, lastZ = 0.0f, lastSize = 1.0f;
+            CEntity* lastTarget = nullptr;
+            pedfire::Selection bones{};
+            unsigned boneCount = 0;
+            float bonePos[12][3]{};
+            float boneSize[12]{};
+        };
+        static FireFadeSlot s_fade[40]{};
+        static uint32_t s_lastFireNowMs = 0;
+        const uint32_t nowMs = uint32_t(CTimer::m_snTimeInMilliseconds);
+        if (nowMs < s_lastFireNowMs) {
+            for (auto& sl : s_fade) sl = {};
+        }
+        s_lastFireNowMs = nowMs;
+        auto smoothstep = [](float e0, float e1, float x) -> float {
+            float t = (x - e0) / (e1 > e0 ? (e1 - e0) : 1.0f);
+            if (t < 0.0f) t = 0.0f; else if (t > 1.0f) t = 1.0f;
+            return t * t * (3.0f - 2.0f * t);
+        };
         for (int i = 0; i < 40; i++) {                                 // Update 循环 0x28=40 槽
             unsigned char* f = base + i * 0x30;
             bool active = *f != 0;
+            bool isScript = *(f + 0x01) != 0;
             float* pos = (float*)(f + 0x04);
             CEntity* target = *(CEntity**)(f + 0x10);  // m_pEntityTarget
-            if (active && (!s_lastActive[i] || target != s_lastTarget[i]))
-                s_bones[i] = pedfire::select(GetTickCount() ^ uint32_t(reinterpret_cast<uintptr_t>(target)) ^ unsigned(i * 7919));
-            s_lastTarget[i] = target;
-            if (active && !s_lastActive[i]) {
-                // 固定 z：实体火 = spawn 位置 - 1（脚部，任何移动状态不变）；
-                // 位置火（地面火）已在 posGround，不减
-                s_fixedZ[i] = (target == nullptr) ? pos[2] : pos[2] - 1.0f;
-                // Legacy 18-card circular FireRing removed: Molotov now uses the organic
-                // ground-locked ignition burst in gtav_explosions.h + persistent LiveFire.
+            uint32_t timeToBurn = *(uint32_t*)(f + 0x18); // m_nTimeToBurn
+            FireFadeSlot& sl = s_fade[i];
+
+            if (active && (!sl.active || target != sl.lastTarget)) {
+                sl.active = true;
+                sl.ghosting = false;
+                sl.isPed = (target && target->m_nType == 3);
+                sl.isScript = isScript;
+                sl.startMs = nowMs;
+                sl.totalLifeMs = (!isScript && timeToBurn > nowMs) ? (timeToBurn - nowMs) : 10000u;
+                sl.lastTarget = target;
+                sl.lastAlpha = 0.0f;
+                sl.boneCount = 0;
+                sl.bones = pedfire::select(GetTickCount() ^ uint32_t(reinterpret_cast<uintptr_t>(target)) ^ unsigned(i * 7919));
             }
-            s_lastActive[i] = active;
-            if (!active) continue;
+            if (!active) {
+                // Transition active -> inactive: if unexpectedly extinguished (water, death, script)
+                // while still visible, start a short smooth reactive fade-out instead of popping!
+                if (sl.active) {
+                    sl.active = false;
+                    sl.lastTarget = nullptr;
+                    if (sl.lastAlpha > 0.04f) {
+                        sl.ghosting = true;
+                        sl.ghostStartMs = nowMs;
+                        sl.ghostStartAlpha = sl.lastAlpha;
+                    }
+                }
+                if (sl.ghosting && g_fireQuads.size() < 256) {
+                    const float ghostDur = sl.isPed ? 720.0f : 900.0f;
+                    const float elapsed = float(nowMs - sl.ghostStartMs);
+                    if (elapsed >= ghostDur) {
+                        sl.ghosting = false;
+                    } else {
+                        const float k = 1.0f - elapsed / ghostDur;
+                        const float a = sl.ghostStartAlpha * (k * k * (3.0f - 2.0f * k));
+                        const float szMult = 0.30f + 0.70f * sqrtf(a);
+                        const float driftZ = (elapsed * 0.001f) * 0.16f;
+                        if (sl.isPed && sl.boneCount > 0) {
+                            for (unsigned b = 0; b < sl.boneCount && g_fireQuads.size() < 256; ++b) {
+                                g_fireQuads.push_back({ sl.bonePos[b][0], sl.bonePos[b][1], sl.bonePos[b][2] + driftZ,
+                                    sl.boneSize[b] * szMult, 255, 140, 0, true, a, true });
+                            }
+                        } else if (!sl.isPed) {
+                            g_fireQuads.push_back({ sl.lastX, sl.lastY, sl.lastZ + driftZ,
+                                sl.lastSize * szMult, 255, 140, 0, false, a, true });
+                        }
+                    }
+                }
+                continue;
+            }
+            sl.isScript = isScript;
             float strength = *(float*)(f + 0x28);
             if (strength <= 0.0f) strength = 1.0f;
             if (g_fireQuads.size() >= 256) break;
+
+            // GTA V-style smooth fade-in at ignition & proactive fade-out before m_nTimeToBurn
+            const float ageMs = float(nowMs - sl.startMs);
+            const bool hasEnd = (!isScript && timeToBurn > sl.startMs);
+            const float remainMs = (hasEnd && timeToBurn > nowMs) ? float(timeToBurn - nowMs) : 0.0f;
+            const float lifeF = float(sl.totalLifeMs > 500u ? sl.totalLifeMs : 500u);
+
             // 人物着火：从 VC 的实际 HAnim 层级中随机选择 4~6 个四肢骨骼，
-            // 每个骨骼各提交一张火焰卡片。CFire 的位置只表示脚下的火源，
-            // 因此不能把人物火焰继续画成一个固定在脚边的 quad。
+            // 每个骨骼各提交一张火焰卡片，并按肢体顺序错峰渐变点燃与熄灭（参考 GTA V m_limbBurnRatios）。
             if (target && target->m_nType == 3) { // ENTITY_TYPE_PED
-                g_pedBoneExpected += s_bones[i].count;
+                g_pedBoneExpected += sl.bones.count;
                 CPed* ped = static_cast<CPed*>(target);
                 static const unsigned char signature[] = {
                     0x83, 0xec, 0x08, 0xc7, 0x44, 0x24, 0x04, 0, 0, 0, 0
                 };
                 static const bool supported =
                     memcmp((void*)0x57f250, signature, sizeof(signature)) == 0;
+                const float baseInDur  = 520.0f;
+                const float baseOutDur = (lifeF * 0.36f < 1050.0f) ? (lifeF * 0.36f) : 1050.0f;
+                float maxLimbAlpha = 0.0f;
                 if (supported && ped->m_pRwClump) {
                     auto* hierarchy = reinterpret_cast<RpHAnimHierarchy*(__cdecl*)(RpClump*)>(0x57f250)(ped->m_pRwClump);
                     auto* matrices = hierarchy ? RpHAnimHierarchyGetMatrixArray(hierarchy) : nullptr;
                     if (matrices) {
                         unsigned int submitted = 0;
-                        for (unsigned b = 0; b < s_bones[i].count && g_fireQuads.size() < 256; ++b) {
-                            const unsigned node = s_bones[i].nodes[b];
+                        sl.boneCount = 0;
+                        const unsigned nBones = sl.bones.count;
+                        for (unsigned b = 0; b < nBones && g_fireQuads.size() < 256; ++b) {
+                            const unsigned node = sl.bones.nodes[b];
                             if (!ped->m_apFrames[node]) continue;
                             const int index = RpHAnimIDGetIndex(hierarchy, ped->m_apFrames[node]->m_nNodeId);
                             if (index < 0 || index >= hierarchy->numNodes) continue;
                             const auto& p = matrices[index].pos;
                             if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) continue;
-                            const float size = pedfire::size(s_bones[i], b);
-                            g_fireQuads.push_back({ p.x, p.y, p.z - 0.06f, size, 255, 140, 0, true });
-                            ++submitted;
+                            const float baseSize = pedfire::size(sl.bones, b);
+                            // Stagger limb ignition & extinguish slightly so limbs don't pop in unison
+                            const float inDelay = float(b) * 80.0f;
+                            const float outLead = float((nBones > 1u ? nBones - 1u : 0u) - b) * 95.0f;
+                            const float fIn = smoothstep(inDelay, inDelay + baseInDur, ageMs);
+                            const float fOut = hasEnd ? smoothstep(outLead, outLead + baseOutDur, remainMs) : 1.0f;
+                            const float a = fIn * fOut;
+                            if (a > maxLimbAlpha) maxLimbAlpha = a;
+                            if (sl.boneCount < 12u) {
+                                sl.bonePos[sl.boneCount][0] = p.x;
+                                sl.bonePos[sl.boneCount][1] = p.y;
+                                sl.bonePos[sl.boneCount][2] = p.z - 0.06f;
+                                sl.boneSize[sl.boneCount] = baseSize;
+                                ++sl.boneCount;
+                            }
+                            if (a > 0.015f) {
+                                const float szMult = 0.32f + 0.68f * sqrtf(a);
+                                g_fireQuads.push_back({ p.x, p.y, p.z - 0.06f, baseSize * szMult, 255, 140, 0, true, a, true });
+                                ++submitted;
+                            }
                         }
                         g_pedBoneCollected += submitted;
                     }
                 }
+                sl.lastAlpha = maxLimbAlpha;
                 continue; // 人物不应继续走 CVehicleModelInfo 的载具定位路径
             }
             // z：实时跟随 CFire 位置（ProcessFire hook 已强制 ped 贴脚；跳起跟随）；
@@ -919,8 +1022,23 @@ static void Fire_Collect()
                     quadZ = vm.GetPosition().z + vm.GetRight().z * lx + vm.GetForward().z * ly + vm.GetUp().z * lz + 0.15f;
                 }
             }
-            FireQuad fq = { qx, qy, quadZ, strength, 255, 140, 0 };
-            g_fireQuads.push_back(fq);
+            // Gently tone down the lone Molotov center pillar so it blends seamlessly with the
+            // new conformal burning petrol pool flames instead of towering above them.
+            float baseSize = strength;
+            if (!target && VCRTX_IsNearMolotovPuddleV1(qx, qy, quadZ)) {
+                baseSize *= 0.78f;
+            }
+            const float inDur  = 600.0f;
+            const float outDur = (lifeF * 0.36f < 1650.0f) ? (lifeF * 0.36f) : 1650.0f;
+            const float fIn  = smoothstep(0.0f, inDur, ageMs);
+            const float fOut = hasEnd ? smoothstep(0.0f, outDur, remainMs) : 1.0f;
+            const float a = fIn * fOut;
+            sl.lastX = qx; sl.lastY = qy; sl.lastZ = quadZ; sl.lastSize = baseSize; sl.lastAlpha = a;
+            if (a > 0.015f) {
+                const float szMult = 0.35f + 0.65f * sqrtf(a);
+                FireQuad fq = { qx, qy, quadZ, baseSize * szMult, 255, 140, 0, false, a, true };
+                g_fireQuads.push_back(fq);
+            }
         }
         {
             static int s_cf = 0;
@@ -1345,13 +1463,14 @@ static void Fire_Render()
 
     for (size_t i = 0; i < g_fireQuads.size(); i++) {
         FireQuad& fq = g_fireQuads[i];
-        // The original ped-bone effect uses the authored Remix fire material.
-        // Both modules live in this ASI now; no lookup of disabled vehlights.asi.
-        if (fq.pedBone && VCRTX_DrawAuthoredFireV1(fq.x, fq.y, fq.z, fq.size,
-            uint32_t(fq.r) | (uint32_t(fq.g) << 8) | (uint32_t(fq.b) << 16))) {
-            ++g_pedBoneApi;
+        // Ped-bone and CFire (ground/vehicle) quads use the authored Remix fire material
+        // with smooth 24-level fade-in/fade-out (opacity + emissive + size envelope).
+        const uint32_t fqRgb = uint32_t(fq.r) | (uint32_t(fq.g) << 8) | (uint32_t(fq.b) << 16);
+        if ((fq.pedBone || fq.useAuthored) && VCRTX_DrawAuthoredFireV2(fq.x, fq.y, fq.z, fq.size, fqRgb, fq.alpha)) {
+            if (fq.pedBone) ++g_pedBoneApi;
             continue;
         }
+        if (fq.alpha <= 0.015f) continue;
         float hw = fq.size * 0.75f;   // 恢复：1.5 倍尺寸（底边贴地版）
         float hh = fq.size * 0.75f;
         if (!Im3DVisible(fq.x, fq.y, fq.z + hh, sqrtf(hw * hw + hh * hh))) {
@@ -1366,16 +1485,18 @@ static void Fire_Render()
             { -hw,  hh, 0.0f, 0.0f },
             {  hw,  hh, 1.0f, 0.0f },
         };
-        unsigned char fr = fq.r ? fq.r : 255;
-        unsigned char fg = fq.g ? fq.g : 140;
-        unsigned char fb = fq.b ? fq.b : 0;
+        const float fa = fq.alpha < 0.0f ? 0.0f : (fq.alpha > 1.0f ? 1.0f : fq.alpha);
+        unsigned char fr = (unsigned char)((fq.r ? fq.r : 255) * fa);
+        unsigned char fg = (unsigned char)((fq.g ? fq.g : 140) * fa);
+        unsigned char fb = (unsigned char)(fq.b * fa);
+        unsigned char falp = (unsigned char)(255.0f * fa);
         for (int k = 0; k < 4; k++) {
             RwIm3DVertex* v = &gFireVerts[k];
             RwIm3DVertexSetPos(v,
                 fq.x + camR.x * vtx[k].sr + camU.x * vtx[k].su,
                 fq.y + camR.y * vtx[k].sr + camU.y * vtx[k].su,
                 baseZ + camR.z * vtx[k].sr + camU.z * vtx[k].su);
-            RwIm3DVertexSetRGBA(v, fr, fg, fb, 255);
+            RwIm3DVertexSetRGBA(v, fr, fg, fb, falp);
             RwIm3DVertexSetU(v, vtx[k].u);
             RwIm3DVertexSetV(v, vtx[k].v);
         }

@@ -19,6 +19,9 @@ inline std::array<remixapi_MaterialHandle,4> materials{};
 inline std::array<remixapi_MeshHandle,4> meshes{};
 struct ColoredCard{uint32_t rgb=0;remixapi_MeshHandle mesh=nullptr;};
 inline std::array<ColoredCard,32> coloredCards{};
+inline constexpr unsigned kFireFadeLevels=24;
+inline std::array<remixapi_MaterialHandle,kFireFadeLevels> fireFadeMaterials{};
+inline std::array<remixapi_MeshHandle,kFireFadeLevels> fireFadeMeshes{};
 inline std::array<std::wstring,4> textures;
 inline std::wstring fireEmission;
 inline RwMatrix jetWorld{};
@@ -119,27 +122,76 @@ inline void RenderJet(){
     inst.categoryFlags=REMIXAPI_INSTANCE_CATEGORY_BIT_PARTICLE;inst.pNext=&authoredJet.desc;Transform(inst,jetWorld);
     if(vehremix::DrawInstance(&inst))++jetDraws;else {jetOwner.reject();Log("Flamethrower DrawInstance failed; restore RW next frame.");}
 }
-inline bool FireCard(float x,float y,float z,float size,uint32_t rgb){
-    Prepare();if(!cardOwner.owns || !Scene.m_pCamera || !finitePosition(x,y,z)||!std::isfinite(size))return false;
+inline remixapi_MeshHandle EnsureFadeFireMesh(unsigned level){
+    if(level>=kFireFadeLevels)level=kFireFadeLevels-1;
+    if(fireFadeMeshes[level])return fireFadeMeshes[level];
+    const float u=float(level+1)/float(kFireFadeLevels);
+    // Perceptual curve: smooth dark tail (u^1.5 opacity, u^2.0 emissive) so fading
+    // flames vanish cleanly under HDR path tracing with zero abrupt pop.
+    const float opMult=std::pow(u,1.5f);
+    const float emMult=u*u;
+    if(!fireFadeMaterials[level]){
+        remixapi_MaterialInfoOpaqueEXT opaque{};opaque.sType=REMIXAPI_STRUCT_TYPE_MATERIAL_INFO_OPAQUE_EXT;
+        opaque.albedoConstant={1,1,1};opaque.opacityConstant=1;opaque.roughnessConstant=1;
+        opaque.useDrawCallAlphaState=false;opaque.blendType_hasvalue=true;
+        opaque.blendType_value=0;opaque.alphaTestType=7;
+        remixapi_MaterialInfo mat{};mat.sType=REMIXAPI_STRUCT_TYPE_MATERIAL_INFO;mat.pNext=&opaque;
+        mat.hash=0x56434D4947460000ULL+level;mat.albedoTexture=textures[2].c_str();
+        mat.spriteSheetCol=5;mat.spriteSheetRow=5;mat.spriteSheetFps=50;
+        mat.emissiveTexture=fireEmission.c_str();mat.emissiveIntensity=10;mat.emissiveColorConstant={1,1,1};
+        particlecfg::material(particlecfg::settings(),sections[2],mat,opaque,fireEmission.c_str());
+        opaque.opacityConstant*=opMult;
+        mat.emissiveIntensity*=emMult;
+        fireFadeMaterials[level]=vehremix::CreateMaterial(&mat);
+        if(!fireFadeMaterials[level])return nullptr;
+    }
+    remixapi_HardcodedVertex vertices[4]{};
+    const uint32_t aByte=uint32_t((std::min)(255.f,(std::max)(1.f,opMult*255.f)));
+    for(unsigned i=0;i<4;++i){
+        vertices[i].position[0]=i&1?.75f:-.75f;vertices[i].position[1]=i&2?.75f:-.75f;
+        vertices[i].normal[2]=1;vertices[i].texcoord[0]=i&1?1.f:0.f;vertices[i].texcoord[1]=i&2?0.f:1.f;
+        vertices[i].color=(aByte<<24)|0x001482ffu;
+    }
+    static const uint32_t cardIndices[]={0,1,2,1,3,2};
+    remixapi_MeshInfoSurfaceTriangles surface{};surface.vertices_values=vertices;surface.vertices_count=4;
+    surface.indices_values=cardIndices;surface.indices_count=6;surface.material=fireFadeMaterials[level];
+    remixapi_MeshInfo mesh{};mesh.sType=REMIXAPI_STRUCT_TYPE_MESH_INFO;
+    mesh.hash=0x56434D4946470000ULL+level;mesh.surfaces_values=&surface;mesh.surfaces_count=1;
+    fireFadeMeshes[level]=vehremix::CreateMesh(&mesh);
+    return fireFadeMeshes[level];
+}
+inline bool FireCard(float x,float y,float z,float size,uint32_t rgb,float alpha=1.f){
+    Prepare();if(!cardOwner.owns || !Scene.m_pCamera || !finitePosition(x,y,z)||!std::isfinite(size)||!std::isfinite(alpha))return false;
+    alpha=(std::min)(1.f,(std::max)(0.f,alpha));
+    if(alpha<=0.015f || size<=0.005f)return true; // Fully faded out; suppress RW fallback.
     auto* frame=RwCameraGetFrame(Scene.m_pCamera);if(!frame)return false;
     size*=cardScale;
-    ColoredCard* card=nullptr;
-    for(auto& c:coloredCards)if(c.mesh && c.rgb==rgb){card=&c;break;}
-    if(!card){
-        for(auto& c:coloredCards)if(!c.mesh){card=&c;break;}
-        if(!card)return false; // Fixed palette exhausted: this source retains RW rendering.
-        remixapi_HardcodedVertex vertices[4]{};
-        for(unsigned i=0;i<4;++i){vertices[i].position[0]=i&1?.75f:-.75f;vertices[i].position[1]=i&2?.75f:-.75f;vertices[i].normal[2]=1;vertices[i].texcoord[0]=i&1?1.f:0.f;vertices[i].texcoord[1]=i&2?0.f:1.f;vertices[i].color=0xff000000u|rgb;}
-        static const uint32_t indices[]={0,1,2,1,3,2};
-        remixapi_MeshInfoSurfaceTriangles surface{};surface.vertices_values=vertices;surface.vertices_count=4;surface.indices_values=indices;surface.indices_count=6;surface.material=materials[2];
-        remixapi_MeshInfo mesh{};mesh.sType=REMIXAPI_STRUCT_TYPE_MESH_INFO;mesh.hash=0x56434D4900000000ULL|rgb;mesh.surfaces_values=&surface;mesh.surfaces_count=1;
-        card->mesh=vehremix::CreateMesh(&mesh);card->rgb=rgb;if(!card->mesh)return false;
+    remixapi_MeshHandle useMesh=nullptr;
+    if(alpha<0.975f){
+        const unsigned level=unsigned((std::min)(float(kFireFadeLevels-1),std::floor(alpha*float(kFireFadeLevels))));
+        useMesh=EnsureFadeFireMesh(level);
+    }
+    if(!useMesh){
+        ColoredCard* card=nullptr;
+        for(auto& c:coloredCards)if(c.mesh && c.rgb==rgb){card=&c;break;}
+        if(!card){
+            for(auto& c:coloredCards)if(!c.mesh){card=&c;break;}
+            if(!card)return false; // Fixed palette exhausted: this source retains RW rendering.
+            remixapi_HardcodedVertex vertices[4]{};
+            for(unsigned i=0;i<4;++i){vertices[i].position[0]=i&1?.75f:-.75f;vertices[i].position[1]=i&2?.75f:-.75f;vertices[i].normal[2]=1;vertices[i].texcoord[0]=i&1?1.f:0.f;vertices[i].texcoord[1]=i&2?0.f:1.f;vertices[i].color=0xff000000u|rgb;}
+            static const uint32_t indices[]={0,1,2,1,3,2};
+            remixapi_MeshInfoSurfaceTriangles surface{};surface.vertices_values=vertices;surface.vertices_count=4;surface.indices_values=indices;surface.indices_count=6;surface.material=materials[2];
+            remixapi_MeshInfo mesh{};mesh.sType=REMIXAPI_STRUCT_TYPE_MESH_INFO;mesh.hash=0x56434D4900000000ULL|rgb;mesh.surfaces_values=&surface;mesh.surfaces_count=1;
+            card->mesh=vehremix::CreateMesh(&mesh);card->rgb=rgb;if(!card->mesh)return false;
+        }
+        useMesh=card->mesh;
     }
     const auto& camera=*RwFrameGetLTM(frame);RwMatrix world;RwMatrixSetIdentity(&world);
     world.right={camera.right.x*size,camera.right.y*size,camera.right.z*size};world.up={camera.up.x*size,camera.up.y*size,camera.up.z*size};world.at=camera.at;world.pos={x,y,z+.75f*size};
-    remixapi_InstanceInfo inst{};inst.sType=REMIXAPI_STRUCT_TYPE_INSTANCE_INFO;inst.mesh=card->mesh;inst.doubleSided=true;inst.categoryFlags=REMIXAPI_INSTANCE_CATEGORY_BIT_PARTICLE;Transform(inst,world);
+    remixapi_InstanceInfo inst{};inst.sType=REMIXAPI_STRUCT_TYPE_INSTANCE_INFO;inst.mesh=useMesh;inst.doubleSided=true;inst.categoryFlags=REMIXAPI_INSTANCE_CATEGORY_BIT_PARTICLE;Transform(inst,world);
     if(vehremix::DrawInstance(&inst))++cardDraws;else {cardOwner.reject();Log("Authored fire DrawInstance failed; restore RW next frame.");}
     return true; // Own this entire frame even if a later source failed.
 }
 }
-extern "C" __declspec(dllexport) int __cdecl VCRTX_DrawAuthoredFireV1(float x,float y,float z,float size,uint32_t rgb){return migrationfx::FireCard(x,y,z,size,rgb)?1:0;}
+extern "C" __declspec(dllexport) int __cdecl VCRTX_DrawAuthoredFireV1(float x,float y,float z,float size,uint32_t rgb){return migrationfx::FireCard(x,y,z,size,rgb,1.f)?1:0;}
+extern "C" __declspec(dllexport) int __cdecl VCRTX_DrawAuthoredFireV2(float x,float y,float z,float size,uint32_t rgb,float alpha){return migrationfx::FireCard(x,y,z,size,rgb,alpha)?1:0;}

@@ -583,6 +583,18 @@ inline bool __cdecl HookedAddExplosion(CEntity* explodingEntity, CEntity* culpri
                                 fpos[2] = safeFloorZ;
                                 ++molotovRescuedCount;
                             }
+                            // Sync newly spawned Molotov center CFire lifetime (default 10.0s) with the
+                            // petrol puddle burn-to-char end (~7.4s) so the center flame doesn't keep
+                            // blazing alone after the surrounding gasoline has already turned black.
+                            if (dx * dx + dy * dy < 2.25f && molotovpuddle::cfg.enabled && molotovpuddle::cfg.poolFireEnabled) {
+                                const uint32_t nowMs = uint32_t(CTimer::m_snTimeInMilliseconds);
+                                const float charEndSec = (std::min)(7.6f, molotovpuddle::cfg.durationSec * 0.36f);
+                                const uint32_t targetEnd = nowMs + uint32_t((std::max)(3.5f, charEndSec - 1.05f) * 1000.f);
+                                uint32_t* timeToBurn = reinterpret_cast<uint32_t*>(slot + 0x18);
+                                if (*timeToBurn > targetEnd) {
+                                    *timeToBurn = targetEnd;
+                                }
+                            }
                         }
                     }
                 }

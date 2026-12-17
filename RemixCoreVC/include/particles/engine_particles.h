@@ -23,7 +23,7 @@ namespace wallblood { inline void Hit(const CVector&,const CVector&); inline voi
 namespace bullettracers { inline void Install(HMODULE); inline void Render(); extern uint32_t observedCount; extern uint32_t renderedCount; }
 namespace firehydrant { inline void Install(); inline void Render(); inline bool ShouldSuppressNative(int, uintptr_t); extern uint32_t activeCount; extern uint32_t suppressedNativeCount; }
 namespace gtavexplosions { inline void Install(HMODULE); inline bool BuildAssets(); inline void Render(); inline void SubmitLights(); inline void TriggerBlast(const CVector&, int, uint32_t, float, bool); inline bool IsActive(); inline bool IsNearActiveBlast(const CVector&, float); extern uint32_t triggeredCount; extern uint32_t molotovRescuedCount; }
-namespace molotovpuddle { inline bool BuildAssets(); inline void Render(); extern uint32_t spawnedCount; extern uint32_t activeCount; extern uint32_t drawCallsTotal; extern uint32_t drawFailCount; }
+namespace molotovpuddle { inline bool BuildAssets(); inline void Render(); inline void SubmitLights(); inline bool IsPoolFireActive(); extern uint32_t spawnedCount; extern uint32_t activeCount; extern uint32_t drawCallsTotal; extern uint32_t drawFailCount; }
 
 namespace engineparticles {
 inline Pool pool;
@@ -483,9 +483,11 @@ inline void Observe(int type, const CVector* pos, const CVector* dir, uintptr_t 
         pos = &wheelPosition; dir = &wheelDirection;
     }
     if (!acceptsSource(type, heliDownwash) || !acceptsImpact(type,bulletImpact,chainsawContact)) return;
-    // Preserve vanilla Molotov's circular PARTICLE_EXPLOSION_MEDIUM ring (CExplosion::Update @ 0x5C545B);
-    // suppress legacy explosion sprites (42..45) only for non-Molotov blasts handled by GtaVExplosions.
+    // Suppress vanilla Molotov's rigid circular PARTICLE_EXPLOSION_MEDIUM ring when the
+    // organic conformal Molotov pool fire is active (initial burst still plays via GtaVExplosions).
+    // Suppress legacy explosion sprites (42..45) for non-Molotov blasts handled by GtaVExplosions.
     const bool isMolotovRing = (type == 42 && caller == 0x005C545Bu);
+    if (isMolotovRing && molotovpuddle::IsPoolFireActive()) return;
     if (!isMolotovRing && (type >= 42 && type <= 45) && gtavexplosions::IsNearActiveBlast(*pos, 14.0f)) return;
     CVector hullDirection;
     const bool hullLocalAzimuth=boatparticles::redirect(type,caller,dir,hullDirection);

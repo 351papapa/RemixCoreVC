@@ -2369,6 +2369,7 @@ public:
             else Flame_RenderPlate();
             Explosion_Render();
             gtavexplosions::SubmitLights();
+            molotovpuddle::SubmitLights();
             };
 
         // ------------------------
