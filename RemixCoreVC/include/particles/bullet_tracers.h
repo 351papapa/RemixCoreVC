@@ -108,7 +108,7 @@ inline void LoadConfig() {
 
 inline bool BuildAssets() {
     if (assetsReady) return true;
-    if (assetsFailed || !vehremix::IsReady()) return false;
+    if (!cfg.enabled || assetsFailed || !vehremix::IsReady()) return false;
     static const auto baseTexPath = engineparticles::Path(L"VCRTXRemix\\Textures\\vc_bullet_tracer.dds");
     if (baseTexPath.empty() || GetFileAttributesW(baseTexPath.c_str()) == INVALID_FILE_ATTRIBUTES) {
         assetsFailed = true;
@@ -474,7 +474,8 @@ inline void Render() {
         inst.mesh = meshes[cls][bucket];
         inst.doubleSided = true;
         inst.categoryFlags = REMIXAPI_INSTANCE_CATEGORY_BIT_IGNORE_MOTION_BLUR |
-            REMIXAPI_INSTANCE_CATEGORY_BIT_IGNORE_ANTI_CULLING;
+            REMIXAPI_INSTANCE_CATEGORY_BIT_IGNORE_ANTI_CULLING |
+            REMIXAPI_INSTANCE_CATEGORY_BIT_IGNORE_OPACITY_MICROMAP;
 
         const CVector col0 = right * effectiveHalfWidth;
         const CVector col1 = t.dir * visLen;

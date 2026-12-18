@@ -1630,7 +1630,9 @@ static void PublishWetnessNoRainZones() {
         ++included;
     }
     const std::string wire = "1 " + std::to_string(included) + records;
-    if (wire != lastSent && vehremix::SetGameValue("__wetness.norain_zones_v1", wire.c_str())) {
+    static RemixQueuedFrameState s_norainChannel;
+    if (wire != lastSent && vehremix::s_iface.SetGameValue &&
+        vehremix::ApiSucceeded(s_norainChannel.Send(vehremix::s_iface, "__wetness.norain_zones_v1", wire.c_str(), "__vc.queuedGameValues.version"))) {
         lastSent = wire;
         char message[128];
         sprintf_s(message, "[VehLightsRTX] Published %u wetness no-rain zones\n", included);
@@ -1692,8 +1694,9 @@ static void RuntimePrecipitation_Update() {
     const bool newRain = newWeather == 2 || newWeather == 5;
     const int rainEnding = oldRain && !newRain && newWeather >= 0 ? 1 : 0;
     static int lastRainEnding = -1;
-    if (lastRainEnding != rainEnding &&
-        vehremix::SetGameValue("__wetness.rain_ending", rainEnding ? "1" : "0")) {
+    static RemixQueuedFrameState s_rainEndingChannel;
+    if (lastRainEnding != rainEnding && vehremix::s_iface.SetGameValue &&
+        vehremix::ApiSucceeded(s_rainEndingChannel.Send(vehremix::s_iface, "__wetness.rain_ending", rainEnding ? "1" : "0", "__vc.queuedGameValues.version"))) {
         lastRainEnding = rainEnding;
     }
 }
@@ -2247,7 +2250,50 @@ static void InstallParticleHook() {
         return;
     }
 
-    // 回退：字节补丁 trampoline
+    // 回退 1：一次性静态跳板（零售 VC 1.0 EN 入口 10 字节纯位置无关，或已有 0xE9 链式跳板），
+    // 彻底避免每次 CParticle::AddParticle 触发 4 次 VirtualProtect + memcpy。
+    const auto* entry = reinterpret_cast<const uint8_t*>(ADDR_ADDPARTICLE);
+    static constexpr uint8_t kRetailPrologue[10] = { 0x53, 0x56, 0x57, 0x55, 0x81, 0xEC, 0x98, 0x00, 0x00, 0x00 };
+    if (entry[0] == 0xE9) {
+        const uintptr_t prevTarget = ADDR_ADDPARTICLE + 5 + *reinterpret_cast<const int32_t*>(entry + 1);
+        DWORD oldProt;
+        if (VirtualProtect((void*)ADDR_ADDPARTICLE, 5, PAGE_EXECUTE_READWRITE, &oldProt)) {
+            fpAddParticleOrig = reinterpret_cast<AddParticle_t>(prevTarget);
+            memcpy(s_origParticleBytes, (void*)ADDR_ADDPARTICLE, 5);
+            *(int32_t*)(ADDR_ADDPARTICLE + 1) =
+                (int32_t)((uintptr_t)&HookedAddParticle - ADDR_ADDPARTICLE - 5);
+            VirtualProtect((void*)ADDR_ADDPARTICLE, 5, oldProt, &oldProt);
+            FlushInstructionCache(GetCurrentProcess(), (void*)ADDR_ADDPARTICLE, 5);
+            s_particleHooked = true;
+            OutputDebugStringA("[VehLightsRTX] AddParticle hook via chained JMP trampoline (MinHook unavailable)");
+            return;
+        }
+    } else if (memcmp(entry, kRetailPrologue, sizeof(kRetailPrologue)) == 0) {
+        uint8_t* tramp = reinterpret_cast<uint8_t*>(VirtualAlloc(nullptr, 16, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+        if (tramp) {
+            memcpy(tramp, kRetailPrologue, sizeof(kRetailPrologue));
+            tramp[10] = 0xE9;
+            *reinterpret_cast<int32_t*>(tramp + 11) =
+                (int32_t)((ADDR_ADDPARTICLE + sizeof(kRetailPrologue)) - (uintptr_t)(tramp + 15));
+            FlushInstructionCache(GetCurrentProcess(), tramp, 15);
+            DWORD oldProt;
+            if (VirtualProtect((void*)ADDR_ADDPARTICLE, 5, PAGE_EXECUTE_READWRITE, &oldProt)) {
+                fpAddParticleOrig = reinterpret_cast<AddParticle_t>(tramp);
+                memcpy(s_origParticleBytes, (void*)ADDR_ADDPARTICLE, 5);
+                *(uint8_t*)ADDR_ADDPARTICLE = 0xE9;
+                *(int32_t*)(ADDR_ADDPARTICLE + 1) =
+                    (int32_t)((uintptr_t)&HookedAddParticle - ADDR_ADDPARTICLE - 5);
+                VirtualProtect((void*)ADDR_ADDPARTICLE, 5, oldProt, &oldProt);
+                FlushInstructionCache(GetCurrentProcess(), (void*)ADDR_ADDPARTICLE, 5);
+                s_particleHooked = true;
+                OutputDebugStringA("[VehLightsRTX] AddParticle hook via static retail trampoline (MinHook unavailable)");
+                return;
+            }
+            VirtualFree(tramp, 0, MEM_RELEASE);
+        }
+    }
+
+    // 回退 2：未知入口字节，仅保底使用旧字节补丁并记录警告
     DWORD oldProt;
     if (!VirtualProtect((void*)ADDR_ADDPARTICLE, 5, PAGE_EXECUTE_READWRITE, &oldProt))
         return;
@@ -2257,6 +2303,7 @@ static void InstallParticleHook() {
     *(int32_t*)(ADDR_ADDPARTICLE + 1) =
         (int32_t)((uintptr_t)&HookedAddParticle - ADDR_ADDPARTICLE - 5);
     VirtualProtect((void*)ADDR_ADDPARTICLE, 5, oldProt, &oldProt);
+    OutputDebugStringA("[VehLightsRTX] WARNING: AddParticle hook fell back to per-call VirtualProtect (MinHook unavailable and prologue unrecognized)");
 }
 
 // ---------- Hook：CCoronas::RegisterCorona 贴图版 (0x542490) ----------

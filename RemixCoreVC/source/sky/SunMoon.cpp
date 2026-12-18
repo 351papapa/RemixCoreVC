@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <bridge_remix_api.h>
 #include <remix_c.h>
+#include "remix_queued_frame_state.h"
 #include "CTimer.h"
 #include "config.h"
 
@@ -562,7 +563,8 @@ void PublishNativeMoonSizeStep() {
         static_cast<char>('0' + scaleTenths / 10), '.',
         static_cast<char>('0' + scaleTenths % 10), '\0',
     };
-    if (g_remixInterface.SetGameValue("__numos.gameMoon0.diskScale", value) == REMIXAPI_ERROR_CODE_SUCCESS)
+    static RemixQueuedFrameState s_moonScaleChannel;
+    if (s_moonScaleChannel.Send(g_remixInterface, "__numos.gameMoon0.diskScale", value, "__vc.queuedGameValues.version") == REMIXAPI_ERROR_CODE_SUCCESS)
         s_lastPublishedMoonSizeStep = step;
 }
 } // namespace
@@ -624,10 +626,25 @@ static bool __fastcall FireSniperAtRenderedMoon(CWeapon* weapon, void* edx, CEnt
     const int before = *step;
     const CVector shotDirection = TheCamera.m_asCams[TheCamera.m_nActiveCam].m_vecFront;
     const bool fired = FireNativeSniper(weapon, edx, shooter);
-    if (!fired || *step != before || before < 0 || before > 7)
+    if (!fired || *step != before || before < 0 || before > 7 ||
+        shotDirection.z < 0.0f || (s_moon0EnabledStateValid && !s_moon0EnabledState))
         return fired;
 
-    const auto direction = GetRenderedMoonDirection();
+    // Cache the rendered moon aim direction briefly so rapid sniper shots do not
+    // issue a synchronous GetGameValue bridge round-trip on every trigger pull.
+    static ULONGLONG s_cachedMoonDirMs = 0;
+    static int s_cachedMoonMinute = -1;
+    static bool s_cachedMoonDirValid = false;
+    static std::optional<CVector> s_cachedMoonDir;
+    const ULONGLONG nowMs = GetTickCount64();
+    const int clockMinute = int(CClock::ms_nGameClockHours) * 60 + int(CClock::ms_nGameClockMinutes);
+    if (!s_cachedMoonDirValid || clockMinute != s_cachedMoonMinute || (nowMs - s_cachedMoonDirMs) >= 2000) {
+        s_cachedMoonDir = GetRenderedMoonDirection();
+        s_cachedMoonDirMs = nowMs;
+        s_cachedMoonMinute = clockMinute;
+        s_cachedMoonDirValid = true;
+    }
+    const auto& direction = s_cachedMoonDir;
     if (direction && shotDirection.x * direction->x + shotDirection.y * direction->y +
         shotDirection.z * direction->z > 0.997f)
         *step = (before + 1) & 7;

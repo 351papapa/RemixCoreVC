@@ -4,6 +4,7 @@
 #include "CWeather.h"
 #include "CCamera.h"
 #include "postfx_tint_state.h"
+#include "remix_queued_frame_state.h"
 #include "weather_bridge_state.h"
 #include <windows.h>
 #include <cstdio>
@@ -23,9 +24,10 @@ void PublishPostFxTint(bool cameraReady)
 {
     if (!g_remixInitialized || !g_remixInterface.SetGameValue) return;
     const bool valid = cameraReady && TheCamera.m_nBlurType == kMotionBlurLightScene;
+    static RemixQueuedFrameState s_tintChannel;
     g_postFxTintPublisher.update(valid, TheCamera.m_nBlurRed, TheCamera.m_nBlurGreen, TheCamera.m_nBlurBlue,
         [](const char* key, const char* value) {
-            return g_remixInterface.SetGameValue(key, value) == REMIXAPI_ERROR_CODE_SUCCESS;
+            return s_tintChannel.Send(g_remixInterface, key, value, "__vc.queuedGameValues.version") == REMIXAPI_ERROR_CODE_SUCCESS;
         });
 }
 } // namespace

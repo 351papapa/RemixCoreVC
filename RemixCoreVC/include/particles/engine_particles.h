@@ -19,8 +19,8 @@
 // Included after vehicle_remix_bridge.h. Reuses the existing bridge and the
 // existing AddParticle hook; does not install a second creation hook.
 namespace contactfx { inline void Install(HMODULE); inline void Render(); inline void ObserveNative(int,const CVector*); inline void Probe(const RwMatrix&); }
-namespace wallblood { inline void Hit(const CVector&,const CVector&); inline void Render(); }
-namespace bullettracers { inline void Install(HMODULE); inline void Render(); extern uint32_t observedCount; extern uint32_t renderedCount; }
+namespace wallblood { inline void Hit(const CVector&,const CVector&); inline bool Build(); inline void Render(); }
+namespace bullettracers { inline void Install(HMODULE); inline bool BuildAssets(); inline void Render(); extern uint32_t observedCount; extern uint32_t renderedCount; }
 namespace firehydrant { inline void Install(); inline void Render(); inline bool ShouldSuppressNative(int, uintptr_t); extern uint32_t activeCount; extern uint32_t suppressedNativeCount; }
 namespace gtavexplosions { inline void Install(HMODULE); inline bool BuildAssets(); inline void Render(); inline void SubmitLights(); inline void TriggerBlast(const CVector&, int, uint32_t, float, bool); inline bool IsActive(); inline bool IsNearActiveBlast(const CVector&, float); extern uint32_t triggeredCount; extern uint32_t molotovRescuedCount; }
 namespace molotovpuddle { inline bool BuildAssets(); inline void Render(); inline void SubmitLights(); inline bool IsPoolFireActive(); extern uint32_t spawnedCount; extern uint32_t activeCount; extern uint32_t drawCallsTotal; extern uint32_t drawFailCount; }
@@ -372,6 +372,8 @@ inline bool BuildAssets() {
     particlecfg::report();
     gtavexplosions::BuildAssets();
     molotovpuddle::BuildAssets();
+    wallblood::Build();
+    bullettracers::BuildAssets();
     ready = true;
     Log("Assets ready: vehicle and weapon presets; flashes use event-timed emissive meshes, smoke/impacts use GPU particles; missing optional textures retain native effects.");
     return true;
@@ -791,6 +793,11 @@ inline void __cdecl Render() {
         inst.transform.matrix[2][2] = e.nz;
         inst.transform.matrix[0][3] = e.x; inst.transform.matrix[1][3] = e.y; inst.transform.matrix[2][3] = e.z;
         if (flash) {
+            // Route muzzle-flash billboards into the unordered TLAS instead of Tlas::Opaque
+            // (and skip OMM/motion blur) so each 45 ms flash avoids opaque TLAS churn.
+            inst.categoryFlags = REMIXAPI_INSTANCE_CATEGORY_BIT_PARTICLE |
+                                 REMIXAPI_INSTANCE_CATEGORY_BIT_IGNORE_OPACITY_MICROMAP |
+                                 REMIXAPI_INSTANCE_CATEGORY_BIT_IGNORE_MOTION_BLUR;
             const auto& view = *RwFrameGetLTM(frame);
             const float scale = specs[e.kind].sizeCm[0] * presets[e.kind].meshScale * .01f / .05f;
             inst.transform.matrix[0][0]=view.right.x*scale; inst.transform.matrix[1][0]=view.right.y*scale; inst.transform.matrix[2][0]=view.right.z*scale;

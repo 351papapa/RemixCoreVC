@@ -139,9 +139,15 @@ inline unsigned Capture(tParticleSystemData* systems) {
     Poll();
     const uint64_t now = GetTickCount64();
     const uint32_t gameFrame = CTimer::m_FrameCounter;
+    const bool paused = CTimer::m_UserPause || CTimer::m_CodePause;
+    constexpr uint64_t kCapabilityRefreshIntervalMs = 10000;
     unsigned mask = 0; uint32_t submissionFrame = 0; uint64_t token = 0;
     bool haveCapabilities = false;
     if (previousHideMask && hasGameFrame && gameFrame == previousGameFrame && systems && vehremix::IsReady()) {
+        if (!paused && cachedCapsValid && cachedCapsDeviceToken == previousDeviceToken &&
+            (now - cachedCapsRefreshMs) < kCapabilityRefreshIntervalMs) {
+            return previousHideMask;
+        }
         if (!CaptureCapabilities(mask, submissionFrame, token)) return 0;
         haveCapabilities = true;
         if (submissionFrame == previousSubmissionFrame && token == previousDeviceToken) return previousHideMask;
@@ -155,12 +161,11 @@ inline unsigned Capture(tParticleSystemData* systems) {
         previousHideMask = 0;
         return 0;
     }
-    constexpr uint64_t kCapabilityRefreshIntervalMs = 2000;
     if (!haveCapabilities) {
         if (cachedCapsValid && (now - cachedCapsRefreshMs) < kCapabilityRefreshIntervalMs) {
             mask = cachedCapsMask;
             token = cachedCapsDeviceToken;
-            submissionFrame = 0;
+            submissionFrame = previousSubmissionFrame;
             haveCapabilities = true;
         } else {
             if (!CaptureCapabilities(mask, submissionFrame, token)) {
@@ -180,7 +185,6 @@ inline unsigned Capture(tParticleSystemData* systems) {
         cachedCapsDeviceToken = token;
         cachedCapsRefreshMs = now;
     }
-    const bool paused = CTimer::m_UserPause || CTimer::m_CodePause;
     // A previously accepted frame is a drawing promise, even if the live UI is toggled now.
     if (hasGameFrame && gameFrame == previousGameFrame && submissionFrame == previousSubmissionFrame && token == previousDeviceToken) {
         return previousHideMask;

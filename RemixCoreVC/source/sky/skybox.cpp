@@ -14,6 +14,7 @@
 #include "CTimer.h"
 #include "CWeather.h"
 #include "config.h"
+#include "remix_queued_frame_state.h"
 #include "VCSkyProfile.h"
 #include "SkyColorTransition.h"
 
@@ -750,8 +751,9 @@ static void PublishTwilightGradient(bool drawSky)
 
     if (strcmp(previous, value) == 0)
         return;
+    static RemixQueuedFrameState s_skyboxChannel;
     // The game value is display-only; it never changes the API solar light or timecycle.
-    if (g_remixInterface.SetGameValue("__vc.skyboxSunset.v1", value) == REMIXAPI_ERROR_CODE_SUCCESS)
+    if (s_skyboxChannel.Send(g_remixInterface, "__vc.skyboxSunset.v1", value, "__vc.queuedGameValues.version") == REMIXAPI_ERROR_CODE_SUCCESS)
         strcpy_s(previous, value);
 }
 
@@ -773,8 +775,9 @@ static void PublishSunDustColor(bool drawSky)
             static_cast<int>(m_nCurrentSunCoronaRed), static_cast<int>(m_nCurrentSunCoronaGreen),
             static_cast<int>(m_nCurrentSunCoronaBlue));
 
+    static RemixQueuedFrameState s_sunCoronaChannel;
     if (strcmp(previous, value) != 0 &&
-        g_remixInterface.SetGameValue("__vc.sunCoronaColor.v1", value) == REMIXAPI_ERROR_CODE_SUCCESS)
+        s_sunCoronaChannel.Send(g_remixInterface, "__vc.sunCoronaColor.v1", value, "__vc.queuedGameValues.version") == REMIXAPI_ERROR_CODE_SUCCESS)
         strcpy_s(previous, value);
 }
 

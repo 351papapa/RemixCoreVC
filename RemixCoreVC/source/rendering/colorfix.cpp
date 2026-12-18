@@ -5,6 +5,7 @@
 #undef REMIXCORE_HOST_API_EXPORTS
 #include "GameLogPath.h"
 #include "Config.h"
+#include "remix_queued_frame_state.h"
 /**
  * GTA Vice City - RTX Remix Vehicle Color Fix  v10 (merged into ColorFixRemixPlus)
  *
@@ -322,7 +323,8 @@ static void PublishWetStrength(unsigned int strength)
 
     char value[4] = {};
     std::to_chars(value, value + 3, strength);
-    if (g_remixInterface.SetGameValue("__vc.wetness.globalStrength", value) != REMIXAPI_ERROR_CODE_SUCCESS) {
+    static RemixQueuedFrameState s_wetStrengthChannel;
+    if (s_wetStrengthChannel.Send(g_remixInterface, "__vc.wetness.globalStrength", value, "__vc.queuedGameValues.version") != REMIXAPI_ERROR_CODE_SUCCESS) {
         s_wetStrengthRetryAfter = now + 1000;
         return;
     }

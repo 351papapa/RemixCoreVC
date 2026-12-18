@@ -8,7 +8,8 @@
 // acknowledged SetGameValue call.
 class RemixQueuedFrameState {
 public:
-    remixapi_ErrorCode Send(const remixapi_Interface& api, const char* key, const char* value) {
+    remixapi_ErrorCode Send(const remixapi_Interface& api, const char* key, const char* value,
+                            const char* versionKey = "__vc.queuedFrameState.version") {
         if (!api.SetGameValue)
             return REMIXAPI_ERROR_CODE_NOT_INITIALIZED;
 
@@ -25,7 +26,7 @@ public:
             if (now >= m_retryAfter) {
                 char version[8]{};
                 uint32_t bytes = 0;
-                const auto status = m_query("__vc.queuedFrameState.version", version, sizeof(version), &bytes);
+                const auto status = m_query(versionKey, version, sizeof(version), &bytes);
                 if (status == REMIXAPI_ERROR_CODE_SUCCESS) {
                     m_capability = bytes == 2 && version[0] == '1' && version[1] == '\0'
                         ? Capability::Supported : Capability::Unsupported;

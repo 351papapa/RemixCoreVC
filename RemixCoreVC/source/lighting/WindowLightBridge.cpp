@@ -3,6 +3,7 @@
 #include "CClock.h"
 #include "CStats.h"
 #include "CWeather.h"
+#include "remix_queued_frame_state.h"
 
 #include <windows.h>
 #include <climits>
@@ -47,7 +48,8 @@ bool PushGameValue(const char* key, const char* value)
 {
     if (!g_remixInitialized || !g_remixInterface.SetGameValue)
         return false;
-    return g_remixInterface.SetGameValue(key, value) == REMIXAPI_ERROR_CODE_SUCCESS;
+    static RemixQueuedFrameState s_channel;
+    return s_channel.Send(g_remixInterface, key, value, "__vc.queuedGameValues.version") == REMIXAPI_ERROR_CODE_SUCCESS;
 }
 
 } // namespace
