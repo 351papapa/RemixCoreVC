@@ -34,7 +34,8 @@ inline bool OpaqueLevel(uint32_t format,uint32_t width,uint32_t height,const voi
         if(aBits==~0ull)continue;
         if(bx*4+4<=width && by*4+4<=height)return false;
       }
-      if(dxt5 && block[0]==255 && block[1]==255)continue;
+      // Note: BC3/DXT5 with block[0] == block[1] == 255 takes the 6-value branch where selector 6 is alpha 0,
+      // so do not skip selector inspection here.
       uint8_t alpha[8]{};
       if(dxt5) {
         alpha[0]=block[0];alpha[1]=block[1];

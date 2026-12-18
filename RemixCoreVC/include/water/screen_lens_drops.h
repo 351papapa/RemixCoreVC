@@ -32,11 +32,15 @@ inline uint64_t cachedCapsDeviceToken = 0;
 inline uint64_t cachedCapsRefreshMs = 0;
 inline std::string wireRecordsScratch;
 
+enum class QueuedSubmit { Unknown, Supported, Unsupported };
+inline QueuedSubmit queuedSubmit = QueuedSubmit::Unknown;
+
 enum class CaptureProtocol { Unknown, Submission, Ordered };
 inline CaptureProtocol captureProtocol = CaptureProtocol::Unknown;
 
 inline void ResetCaptureDevice() {
     captureProtocol = CaptureProtocol::Unknown;
+    queuedSubmit = QueuedSubmit::Unknown;
     hasGameFrame = false;
     previousDeviceToken = 0;
     previousHideMask = 0;
@@ -226,7 +230,26 @@ inline unsigned Capture(tParticleSystemData* systems) {
     }
     const auto wire = screenlenswire::makeFrame(epoch, ++sequence, gameFrame, CTimer::m_snTimeInMilliseconds,
         paused, uint32_t(width), uint32_t(height), mask, count, records);
-    if (wire.size() > 192 * 1024 || !vehremix::SetGameValue("__lensDrops.frame_v1", wire.c_str())) {
+    bool submitted = false;
+    if (wire.size() <= 192 * 1024) {
+        if (queuedSubmit == QueuedSubmit::Unknown && vehremix::s_iface.GetGameValue && vehremix::s_iface.SetConfigVariable) {
+            char qver[8]{};
+            uint32_t qbytes = 0;
+            const auto qst = vehremix::s_iface.GetGameValue("__vc.queuedLensDrops.version", qver, sizeof(qver), &qbytes);
+            if (qst == REMIXAPI_ERROR_CODE_SUCCESS) {
+                queuedSubmit = (qbytes == 2 && qver[0] == '1' && qver[1] == '\0')
+                    ? QueuedSubmit::Supported : QueuedSubmit::Unsupported;
+            } else if (qst == REMIXAPI_ERROR_CODE_INCOMPATIBLE_VERSION) {
+                queuedSubmit = QueuedSubmit::Unsupported;
+            }
+        }
+        if (queuedSubmit == QueuedSubmit::Supported && vehremix::s_iface.SetConfigVariable) {
+            submitted = vehremix::s_iface.SetConfigVariable("__lensDrops.frame_v1", wire.c_str()) == REMIXAPI_ERROR_CODE_SUCCESS;
+        } else {
+            submitted = vehremix::SetGameValue("__lensDrops.frame_v1", wire.c_str());
+        }
+    }
+    if (!submitted) {
         cachedCapsValid = false;
         previousHideMask = 0;
         return 0;
