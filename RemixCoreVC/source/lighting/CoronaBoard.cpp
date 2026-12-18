@@ -13,6 +13,7 @@
 #include "CTimer.h"
 #include "CScene.h"
 #include "RemixLights.h"
+#include "WorldMeshModule.h"
 #include "GameLogPath.h"
 #include "ModuleLogSwitch.h"
 
@@ -1496,6 +1497,7 @@ static bool RenderBoards()
     static const float tu[4] = {  0.0f,  1.0f,  0.0f,  1.0f };
     static const float tv[4] = {  1.0f,  1.0f,  0.0f,  0.0f };
 
+    const float dMaxSq = g_cfg.dMax * g_cfg.dMax;
     for (int i = 0; i < g_lampCount && boards < kMaxBoards; i++) {
         const LampRecord& L = g_lamps[i];
         if (L.source == kSrcVehicleHead || L.source == kSrcVehicleTail) continue;
@@ -1514,8 +1516,9 @@ static bool RenderBoards()
 
         // The producer already computed the camera distance; recompute defensively
         // so a bad record cannot skew the band.
-        const float dist = sqrtf(vx * vx + vy * vy + vz * vz);
-        if (dist > g_cfg.dMax) { culledDist++; continue; }
+        const float distSq = vx * vx + vy * vy + vz * vz;
+        if (distSq > dMaxSq) { culledDist++; continue; }
+        const float dist = sqrtf(distSq);
 
         const float a = SmoothBand(dist, g_cfg.dIn0, g_cfg.dIn1)
             * (1.f - SmoothBand(dist, g_cfg.dOut0, g_cfg.dOut1));
@@ -1613,6 +1616,7 @@ static bool RenderBoards()
             inst.transform.matrix[1][2] = uz * hs; inst.transform.matrix[1][3] = L.y;
             inst.transform.matrix[2][0] = 0.0f;    inst.transform.matrix[2][1] = 0.0f;
             inst.transform.matrix[2][2] = 0.0f;    inst.transform.matrix[2][3] = L.z;
+            worldmesh::flushOrdered();
             g_remixInterface.DrawInstance(&inst);
             continue;
         }
@@ -1693,6 +1697,7 @@ static bool RenderBoards()
         // Im3D is designed for this: RwIm3DTransform once, then as many
         // RwIm3DRender* calls as needed against those vertices. The indices below
         // are therefore global (0 .. boards*4-1), not per board.
+        worldmesh::flushOrdered();
         if (RwIm3DTransform(g_verts, (RwUInt32)(boards * 4), nullptr,
             rwIM3D_VERTEXRGBA | rwIM3D_VERTEXXYZ | rwIM3D_VERTEXUV)) {
             RwIm3DRenderIndexedPrimitive(rwPRIMTYPETRILIST, g_idx, boards * 6);
@@ -1710,14 +1715,19 @@ static bool RenderBoards()
         // Extend only the flare distance band; the corona band and close fade stay unchanged.
         const float flareFadeStart = g_cfg.dIn0 * 2.f;
         const float flareFadeEnd = g_cfg.dIn1 * 2.f;
+        const float flareMaxDist = (std::min)(g_cfg.dMax, flareFadeEnd);
+        const float flareMaxDistSq = flareMaxDist * flareMaxDist;
         for (int i = 0; i < g_lampCount; ++i) {
             const LampRecord& L = g_lamps[i];
-            if (!L.lit || !std::isfinite(L.x) || !std::isfinite(L.y) || !std::isfinite(L.z)) continue;
+            if (!L.lit || (!L.starId && L.starKind != StarKind::Rectangle && L.starKind != StarKind::OtherSpot)) continue;
+            if (!std::isfinite(L.x) || !std::isfinite(L.y) || !std::isfinite(L.z)) continue;
             if (fabsf(L.x) > 6000.f || fabsf(L.y) > 6000.f || L.z < -500.f || L.z > 2000.f) continue;
             const float vx = L.x-cx, vy = L.y-cy, vz = L.z-cz;
             const float fwd = vx*fx + vy*fy + vz*fz;
             if (fwd <= 0.5f) continue;
-            const float dist = sqrtf(vx*vx + vy*vy + vz*vz);
+            const float distSq = vx*vx + vy*vy + vz*vz;
+            if (distSq > flareMaxDistSq) continue;
+            const float dist = sqrtf(distSq);
             if (dist > g_cfg.dMax || dist >= flareFadeEnd) continue;
             ++flareEligible;
             const float nx = (vx*rx + vy*ry + vz*rz) / (fwd*tanHalf);

@@ -75,8 +75,30 @@ inline bool heldOcclusion(State& s, bool blocked, uint32_t now, uint32_t holdMs)
 }
 enum class Decision { Near, Frustum, Grace, Rejected };
 
-inline Decision select(const Camera& cam, Vec p, float radius, const Settings& cfg,
-    uint32_t now, State& state) {
+struct PreparedCamera {
+    float forwardScale = 1.f;
+    float invForwardScale = 1.f;
+    float tanMargin = 0.f;
+    float normalScale[4] = {1.f, 1.f, 1.f, 1.f};
+};
+
+inline PreparedCamera prepare(const Camera& cam, const Settings& cfg) {
+    PreparedCamera p{};
+    const float* m = cam.matrix;
+    p.forwardScale = std::sqrt(m[1]*m[1]+m[5]*m[5]+m[9]*m[9]);
+    p.invForwardScale = p.forwardScale > 0.f ? (1.f / p.forwardScale) : 0.f;
+    p.tanMargin = std::tan(cfg.marginDegrees * 0.01745329252f);
+    for (int i = 0; i < 4; ++i) {
+        const Vec n = cam.normals[i];
+        const Vec wn = {m[0]*n.x+m[1]*n.y+m[2]*n.z,
+            m[4]*n.x+m[5]*n.y+m[6]*n.z,m[8]*n.x+m[9]*n.y+m[10]*n.z};
+        p.normalScale[i] = std::sqrt(dot(wn, wn));
+    }
+    return p;
+}
+
+inline Decision selectPrepared(const Camera& cam, const PreparedCamera& prep, Vec p, float radius,
+    const Settings& cfg, uint32_t now, State& state) {
     state.lastSeen = now;
     const float dx = p.x-cam.origin.x, dy = p.y-cam.origin.y;
     const float nearLimit = (state.active ? cfg.exitRadius : cfg.nearRadius) + radius;
@@ -85,19 +107,17 @@ inline Decision select(const Camera& cam, Vec p, float radius, const Settings& c
         return Decision::Near;
     }
     const float* m = cam.matrix;
-    const Vec v = {p.x*m[0]+p.y*m[4]+p.z*m[8]+m[12],
-        p.x*m[1]+p.y*m[5]+p.z*m[9]+m[13],
-        p.x*m[2]+p.y*m[6]+p.z*m[10]+m[14]};
+    const float vy = p.x*m[1]+p.y*m[5]+p.z*m[9]+m[13];
     const float pad = state.active ? cfg.exitMargin : 0.f;
-    const float forwardScale=std::sqrt(m[1]*m[1]+m[5]*m[5]+m[9]*m[9]);
-    const float forward = v.y > 0.f ? v.y/forwardScale : 0.f;
-    const float extent = radius + pad + forward * std::tan(cfg.marginDegrees * 0.01745329252f);
-    bool inside = v.y + (radius + pad)*forwardScale >= 0.f;
-    for (int i=0; inside && i<4; ++i) {
-        const Vec n = cam.normals[i];
-        const Vec worldNormal={m[0]*n.x+m[1]*n.y+m[2]*n.z,
-            m[4]*n.x+m[5]*n.y+m[6]*n.z,m[8]*n.x+m[9]*n.y+m[10]*n.z};
-        inside = dot(n,v) <= extent * std::sqrt(dot(worldNormal,worldNormal));
+    bool inside = vy + (radius + pad)*prep.forwardScale >= 0.f;
+    if (inside) {
+        const Vec v = {p.x*m[0]+p.y*m[4]+p.z*m[8]+m[12], vy,
+            p.x*m[2]+p.y*m[6]+p.z*m[10]+m[14]};
+        const float forward = vy > 0.f ? vy*prep.invForwardScale : 0.f;
+        const float extent = radius + pad + forward * prep.tanMargin;
+        for (int i=0; inside && i<4; ++i) {
+            inside = dot(cam.normals[i],v) <= extent * prep.normalScale[i];
+        }
     }
     if (inside) {
         state.active = true; state.lastInside = now;
@@ -107,5 +127,10 @@ inline Decision select(const Camera& cam, Vec p, float radius, const Settings& c
         return Decision::Grace;
     state.active = false;
     return Decision::Rejected;
+}
+
+inline Decision select(const Camera& cam, Vec p, float radius, const Settings& cfg,
+    uint32_t now, State& state) {
+    return selectPrepared(cam, prepare(cam, cfg), p, radius, cfg, now, state);
 }
 }

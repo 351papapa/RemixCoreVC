@@ -54,10 +54,14 @@ static bool g_sb_remixInitAttempted = false;
 // SetConfigVariable call returns an error and blocks in the bridge.  Latch the
 // first such error and stop entering the per-frame path for this process.
 static bool g_sb_remixApiUnavailable = false;
+static bool g_sb_hasLastSent = false;
+static char g_sb_lastSent[32] = { 0 };
 
 static void SB_DisableRemixApi() {
     g_sb_remixApiUnavailable = true;
     g_sb_remixInitialized = false;
+    g_sb_hasLastSent = false;
+    g_sb_lastSent[0] = '\0';
     memset(&g_sb_remixInterface, 0, sizeof(g_sb_remixInterface));
 }
 
@@ -67,6 +71,7 @@ static bool SB_InitRemixApi() {
     remixapi_ErrorCode status = remixapi::bridge_initRemixApi(&g_sb_remixInterface);
     if (status != REMIXAPI_ERROR_CODE_SUCCESS) return false;
     g_sb_remixInitialized = true;
+    g_sb_hasLastSent = false;
     OutputDebugStringA("[SkyBrightness] Remix API OK!");
     return true;
 }
@@ -118,6 +123,7 @@ static float SB_ReadFloat(const char* section, const char* key, float def, const
 // INI Load
 // ============================================================
 static void SB_LoadINI() {
+    g_sb_hasLastSent = false;
     char dllPath[MAX_PATH] = { 0 };
     gameroot::copyDirA(dllPath, sizeof(dllPath));
 
@@ -271,7 +277,12 @@ static void SB_Update() {
     // per-game-minute transitions.
     char buf[32];
     _snprintf_s(buf, sizeof(buf), _TRUNCATE, "%.4f", g_sb_currentBlended);
-    SB_SetConfigVariable("rtx.skyBrightness", buf);
+    if (g_sb_hasLastSent && std::strcmp(buf, g_sb_lastSent) == 0)
+        return;
+    if (SB_SetConfigVariable("rtx.skyBrightness", buf)) {
+        std::memcpy(g_sb_lastSent, buf, sizeof(g_sb_lastSent));
+        g_sb_hasLastSent = true;
+    }
 }
 
 // ============================================================
@@ -286,6 +297,9 @@ public:
             SB_LoadINI();
             ColorFix_Install();
             worldmesh::install();
+            };
+        Events::restartGameEvent += []() {
+            g_sb_hasLastSent = false;
             };
 
         // ============================================================
@@ -339,4 +353,4 @@ public:
     }
 } skyBrightnessPlugin;
 
-void CoreReloadSkyBrightness() { SB_LoadINI(); g_sb_lastWeather = -1; }
+void CoreReloadSkyBrightness() { SB_LoadINI(); g_sb_lastWeather = -1; g_sb_hasLastSent = false; }

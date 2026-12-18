@@ -34,6 +34,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <unordered_map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -210,6 +211,28 @@ class WorldMesh {
   remixapi_RetainedInterface retained{};
   remixapi_RetainedVisibilityInterface compactVisibility{};
   vcmesh::RetainedCatalog catalog;
+  std::vector<uint64_t> pendingOrderedIds;
+  static void setPendingOrderedFlag(bool value) noexcept {
+#if defined(REMIXCORE_EMBEDDED_WORLDMESH)
+    worldmesh::g_hasPendingOrdered = value;
+#else
+    (void)value;
+#endif
+  }
+  bool flushOrderedLocked() {
+    if(pendingOrderedIds.empty()) { setPendingOrderedFlag(false); return true; }
+    setPendingOrderedFlag(false);
+    if(!retainedReady || !retained.DrawOrdered) { pendingOrderedIds.clear(); return true; }
+    bool ok=true;
+    for(size_t i=0;i<pendingOrderedIds.size();i+=REMIXAPI_RETAINED_MAX_BATCH) {
+      const auto n=uint32_t((std::min)(size_t(REMIXAPI_RETAINED_MAX_BATCH), pendingOrderedIds.size()-i));
+      if(retained.DrawOrdered(epoch,n,pendingOrderedIds.data()+i)!=REMIXAPI_ERROR_CODE_SUCCESS) {
+        ++failures; ok=false; break;
+      }
+    }
+    pendingOrderedIds.clear();
+    return ok;
+  }
   vclegacy::Capture capture;
   vcasset::Cache<MeshGroup> assetCache;
   MaterialPool materialPool;
@@ -296,7 +319,14 @@ class WorldMesh {
   uint64_t orderedAlphaDraws=0;
   uint64_t zeroMaterialSurfaces=0;
   std::recursive_mutex mutex;
-  std::map<GeometryVC*, Entry> entries;
+  struct PtrHash {
+    size_t operator()(const void* p) const noexcept {
+      size_t x = reinterpret_cast<uintptr_t>(p);
+      x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; x ^= x >> 16;
+      return x;
+    }
+  };
+  std::unordered_map<GeometryVC*, Entry, PtrHash> entries;
   std::filesystem::path root, ini;
   uint64_t frame = 0, generation = 0, lastPoll = 0;
   DWORD sceneThread=0;
@@ -348,6 +378,7 @@ class WorldMesh {
   RpAtomicCallBackRender defaultCallback = nullptr;
   CEntity* activeEntity = nullptr;
   CEntity* nonRoadPassEntity = nullptr;
+  bool nonRoadSkipAtomic = false;
   RpAtomicCallBackRender activeCallback = nullptr;
   static constexpr size_t memoryBudget = 256ull * 1024 * 1024;
   void log(const std::string& text) {
@@ -442,10 +473,12 @@ class WorldMesh {
       if(entry.captureGeneration)capture.Invalidate(entry.geometry,entry.captureGeneration);
       return;
     }
+    if(!pendingOrderedIds.empty())flushOrderedLocked();
     release(entry);entries.erase(it);
   }
   void retirePreviousFrame() {
     if(!pendingRetirements)return;
+    if(!pendingOrderedIds.empty())flushOrderedLocked();
     for(auto it=entries.begin();it!=entries.end();) {
       if(it->second.retiring) {
         release(it->second);it=entries.erase(it);--pendingRetirements;
@@ -456,6 +489,7 @@ class WorldMesh {
     std::lock_guard<std::recursive_mutex> lock(mutex);
     if(sceneThread){resetScanFrame=CTimer::m_FrameCounter;sectorReset=true;}
     const auto before=destroys;clearing=true;
+    pendingOrderedIds.clear();setPendingOrderedFlag(false);
     if(retainedReady)retained.Clear(++epoch);
     clearSkins();
     catalog.clear();capture.Reset();preparation.clear();seedCursor=0;seedPending=true;
@@ -505,8 +539,8 @@ class WorldMesh {
     if(nextAssetCache!=assetCacheEnabled){clear();assetCacheEnabled=nextAssetCache;log("mesh asset cache="+std::to_string(assetCacheEnabled));}
     const bool nextOrderedAlpha=worldmesh_ini::readIntW(L"WorldMesh",L"OrderedAlpha",0,ini.c_str())==1;
     if(nextOrderedAlpha!=orderedAlpha){clear();orderedAlpha=nextOrderedAlpha;log("ordered alpha API="+std::to_string(orderedAlpha));}
-    buildBudget = std::clamp(int(worldmesh_ini::readIntW(L"WorldMesh", L"BuildsPerFrame", 2, ini.c_str())), 1, 8);
-    prewarmBuildBudget = std::clamp(int(worldmesh_ini::readIntW(L"WorldMesh", L"PrewarmBuildsPerFrame", 2, ini.c_str())), 0, 8);
+    buildBudget = std::clamp(int(worldmesh_ini::readIntW(L"WorldMesh", L"BuildsPerFrame", 2, ini.c_str())), 1, 64);
+    prewarmBuildBudget = std::clamp(int(worldmesh_ini::readIntW(L"WorldMesh", L"PrewarmBuildsPerFrame", 2, ini.c_str())), 0, 16);
     modelMin = int(worldmesh_ini::readIntW(L"WorldMesh", L"ModelMin", 0, ini.c_str()));
     modelMax = int(worldmesh_ini::readIntW(L"WorldMesh", L"ModelMax", 65535, ini.c_str()));
     diagnostics=worldmesh_ini::readIntW(L"WorldMesh",L"Diagnostics",0,ini.c_str())!=0;
@@ -722,6 +756,7 @@ class WorldMesh {
   }
   void begin() {
     std::lock_guard<std::recursive_mutex> lock(mutex);
+    if(!pendingOrderedIds.empty())flushOrderedLocked();
     sceneThread=GetCurrentThreadId();
     sceneScan=uint64_t(CTimer::m_FrameCounter)+1;
     ++frame; retirePreviousFrame();builtThisFrame = 0; prewarmedThisFrame=0; cameraSubmitted=false; poll();
@@ -789,6 +824,7 @@ class WorldMesh {
           ++it;
         }
       }
+      if(diagnostics || measureRun>0 || cpuProfile) {
       std::string line = "frame=" + std::to_string(frame) + " cached=" + std::to_string(entries.size()) +
         " vegetation_atomic="+std::to_string(vegetationAtomic)+" vegetation_retained="+std::to_string(vegetationSubmitted)+
         " bytes=" + std::to_string(bytes) + " api_draws=" + std::to_string(drawn) +
@@ -858,10 +894,12 @@ class WorldMesh {
       if(diagnostics)groupedFallbacks.report([this](int model,vcgroup::Failure failure,uint64_t hits){
         log("grouped fallback model="+std::to_string(model)+" reason="+vcgroup::Name(failure)+" hits="+std::to_string(hits));
       });
+      }
     }
   }
   void end() {
     std::lock_guard<std::recursive_mutex> lock(mutex);
+    if(!pendingOrderedIds.empty())flushOrderedLocked();
     if(sectorDiagnostics)sectorReport();
     const bool allowSector=inScene && *(const int*)0x978810==0 &&
         sceneScan==uint64_t(CTimer::m_FrameCounter)+1 && (!explicitCamera || cameraSubmitted);
@@ -1142,7 +1180,7 @@ class WorldMesh {
         s.material->pipeline || s.material->texture!=s.texture || color(s.material->color)!=s.rgba ||
         (s.texture && (s.texture->raster!=s.raster || s.texture->filterAddressing!=s.addressing));
   }
-  bool draw(CEntity* entity,DrawSite site=DrawSite::Atomic,bool* orderedAttempt=nullptr) {
+  bool draw(CEntity* entity,DrawSite site=DrawSite::Atomic,bool* orderedAttempt=nullptr,Entry* knownEntry=nullptr) {
     const bool early=site!=DrawSite::Atomic;
     const bool stockOrdered=site==DrawSite::StockOrderedBuilding;
     const bool vegetation=vegetationRetained && vegetation_ipl::owns_sm_model(entity->m_nModelIndex);
@@ -1165,21 +1203,25 @@ class WorldMesh {
     auto simple=static_cast<CSimpleModelInfo*>(model);
     if (simple->m_nVisibility!=255 || simple->m_nFlags.bAdditiveRender || simple->m_nFlags.bNoZbufferWrite) {++reasons[2];return false;}
     auto g=reinterpret_cast<GeometryVC*>(atomic->geometry);
-    const auto existing=entries.find(g);
+    Entry* foundPtr=knownEntry;
+    if(!foundPtr) {
+      auto existing=entries.find(g);
+      if(existing!=entries.end())foundPtr=&existing->second;
+    }
     if(stockOrdered) {
-      if(!orderedAttempt || existing==entries.end() || !vcordered::ownsOrderedGroups(&existing->second,entity->m_nModelIndex) ||
+      if(!orderedAttempt || !foundPtr || !vcordered::ownsOrderedGroups(foundPtr,entity->m_nModelIndex) ||
           g->locked)return false;
-    } else if(early && !canSubmitEarly(existing==entries.end()?nullptr:&existing->second))return false;
+    } else if(early && !canSubmitEarly(foundPtr))return false;
     // An unlocked/destroyed address may already name a different geometry this frame.
-    if(existing!=entries.end() && existing->second.retiring)return false;
+    if(foundPtr && foundPtr->retiring)return false;
     // Cached geometry/material pointers remain owned by RenderWare. The destroy
     // and unlock hooks retire them before their lifetime ends. Revalidate new
     // pointers, rather than making thousands of VirtualQuery syscalls per frame.
-    const bool known=existing!=entries.end() && existing->second.captureGeneration;
+    const bool known=foundPtr && foundPtr->captureGeneration;
     if ((!known && !readable(g,sizeof(*g))) || g->morphCount!=1 || g->verticesCount<=0 || g->verticesCount>maxVertices ||
         g->trianglesCount<=0 || g->trianglesCount>64000 || g->materials.numMaterials<=0 ||
         g->materials.numMaterials>64 || (g->flags&rpGEOMETRYNATIVE)) {++reasons[3];return false;}
-    if((!known || existing->second.morph!=g->morph) && !readable(g->morph,sizeof(RpMorphTarget)))return false;
+    if((!known || foundPtr->morph!=g->morph) && !readable(g->morph,sizeof(RpMorphTarget)))return false;
     if (mode==1 || !ready || (mode==3 && !retainedReady)) {++reasons[4];return false;}
     auto f=RpAtomicGetFrame(atomic); if(!f) return false;
     auto m=RwFrameGetLTM(f); if(!m) return false;
@@ -1188,7 +1230,7 @@ class WorldMesh {
     uint32_t cull=0;
     if(!pendingRenderState(D3DRS_CULLMODE,cull) ||
         (cull!=D3DCULL_NONE && cull!=D3DCULL_CW && cull!=D3DCULL_CCW)){++reasons[7];return false;}
-    auto& e=entries[g];
+    auto& e=foundPtr?*foundPtr:entries.emplace(g,Entry{}).first->second;
     if(e.direct && ((entity->m_nType!=ENTITY_TYPE_BUILDING && entity->m_nType!=ENTITY_TYPE_DUMMY) ||
         !nativePipelineSupported()))return false;
     e.seen=frame;
@@ -1229,6 +1271,7 @@ class WorldMesh {
           vegetationNextObserverRetry=frame+300;
           if(!captureReady)return false;
         }
+        if(!pendingOrderedIds.empty())flushOrderedLocked();
         if(!startCapture(g,e,cull)){e.retry=frame+30;e.failure=vcgroup::Failure::ResourceOrAdmission;++reasons[6];}return false;
       }
       const uint64_t vegetationHash=vegetation?e.captured.front().legacyDrawHash:0;
@@ -1255,7 +1298,7 @@ class WorldMesh {
             " capture_bytes="+std::to_string(e.capturedBytes)+" retry="+std::to_string(e.retry));
         ++reasons[6];groupedFallbacks.hit(entity->m_nModelIndex,e.failure);return false;
       }
-      if(vegetation)log("vegetation_mesh model="+std::to_string(entity->m_nModelIndex)+
+      if(vegetation && diagnostics)log("vegetation_mesh model="+std::to_string(entity->m_nModelIndex)+
           " legacy_hash="+std::to_string(vegetationHash)+" ordered="+std::to_string(e.needsOrder));
     }
     const bool needsOrder=e.needsOrder;
@@ -1265,16 +1308,30 @@ class WorldMesh {
     const uint32_t wetTag=getWetTag();
     if(mode==3) {
       const bool stockBackfacePass=nonRoadPassEntity==entity && !needsOrder && e.direct && cull==D3DCULL_CW;
+      auto flushCb=[this](){ return flushOrderedLocked(); };
       const auto submitOrdered=[&] {
         if(orderedAttempt)*orderedAttempt=true;
         const auto groupCount=e.groups.size();
         const bool mixed=stockOrdered && groupCount>1 && std::any_of(e.groups.begin(),e.groups.end(),
             [](const MeshGroup& g){return vclegacy::IsOpaqueBlend(g.blend);});
-        if(!catalog.submitOrdered(reinterpret_cast<uintptr_t>(entity),e.captureGeneration,groupCount,retained,epoch,retainedUpserts))return false;
+        if(!catalog.queueOrdered(reinterpret_cast<uintptr_t>(entity),e.captureGeneration,groupCount,retained,epoch,retainedUpserts,pendingOrderedIds,flushCb))return false;
+        if(!pendingOrderedIds.empty())setPendingOrderedFlag(true);
         if(stockOrdered){++orderedTaken;orderedGroupsTaken+=groupCount;orderedMulti+=groupCount>1;orderedMixed+=mixed;}
         return true;
       };
-      if(catalog.touchGroups(reinterpret_cast<uintptr_t>(entity),e.captureGeneration,e.groups.size(),
+      if(needsOrder && !stockOrdered) {
+        bool orderedOk=false;
+        if(catalog.touchAndQueueOrdered(reinterpret_cast<uintptr_t>(entity),e.captureGeneration,e.groups.size(),
+            instance.transform,instance.categoryFlags,wetTag,e.direct?int(cull==D3DCULL_NONE):-1,stockBackfacePass,
+            retained,epoch,retainedUpserts,pendingOrderedIds,flushCb,orderedOk)) {
+          if(!orderedOk){++failures;return false;}
+          if(!pendingOrderedIds.empty())setPendingOrderedFlag(true);
+          ++orderedAlphaDraws;
+          if(vegetation)++vegetationSubmitted;
+          ++handledEntityTypes[unsigned(entity->m_nType)&7];
+          ++retainedReused;++drawn;e.lastSubmittedFrame=frame;recordDirectDraw(e);return true;
+        }
+      } else if(catalog.touchGroups(reinterpret_cast<uintptr_t>(entity),e.captureGeneration,e.groups.size(),
           instance.transform,instance.categoryFlags,wetTag,e.direct?int(cull==D3DCULL_NONE):-1,stockBackfacePass)) {
         if(needsOrder && !submitOrdered()) {
           ++failures;return false;
@@ -1347,6 +1404,7 @@ class WorldMesh {
       blend.isVertexColorBakedLighting=group.blend.isVertexColorBakedLighting;
       remixapi_InstanceInfoGameSurfaceEXT surface{};surface.sType=REMIXAPI_STRUCT_TYPE_INSTANCE_INFO_GAME_SURFACE_EXT;
       surface.wetTag=wetTag;surface.pNext=&blend;instance.pNext=&surface;
+      if(!pendingOrderedIds.empty())flushOrderedLocked();
       if(api.DrawInstance(&instance)!=REMIXAPI_ERROR_CODE_SUCCESS) {
         ++failures;groupedFallbacks.hit(entity->m_nModelIndex,vcgroup::Failure::ImmediateDraw);return false;
       }
@@ -1469,27 +1527,41 @@ class WorldMesh {
     // The captured alpha packet is valid at the atomic's actual draw position.
     if(vegetationRetained && vegetation_ipl::owns_sm_model(entity->m_nModelIndex))
       return rejectEarly(origin,vcearly::Gate::Draw);
-    if(retainedOpaqueStatics && entity->m_nType!=ENTITY_TYPE_BUILDING)
+    const bool isNonRoadFast = origin==vcearly::Origin::NonRoad && !diagnostics && nonRoadPassEntity==entity;
+    const bool canSkipAtomic = isNonRoadFast && retainedOpaqueStatics;
+    if(retainedOpaqueStatics && entity->m_nType!=ENTITY_TYPE_BUILDING) {
+      if(canSkipAtomic)nonRoadSkipAtomic=true;
       return rejectEarly(origin,vcearly::Gate::Type);
-    if(entity->m_nType!=ENTITY_TYPE_BUILDING && entity->m_nType!=ENTITY_TYPE_DUMMY)
+    }
+    if(entity->m_nType!=ENTITY_TYPE_BUILDING && entity->m_nType!=ENTITY_TYPE_DUMMY) {
+      if(isNonRoadFast && entity->m_nType!=ENTITY_TYPE_OBJECT)nonRoadSkipAtomic=true;
       return rejectEarly(origin,vcearly::Gate::Type);
+    }
     auto object=entity->m_pRwObject;
-    if(!object || RwObjectGetType(object)!=rpATOMIC)return rejectEarly(origin,vcearly::Gate::Atomic);
+    if(!object || RwObjectGetType(object)!=rpATOMIC){if(isNonRoadFast)nonRoadSkipAtomic=true;return rejectEarly(origin,vcearly::Gate::Atomic);}
     auto atomic=reinterpret_cast<RpAtomic*>(object);
-    if(atomic->renderCallBack!=defaultCallback)return rejectEarly(origin,vcearly::Gate::Callback);
-    if(atomic->pipeline)return rejectEarly(origin,vcearly::Gate::Pipeline);
+    if(atomic->renderCallBack!=defaultCallback){if(isNonRoadFast)nonRoadSkipAtomic=true;return rejectEarly(origin,vcearly::Gate::Callback);}
+    if(atomic->pipeline){if(isNonRoadFast)nonRoadSkipAtomic=true;return rejectEarly(origin,vcearly::Gate::Pipeline);}
     bool budgetBlocked=false,stockOrdered=false;
     NativeEntityRender wrapped=nullptr;
+    Entry* foundEntry=nullptr;
+    std::unique_lock<std::recursive_mutex> lock(mutex);
     {
-      std::lock_guard<std::recursive_mutex> lock(mutex);
-      const auto existing=entries.find(reinterpret_cast<GeometryVC*>(atomic->geometry));
-      const Entry* entry=existing==entries.end()?nullptr:&existing->second;
+      auto existing=entries.find(reinterpret_cast<GeometryVC*>(atomic->geometry));
+      Entry* entry=existing==entries.end()?nullptr:&existing->second;
+      foundEntry=entry;
       if(!canSubmitEarly(entry)) {
         if(retainedOpaqueStatics || !orderedBuildingOwnership || !orderedAttempt || origin!=vcearly::Origin::NonRoad || mode!=3 ||
             !retainedReady || !orderedAlpha || !retained.DrawOrdered || !retained.BatchUpsert ||
             entity->m_nType!=ENTITY_TYPE_BUILDING || entity->bImBeingRendered ||
-            !vcordered::ownsOrderedGroups(entry,entity->m_nModelIndex))
+            !vcordered::ownsOrderedGroups(entry,entity->m_nModelIndex)) {
+          if(canSkipAtomic && entry && entry->groups.empty() && !entry->capturing &&
+             frame<entry->directRetry && !entry->directPrewarmFailed) nonRoadSkipAtomic=true;
+          else if(isNonRoadFast && entry && entry->groups.empty() && !entry->capturing &&
+             entry->captured.empty() && frame<entry->directRetry && frame<entry->retry &&
+             !entry->directPrewarmFailed) nonRoadSkipAtomic=true;
           return rejectEarly(origin,vcearly::Gate::Draw);
+        }
         ++orderedCandidates;
         if(!stockOrderedPath(entity,wrapped)){++orderedProofRejected;return rejectEarly(origin,vcearly::Gate::Draw);}
         stockOrdered=true;
@@ -1517,6 +1589,7 @@ class WorldMesh {
     }
     ++earlyAttempts;++counts.attempts;
     if(wrapped) {
+      lock.unlock();
       auto* base=silentBase;
       auto** slot=reinterpret_cast<void**>(base+0x3576c);
       const bool consumed=vcordered::scopedSlot(static_cast<void*>(base+0x8ee0),
@@ -1535,7 +1608,6 @@ class WorldMesh {
       if(!consumed){++orderedProofRejected;return rejectEarly(origin,vcearly::Gate::Draw);}
       return true;
     }
-    std::lock_guard<std::recursive_mutex> lock(mutex);
     CpuTimer timer(cpuProfile?&earlyTicks:nullptr);
     struct Restore {
       WorldMesh& self;CEntity* entity;bool beingRendered;
@@ -1546,18 +1618,16 @@ class WorldMesh {
     entity->bImBeingRendered=true;activeEntity=entity;activeCallback=atomic->renderCallBack;
     if(!stockOrdered)classifyEntity(entity);
     if(budgetBlocked) {
-      // The render state/classification calls ran outside the first lookup. Recheck
-      // under the draw lock so that a newly available group can still submit.
-      const auto existing=entries.find(reinterpret_cast<GeometryVC*>(atomic->geometry));
-      if(earlyBuildBudgetStops(existing==entries.end()?nullptr:&existing->second)) {
+      if(earlyBuildBudgetStops(foundEntry)) {
         ++counts.budgetAfterPass;
+        if(canSkipAtomic)nonRoadSkipAtomic=true;
         return rejectEarly(origin,vcearly::Gate::Draw);
       }
     }
     const auto buildsBefore=directVisibleBuilds,prewarmUsesBefore=directPrewarmHits;
     bool handled=false;
     try {handled=draw(entity,stockOrdered?DrawSite::StockOrderedBuilding:DrawSite::EarlyOpaque,
-        stockOrdered?orderedAttempt:nullptr);}catch(...) {++failures;return rejectEarly(origin,vcearly::Gate::Exception);}
+        stockOrdered?orderedAttempt:nullptr,foundEntry);}catch(...) {++failures;return rejectEarly(origin,vcearly::Gate::Exception);}
     if(!handled)return rejectEarly(origin,vcearly::Gate::Draw);
     earlyDirectBuilds+=directVisibleBuilds-buildsBefore;
     earlyPrewarmUses+=directPrewarmHits-prewarmUsesBefore;
@@ -1571,7 +1641,7 @@ class WorldMesh {
     // One native invocation per retained occurrence. Reentrant calls to this
     // slot, even for the same entity, transparently follow the stock thunk.
     pendingSilent=nullptr;
-    auto native=[&]{original(entity,nullptr);};
+    auto native=[&]{if(!self.pendingOrderedIds.empty())self.flushOrdered();original(entity,nullptr);};
     auto* atomic=call->atomic;
     bool handled=false,attempted=false;
     if(!self.activeEntity && !entity->bImBeingRendered &&
@@ -1595,9 +1665,11 @@ class WorldMesh {
     auto& self=get();
     struct Scope {
       CEntity*& current;CEntity* previous;
-      ~Scope(){current=previous;}
-    } scope{self.nonRoadPassEntity,self.nonRoadPassEntity};
+      bool& skip;bool prevSkip;
+      ~Scope(){current=previous;skip=prevSkip;}
+    } scope{self.nonRoadPassEntity,self.nonRoadPassEntity,self.nonRoadSkipAtomic,self.nonRoadSkipAtomic};
     self.nonRoadPassEntity=entity;
+    self.nonRoadSkipAtomic=false;
     vcordered::dispatchNonRoad(entity,self.failedOrderedBuilding,self.orderedNativeFallback,
       [&](bool& packetAttempted){return self.tryEarly(entity,vcearly::Origin::NonRoad,false,&packetAttempted);},
       [&]{self.originalNonRoad(entity);});
@@ -1623,7 +1695,10 @@ class WorldMesh {
           handled=self.activeEntity && self.draw(self.activeEntity);
         } catch(...) {++self.failures;}
       }
-      if(!handled)++self.fallback;
+      if(!handled) {
+        ++self.fallback;
+        if(!self.pendingOrderedIds.empty())self.flushOrderedLocked();
+      }
     }
     bool captured=self.captureStarted;self.captureStarted=false;
     struct CaptureEnd {vclegacy::Capture* capture;~CaptureEnd(){if(capture)capture->EndAtomic();}} end{captured?&self.capture:nullptr};
@@ -1636,13 +1711,19 @@ class WorldMesh {
     if(self.failedOrderedBuilding && self.failedOrderedBuilding==entity) {
       ++self.fallback;++self.nativeAtomicCalls;native();return;
     }
+    if(self.nonRoadPassEntity==entity && !self.diagnostics) {
+      if(self.nonRoadSkipAtomic){if(!self.pendingOrderedIds.empty())self.flushOrdered();native();return;}
+      withAtomicProxy(entity,native);
+      return;
+    }
     if(self.tryEarly(entity,vcearly::Origin::Entity,alreadyClassified))return;
     withAtomicProxy(entity,native);
   }
   template<class Native> static void withAtomicProxy(CEntity* entity,Native native) {
     auto& self=get();
-    if(entity->m_nType!=ENTITY_TYPE_BUILDING && entity->m_nType!=ENTITY_TYPE_OBJECT &&
-        entity->m_nType!=ENTITY_TYPE_DUMMY){native();return;}
+    if((self.retainedOpaqueStatics && entity->m_nType!=ENTITY_TYPE_BUILDING) ||
+        (entity->m_nType!=ENTITY_TYPE_BUILDING && entity->m_nType!=ENTITY_TYPE_OBJECT &&
+         entity->m_nType!=ENTITY_TYPE_DUMMY)){native();return;}
     CpuTimer timer(self.cpuProfile?&self.entityTicks:nullptr);
     if(self.activeEntity)self.capture.AbortAtomic();
     auto object=entity->m_pRwObject;
@@ -1736,6 +1817,8 @@ class WorldMesh {
 #endif
         installEarly(dll);installPreparation(dll);
         identifySilentPatch();
+        entries.reserve(4096);
+        pendingOrderedIds.reserve(4096);
         installed=true;log("hooks installed; shared entity funnel covers buildings, objects and dummies after classification");return;
       }
     }
@@ -1827,6 +1910,7 @@ public:
   static WorldMesh& get(){static WorldMesh* self=new WorldMesh;return *self;}
   bool installModule() { install();return installed; }
   bool isInstalled() const { return installed; }
+  void flushOrdered() { std::lock_guard<std::recursive_mutex> lock(mutex); flushOrderedLocked(); }
   void setup() {
     if(eventsRegistered)return;
     eventsRegistered=true;
@@ -1871,6 +1955,8 @@ struct Bootstrap{Bootstrap(){WorldMesh::get().setup();}} bootstrap;
 }
 #if defined(REMIXCORE_EMBEDDED_WORLDMESH)
 namespace worldmesh {
+bool g_hasPendingOrdered = false;
+void flushOrderedImpl() { WorldMesh::get().flushOrdered(); }
 void registerEvents() { WorldMesh::get().setup(); }
 bool install() { registerEvents();return WorldMesh::get().installModule(); }
 bool isInstalled() { return WorldMesh::get().isInstalled(); }

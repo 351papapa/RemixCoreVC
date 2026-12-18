@@ -205,7 +205,7 @@
     entry.bytes=payload;bytes+=payload;entry.seen=frame;
     if(activeEntity)entry.model=activeEntity->m_nModelIndex;
     if(!cacheHit)++directBuilds;
-    try {log("direct_asset model="+std::to_string(entry.model)+" surfaces="+std::to_string(entry.groups.size())+
+    if(diagnostics)try {log("direct_asset model="+std::to_string(entry.model)+" surfaces="+std::to_string(entry.groups.size())+
         " bytes="+std::to_string(payload)+" legacy_capture=0 legacy_mesh_alias=cpu_native_strip attributesV2="+
         std::to_string(attributeMode.active)+" cache_hit="+std::to_string(cacheHit));}catch(...){++failures;}
     return F::None;

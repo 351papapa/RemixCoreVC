@@ -9,6 +9,8 @@
 #include <iterator>
 #include <windows.h>
 
+#include "d3d8.hpp"
+
 namespace {
 
 // GTA Vice City 1.0 EN call sites bracketing 2D UI submission and frame present.
@@ -178,24 +180,54 @@ void ensureInjected() {
         }
     }
 
+    constexpr RwUInt32 kRwUnsetRenderState = 0xFFFFFFFFu;
+    constexpr std::uintptr_t kRwD3DDeviceAddr = 0x7897A8u;
+    IDirect3DDevice8* const d3dDevice = *reinterpret_cast<IDirect3DDevice8* const*>(kRwD3DDeviceAddr);
+
     struct D3DStateEntry {
         RwUInt32 state;
         RwUInt32 desired;
         RwUInt32 previous;
         bool changed;
+        bool canRestore;
     } d3dStates[] = {
-        {kD3DRsZWriteEnable, 0u, 0u, false},
-        {kD3DRsAlphaTestEnable, 0u, 0u, false},
-        {kD3DRsAlphaBlendEnable, 0u, 0u, false},
-        {kD3DRsFogEnable, 0u, 0u, false},
-        {kD3DRsStencilEnable, 0u, 0u, false},
-        {kD3DRsColorWriteEnable, kColorWriteRgba, 0u, false},
+        {kD3DRsZWriteEnable, 0u, 0u, false, false},
+        {kD3DRsAlphaTestEnable, 0u, 0u, false, false},
+        {kD3DRsAlphaBlendEnable, 0u, 0u, false, false},
+        {kD3DRsFogEnable, 0u, 0u, false, false},
+        {kD3DRsStencilEnable, 0u, 0u, false, false},
+        {kD3DRsColorWriteEnable, kColorWriteRgba, 0u, false, false},
+    };
+    const auto isPlausibleD3DState = [](RwUInt32 state, RwUInt32 value) {
+        if (state == kD3DRsColorWriteEnable) {
+            return (value & ~0x0Fu) == 0u;
+        }
+        return value <= 1u;
     };
     for (auto& entry : d3dStates) {
-        RwD3D8GetRenderState(entry.state, &entry.previous);
-        if (entry.previous != entry.desired) {
-            entry.changed = RwD3D8SetRenderState(entry.state, entry.desired) != FALSE;
+        RwUInt32 raw = kRwUnsetRenderState;
+        RwD3D8GetRenderState(entry.state, &raw);
+        RwUInt32 actual = raw;
+        if (raw == kRwUnsetRenderState || !isPlausibleD3DState(entry.state, raw)) {
+            DWORD devVal = 0;
+            if (!d3dDevice ||
+                FAILED(d3dDevice->GetRenderState(static_cast<D3DRENDERSTATETYPE>(entry.state), &devVal)) ||
+                !isPlausibleD3DState(entry.state, static_cast<RwUInt32>(devVal))) {
+                // Skip touching states whose live D3D value cannot be verified and restored.
+                continue;
+            }
+            actual = static_cast<RwUInt32>(devVal);
         }
+        entry.previous = actual;
+        if (actual == entry.desired) {
+            if (entry.state == kD3DRsColorWriteEnable && raw == kRwUnsetRenderState) {
+                // Seed RW's cache once so per-atomic WorldMeshVC checks avoid device GetRenderState fallbacks.
+                RwD3D8SetRenderState(kD3DRsColorWriteEnable, kColorWriteRgba);
+            }
+            continue;
+        }
+        entry.canRestore = true;
+        entry.changed = RwD3D8SetRenderState(entry.state, entry.desired) != FALSE;
     }
 
     const RwUInt32 prevPixelShader = *reinterpret_cast<const RwUInt32*>(kCachedPixelShaderAddr);
@@ -228,7 +260,7 @@ void ensureInjected() {
         RwD3D8SetPixelShader(prevPixelShader);
     }
     for (std::size_t i = std::size(d3dStates); i-- > 0;) {
-        if (d3dStates[i].changed) {
+        if (d3dStates[i].changed && d3dStates[i].canRestore) {
             RwD3D8SetRenderState(d3dStates[i].state, d3dStates[i].previous);
         }
     }

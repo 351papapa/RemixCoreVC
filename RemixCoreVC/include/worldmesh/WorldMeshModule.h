@@ -11,4 +11,7 @@ bool isInstalled();
 // Called synchronously on a live, independently validated offscreen sector node.
 // False keeps the native scan and render path for this entity.
 bool DeferOutdoorStatic(CEntity* entity);
+extern bool g_hasPendingOrdered;
+void flushOrderedImpl();
+inline void flushOrdered() { if (g_hasPendingOrdered) flushOrderedImpl(); }
 }

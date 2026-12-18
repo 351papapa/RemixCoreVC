@@ -26,6 +26,11 @@ inline bool hasGameFrame = false;
 inline uint32_t previousSubmissionFrame = 0;
 inline uint64_t previousDeviceToken = 0;
 inline unsigned previousHideMask = 0;
+inline bool cachedCapsValid = false;
+inline unsigned cachedCapsMask = 0;
+inline uint64_t cachedCapsDeviceToken = 0;
+inline uint64_t cachedCapsRefreshMs = 0;
+inline std::string wireRecordsScratch;
 
 enum class CaptureProtocol { Unknown, Submission, Ordered };
 inline CaptureProtocol captureProtocol = CaptureProtocol::Unknown;
@@ -35,6 +40,10 @@ inline void ResetCaptureDevice() {
     hasGameFrame = false;
     previousDeviceToken = 0;
     previousHideMask = 0;
+    cachedCapsValid = false;
+    cachedCapsMask = 0;
+    cachedCapsDeviceToken = 0;
+    cachedCapsRefreshMs = 0;
 }
 
 inline void Reload() {
@@ -51,6 +60,8 @@ inline void Reload() {
     loaded = true;
     configPending = wasConfigured || configuredMask != 0;
     nextCapabilityMs = 0;
+    cachedCapsValid = false;
+    cachedCapsRefreshMs = 0;
     // Keep an already accepted frame's ownership until its render frame completes.
 }
 
@@ -140,7 +151,31 @@ inline unsigned Capture(tParticleSystemData* systems) {
         previousHideMask = 0;
         return 0;
     }
-    if (!haveCapabilities && !CaptureCapabilities(mask, submissionFrame, token)) { previousHideMask = 0; return 0; }
+    constexpr uint64_t kCapabilityRefreshIntervalMs = 2000;
+    if (!haveCapabilities) {
+        if (cachedCapsValid && (now - cachedCapsRefreshMs) < kCapabilityRefreshIntervalMs) {
+            mask = cachedCapsMask;
+            token = cachedCapsDeviceToken;
+            submissionFrame = 0;
+            haveCapabilities = true;
+        } else {
+            if (!CaptureCapabilities(mask, submissionFrame, token)) {
+                cachedCapsValid = false;
+                previousHideMask = 0;
+                return 0;
+            }
+            cachedCapsValid = true;
+            cachedCapsMask = mask;
+            cachedCapsDeviceToken = token;
+            cachedCapsRefreshMs = now;
+            haveCapabilities = true;
+        }
+    } else {
+        cachedCapsValid = true;
+        cachedCapsMask = mask;
+        cachedCapsDeviceToken = token;
+        cachedCapsRefreshMs = now;
+    }
     const bool paused = CTimer::m_UserPause || CTimer::m_CodePause;
     // A previously accepted frame is a drawing promise, even if the live UI is toggled now.
     if (hasGameFrame && gameFrame == previousGameFrame && submissionFrame == previousSubmissionFrame && token == previousDeviceToken) {
@@ -156,8 +191,11 @@ inline unsigned Capture(tParticleSystemData* systems) {
     const int width = RsGlobal.maximumWidth;
     const int height = RsGlobal.maximumHeight;
     if (width <= 0 || height <= 0 || width > 32768 || height > 32768) return 0;
-    std::string records;
-    records.reserve(750 * 96);
+    wireRecordsScratch.clear();
+    if (wireRecordsScratch.capacity() < 750 * 96) {
+        wireRecordsScratch.reserve(750 * 96);
+    }
+    std::string& records = wireRecordsScratch;
     std::array<bool, 750> visited{};
     unsigned count = 0;
     for (unsigned kind = 1; kind <= 2; ++kind) {
@@ -189,6 +227,7 @@ inline unsigned Capture(tParticleSystemData* systems) {
     const auto wire = screenlenswire::makeFrame(epoch, ++sequence, gameFrame, CTimer::m_snTimeInMilliseconds,
         paused, uint32_t(width), uint32_t(height), mask, count, records);
     if (wire.size() > 192 * 1024 || !vehremix::SetGameValue("__lensDrops.frame_v1", wire.c_str())) {
+        cachedCapsValid = false;
         previousHideMask = 0;
         return 0;
     }

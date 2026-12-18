@@ -53,6 +53,37 @@ static bool s_moon0EnabledStateValid = false;
 static int s_lastPublishedMoonSizeStep = -1;
 static bool s_aimAtVisibleMoon = false;
 
+struct AtmosphereCacheSlot {
+    const char* key;
+    bool valid;
+    char value[32];
+};
+
+static AtmosphereCacheSlot s_atmoCache[6] = {
+    { "rtx.atmosphere.sunElevation", false, {} },
+    { "rtx.atmosphere.sunRotation", false, {} },
+    { "rtx.atmosphere.moon0.enabled", false, {} },
+    { "rtx.atmosphere.moon0.elevation", false, {} },
+    { "rtx.atmosphere.moon0.rotation", false, {} },
+    { "rtx.atmosphere.moon0.phase", false, {} },
+};
+
+static void ResetAtmosphereCache() {
+    for (auto& slot : s_atmoCache) {
+        slot.valid = false;
+        slot.value[0] = '\0';
+    }
+    s_moon0EnabledStateValid = false;
+}
+
+static AtmosphereCacheSlot* FindAtmosphereCacheSlot(const char* key) {
+    for (auto& slot : s_atmoCache) {
+        if (std::strcmp(slot.key, key) == 0)
+            return &slot;
+    }
+    return nullptr;
+}
+
 bool GetClassicMoonAimDirection(CVector& direction);
 
 static remixapi_LightHandle g_sunLightHandle = nullptr;
@@ -349,6 +380,7 @@ static bool InitRemixApi() {
     remixapi_ErrorCode status = remixapi::bridge_initRemixApi(&g_remixInterface);
     if (status != REMIXAPI_ERROR_CODE_SUCCESS) return false;
     g_remixInitialized = true;
+    ResetAtmosphereCache();
     return true;
 }
 
@@ -356,6 +388,7 @@ static void DisableRemixApi(remixapi_ErrorCode status) {
     if (status != REMIXAPI_ERROR_CODE_NOT_INITIALIZED) return;
     g_remixApiUnavailable = true;
     g_remixInitialized = false;
+    ResetAtmosphereCache();
     memset(&g_remixInterface, 0, sizeof(g_remixInterface));
 }
 
@@ -463,20 +496,31 @@ static RwV3d GetSmoothedSunDir() {
     return s_smoothedSunDir;
 }
 
-static bool PushAtmosphereBool(const char* key, bool v) {
+static bool PushAtmosphereCached(const char* key, const char* value) {
     if (g_remixApiUnavailable || !g_remixInitialized || !g_remixInterface.SetConfigVariable) return false;
-    const remixapi_ErrorCode status = g_remixInterface.SetConfigVariable(key, v ? "True" : "False");
-    if (status != REMIXAPI_ERROR_CODE_SUCCESS) DisableRemixApi(status);
-    return status == REMIXAPI_ERROR_CODE_SUCCESS;
+    AtmosphereCacheSlot* slot = FindAtmosphereCacheSlot(key);
+    if (slot && slot->valid && std::strcmp(slot->value, value) == 0)
+        return true;
+    const remixapi_ErrorCode status = g_remixInterface.SetConfigVariable(key, value);
+    if (status != REMIXAPI_ERROR_CODE_SUCCESS) {
+        DisableRemixApi(status);
+        return false;
+    }
+    if (slot) {
+        _snprintf_s(slot->value, sizeof(slot->value), _TRUNCATE, "%s", value);
+        slot->valid = true;
+    }
+    return true;
+}
+
+static bool PushAtmosphereBool(const char* key, bool v) {
+    return PushAtmosphereCached(key, v ? "True" : "False");
 }
 
 static bool PushAtmosphereFloat(const char* key, float v) {
-    if (g_remixApiUnavailable || !g_remixInitialized || !g_remixInterface.SetConfigVariable) return false;
     char buf[32];
     _snprintf_s(buf, sizeof(buf), _TRUNCATE, "%.4f", v);
-    const remixapi_ErrorCode status = g_remixInterface.SetConfigVariable(key, buf);
-    if (status != REMIXAPI_ERROR_CODE_SUCCESS) DisableRemixApi(status);
-    return status == REMIXAPI_ERROR_CODE_SUCCESS;
+    return PushAtmosphereCached(key, buf);
 }
 
 namespace {
@@ -638,8 +682,10 @@ static void PushAtmosphereFromSunPose(float sunElevDeg, float sunAziDeg) {
         }
     }
 
-    if (!moonShouldShow)
+    if (!moonShouldShow) {
+        for (int i = 3; i < 6; ++i) s_atmoCache[i].valid = false;
         return;
+    }
 
     float moonElevDeg = -sunElevDeg;
     float moonAziDeg = fmodf(sunAziDeg + 180.0f, 360.0f);
@@ -1139,7 +1185,7 @@ public:
             // This event precedes GenericLoad; sample only on subsequent game frames.
             s_smoothedSunDirInit = false;
             s_clockSnap.reset();
-            s_moon0EnabledStateValid = false;
+            ResetAtmosphereCache();
             s_lastPublishedMoonSizeStep = -1;
             g_lastWeather = -1;
             g_weatherFading = false;
@@ -1195,4 +1241,4 @@ public:
     }
 } sunMoonPlugin;
 
-void CoreReloadSunMoon() { LoadSunMoonINI(); g_lastWeather = -1; }
+void CoreReloadSunMoon() { LoadSunMoonINI(); g_lastWeather = -1; ResetAtmosphereCache(); }

@@ -191,19 +191,42 @@ static bool expectedCall(UINT_PTR site, UINT_PTR target) {
 }
 static bool nearbyPedClump(RpClump* clump) {
     if (!clump || offscreenPedAnimationRadiusSq <= 0.0f) return false;
-    CPool<CPed, CPlayerPed>* pool = CPools::ms_pPedPool;
-    if (!pool || !pool->m_pObjects || !pool->m_byteMap || pool->m_nSize <= 0 || pool->m_nSize > 1024)
-        return false;
-    for (int i = 0; i < pool->m_nSize; ++i) {
-        if (pool->m_byteMap[i].bEmpty) continue;
-        CPed* ped = pool->GetAt(i);
-        if (!ped || ped->m_pRwClump != clump) continue;
-        const float* p = (const float*)((const char*)ped + 0x34);
-        const float dx = p[0] - *(const float*)0x7E46B8;
-        const float dy = p[1] - *(const float*)0x7E46BC;
-        const float dz = p[2] - *(const float*)0x7E46C0;
-        return _finite(dx) && _finite(dy) && _finite(dz) &&
-            dx * dx + dy * dy + dz * dz <= offscreenPedAnimationRadiusSq;
+    struct PedClumpSlot { RpClump* clump; unsigned frame; bool nearby; };
+    static PedClumpSlot cache[512]{};
+    static unsigned cachedFrame = ~0u;
+    const unsigned curFrame = CTimer::m_FrameCounter;
+    if (cachedFrame != curFrame) {
+        cachedFrame = curFrame;
+        CPool<CPed, CPlayerPed>* pool = CPools::ms_pPedPool;
+        if (pool && pool->m_pObjects && pool->m_byteMap && pool->m_nSize > 0 && pool->m_nSize <= 1024) {
+            const float cx = *(const float*)0x7E46B8;
+            const float cy = *(const float*)0x7E46BC;
+            const float cz = *(const float*)0x7E46C0;
+            for (int i = 0; i < pool->m_nSize; ++i) {
+                if (pool->m_byteMap[i].bEmpty) continue;
+                CPed* ped = pool->GetAt(i);
+                if (!ped || !ped->m_pRwClump) continue;
+                RpClump* c = ped->m_pRwClump;
+                const float* p = (const float*)((const char*)ped + 0x34);
+                const float dx = p[0] - cx, dy = p[1] - cy, dz = p[2] - cz;
+                const bool isNear = _finite(dx) && _finite(dy) && _finite(dz) &&
+                    dx * dx + dy * dy + dz * dz <= offscreenPedAnimationRadiusSq;
+                unsigned h = (unsigned(reinterpret_cast<uintptr_t>(c)) >> 4) & 511u;
+                for (unsigned probe = 0; probe < 16; ++probe) {
+                    auto& s = cache[(h + probe) & 511u];
+                    if (s.frame != curFrame || s.clump == c) {
+                        s = { c, curFrame, isNear };
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    unsigned h = (unsigned(reinterpret_cast<uintptr_t>(clump)) >> 4) & 511u;
+    for (unsigned probe = 0; probe < 16; ++probe) {
+        const auto& s = cache[(h + probe) & 511u];
+        if (s.frame != curFrame) return false;
+        if (s.clump == clump) return s.nearby;
     }
     return false;
 }
@@ -1737,6 +1760,16 @@ static bool scanOneSector(int sx, int sy, unsigned short code, bool playerCircle
     for (int list=0;list<10;++list) {
         if(playerCircle && list>=2 && list<8)continue;
         void** node=sector[list];
+        void* batchNodes[128][3];
+        unsigned batchCount = 0;
+        auto flushBatch = [&]() {
+            if (!batchCount) return;
+            batchNodes[batchCount - 1][2] = NULL;
+            void* lists[10] = {};
+            lists[list] = batchNodes[0];
+            nativereuse::scan(lists, nullptr);
+            batchCount = 0;
+        };
         while(node) {
             void* ent=node[0]; node=(void**)node[2];
             if(*(unsigned short*)((char*)ent+0x58)==code)continue;
@@ -1749,6 +1782,7 @@ static bool scanOneSector(int sx, int sy, unsigned short code, bool playerCircle
             }
             ++scanCandidates;
             if (visibleBudgetReached()) {
+                flushBatch();
                 if(cappedFrames++==0)logText("Supplemental scan reached 1900 visible entities; stopped.\r\n");
                 return false;
             }
@@ -1756,6 +1790,15 @@ static bool scanOneSector(int sx, int sy, unsigned short code, bool playerCircle
             unsigned groupIndex = 0;
             if ((sectorfeed::scheduling || sectorfeed::statsEnabled) &&
                 sectorfeed::shouldDefer(ent, track, groupIndex, rearCull, x, y)) continue;
+            if (!track && !sectorfeed::statsEnabled) {
+                batchNodes[batchCount][0] = ent;
+                batchNodes[batchCount][1] = NULL;
+                if (batchCount > 0) batchNodes[batchCount - 1][2] = batchNodes[batchCount];
+                ++batchCount;
+                if (batchCount == 128) flushBatch();
+                continue;
+            }
+            flushBatch();
             sectorfeed::NativeProbe nativeProbe;
             const bool predicted = track && sectorfeed::nativeMode != sectorfeed::NativeMode::Off &&
                 sectorfeed::prepareNativeProbe(ent, *track, groupIndex, playerCircle, nativeProbe);
@@ -1777,6 +1820,7 @@ static bool scanOneSector(int sx, int sy, unsigned short code, bool playerCircle
                 }
             }
         }
+        flushBatch();
     }
     return true;
 }

@@ -7,8 +7,8 @@
     uint32_t bones=0; uint64_t seen=0;
     std::vector<SkinBinding> surfaces;
   };
-  std::map<GeometryVC*,SkinGeometry> skinGeometries;
-  std::map<uint64_t,SkinResource> skinResources;
+  std::unordered_map<GeometryVC*,SkinGeometry,PtrHash> skinGeometries;
+  std::unordered_map<uint64_t,SkinResource> skinResources;
   size_t skinBytes=0;
   bool skinHookAttempted=false,skinHookInstalled=false,skinHookActive=false;
   bool pairedSkinChecked=false,pairedSkinSupported=false,pairedSkinMultiDrawSupported=false,nativeSkinFrame=false;
@@ -209,9 +209,11 @@
         try { resource=skinResources.emplace(surface.key,std::move(created)).first; }
         catch(...) { releaseGroup(created.group);throw; }
         skinBytes+=payload;++creates;++skinBuilds;
-        char message[200]{};sprintf_s(message,"gpu_skin_asset key=%016llX vertices=%u indices=%u bones=%u",
-          static_cast<unsigned long long>(surface.key),unsigned(surface.vertices.size()),unsigned(surface.indices.size()),view.boneCount);
-        log(message);
+        if(diagnostics) {
+          char message[200]{};sprintf_s(message,"gpu_skin_asset key=%016llX vertices=%u indices=%u bones=%u",
+            static_cast<unsigned long long>(surface.key),unsigned(surface.vertices.size()),unsigned(surface.indices.size()),view.boneCount);
+          log(message);
+        }
       }
       auto material=surfaces[i].material;auto texture=material->texture;
       entry.surfaces.push_back({surface.key,{material,texture,texture?texture->raster:nullptr,color(material->color),
@@ -297,6 +299,7 @@
       skinPalette.cancel();
       if(!beginPairedSkinScope()) { return reject(9); }
     }
+    flushOrderedLocked();
     for(size_t i=0;i<it->second.surfaces.size();++i) {
       auto& resource=skinResources.at(it->second.surfaces[i].key);bones.pNext=&blends[i];
       remixapi_InstanceInfo instance{};instance.sType=REMIXAPI_STRUCT_TYPE_INSTANCE_INFO;instance.pNext=&bones;

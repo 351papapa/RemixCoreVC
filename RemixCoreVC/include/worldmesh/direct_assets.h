@@ -28,6 +28,13 @@ inline bool OpaqueLevel(uint32_t format,uint32_t width,uint32_t height,const voi
     if(pitch<size_t((width+3)/4)*blockSize || pitch>SIZE_MAX/((height+3)/4))return false;
     for(uint32_t by=0;by<(height+3)/4;++by)for(uint32_t bx=0;bx<(width+3)/4;++bx) {
       const auto* block=bytes+size_t(by)*pitch+size_t(bx)*blockSize;
+      if(dxt1 && Read16(block)>Read16(block+2))continue;
+      if(dxt3) {
+        uint64_t aBits=0;memcpy(&aBits,block,8);
+        if(aBits==~0ull)continue;
+        if(bx*4+4<=width && by*4+4<=height)return false;
+      }
+      if(dxt5 && block[0]==255 && block[1]==255)continue;
       uint8_t alpha[8]{};
       if(dxt5) {
         alpha[0]=block[0];alpha[1]=block[1];

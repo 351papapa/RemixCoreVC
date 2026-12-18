@@ -43,6 +43,7 @@
 #include <d3d9.h>
 #include <charconv>
 #include <cstdio>
+#include <cstring>
 #include <cmath>
 #include <string_view>
 #include <vector>
@@ -1904,17 +1905,63 @@ static RwV3d MoonLink_Slerp(RwV3d a, RwV3d b, float t)
     return result;
 }
 
+static bool s_moonLinkShownState = false;
+static bool s_moonLinkShownValid = false;
+
+struct MoonLinkFloatCache {
+    const char* key;
+    bool valid;
+    char value[32];
+};
+
+static MoonLinkFloatCache s_moonLinkFloatCache[3] = {
+    { "rtx.atmosphere.moon0.elevation", false, {} },
+    { "rtx.atmosphere.moon0.rotation", false, {} },
+    { "rtx.atmosphere.moon0.phase", false, {} },
+};
+
+static void MoonLink_ResetCache() {
+    s_moonLinkShownValid = false;
+    for (auto& entry : s_moonLinkFloatCache) {
+        entry.valid = false;
+        entry.value[0] = '\0';
+    }
+}
+
 static bool MoonLink_PushFloat(const char* key, float v)
 {
-    if (!g_remixInitialized || !g_remixInterface.SetConfigVariable) return false;
+    if (!g_remixInitialized || !g_remixInterface.SetConfigVariable) {
+        MoonLink_ResetCache();
+        return false;
+    }
     char buf[32];
     _snprintf_s(buf, sizeof(buf), _TRUNCATE, "%.4f", v);
-    return g_remixInterface.SetConfigVariable(key, buf) == REMIXAPI_ERROR_CODE_SUCCESS;
+    MoonLinkFloatCache* slot = nullptr;
+    for (auto& entry : s_moonLinkFloatCache) {
+        if (std::strcmp(entry.key, key) == 0) {
+            slot = &entry;
+            break;
+        }
+    }
+    if (slot && slot->valid && std::strcmp(slot->value, buf) == 0)
+        return true;
+    if (g_remixInterface.SetConfigVariable(key, buf) != REMIXAPI_ERROR_CODE_SUCCESS) {
+        if (slot) slot->valid = false;
+        return false;
+    }
+    if (slot) {
+        _snprintf_s(slot->value, sizeof(slot->value), _TRUNCATE, "%s", buf);
+        slot->valid = true;
+    }
+    return true;
 }
 
 static bool MoonLink_PushBool(const char* key, bool v)
 {
-    if (!g_remixInitialized || !g_remixInterface.SetConfigVariable) return false;
+    if (!g_remixInitialized || !g_remixInterface.SetConfigVariable) {
+        MoonLink_ResetCache();
+        return false;
+    }
     return g_remixInterface.SetConfigVariable(key, v ? "True" : "False") == REMIXAPI_ERROR_CODE_SUCCESS;
 }
 
@@ -1942,12 +1989,12 @@ static void MoonLink_LoadINI()
     g_moonLinkFixedPos = readF("FixedPosition", 0.0f) != 0.0f;
 }
 
-static bool s_moonLinkShownState = false;
-static bool s_moonLinkShownValid = false;
-
 static void MoonLink_Update()
 {
-    if (!g_remixInitialized) return;
+    if (!g_remixInitialized) {
+        MoonLink_ResetCache();
+        return;
+    }
     MoonLink_LoadINI();
     if (!g_moonLinkEnable) return;
 
@@ -2039,7 +2086,12 @@ static void MoonLink_Update()
             s_moonLinkShownValid = true;
         }
     }
-    if (!visible) return;
+    if (!visible) {
+        for (auto& entry : s_moonLinkFloatCache) {
+            entry.valid = false;
+        }
+        return;
+    }
 
     MoonLink_PushFloat("rtx.atmosphere.moon0.elevation", elev);
     MoonLink_PushFloat("rtx.atmosphere.moon0.rotation", azi);
@@ -2452,6 +2504,7 @@ public:
             WindowLightBridge_ResetForLoad();
             s_moonLinkSmoothedInit = false;
             s_moonLinkClockSnap.reset();
+            MoonLink_ResetCache();
         };
 
         Events::gameProcessEvent += []() {

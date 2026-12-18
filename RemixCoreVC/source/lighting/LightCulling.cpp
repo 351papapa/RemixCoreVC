@@ -16,6 +16,7 @@
 namespace {
 citycull::Settings settings;
 citycull::Camera camera{};
+citycull::PreparedCamera preparedCamera{};
 std::unordered_map<uint64_t, citycull::State> states;
 bool valid = false;
 const char* decisionReason="unavailable";
@@ -149,6 +150,7 @@ void LightCulling_LoadConfig(const char* path) {
     invalidCameraRadius=readFloat(path,"InvalidCameraRadius",600.f,settings.exitRadius,10000.f);
     LightRay_LoadConfig(path);
     states.clear();
+    states.reserve(4096);
     if (settings.diagnostics) {
         if (FILE* f = modulelog::open<modulelog::RtxLights>("LightCulling.log", "a")) {
             fprintf(f,"[v3 config] enabled=%d near=%.1f exit=%.1f marginDeg=%.1f exitMargin=%.1f influence=%.1f/%.1f/%.1f graceMs=%u\n",
@@ -164,7 +166,7 @@ void LightCulling_BeginFrame() {
     valid=settings.enabled && readCamera();
     ++frames;
     if (settings.enabled && !valid) { ++invalidFrames; selectFallbackPosition(); }
-    if (valid) { lastGood=camera; haveLastGood=true; }
+    if (valid) { lastGood=camera; haveLastGood=true; preparedCamera=citycull::prepare(camera, settings); }
     if (corebench::enabled(corebench::Culling)) LightRay_BeginFrame(now);
 }
 
@@ -190,8 +192,15 @@ bool LightCulling_Allow(uint64_t hash,float x,float y,float z,CityLightKind kind
     }
     const float radius=kind==CityLightKind::Rect ? settings.rectInfluence
         : (kind==CityLightKind::Disk ? settings.diskInfluence : settings.sphereInfluence);
-    auto& state=states[hash];
-    switch (citycull::select(camera,{x,y,z},radius,settings,now,state)) {
+    const auto it=states.find(hash);
+    citycull::State scratch{};
+    citycull::State* statePtr = (it != states.end()) ? &it->second : &scratch;
+    const auto dec = citycull::selectPrepared(camera, preparedCamera, {x,y,z}, radius, settings, now, *statePtr);
+    if (dec == citycull::Decision::Rejected) {
+        ++rejectedCount; return decision(false,"frustum-out");
+    }
+    citycull::State& state = (it != states.end()) ? it->second : states.emplace(hash, scratch).first->second;
+    switch (dec) {
     case citycull::Decision::Near:
         state.occlusionPending=false; ++nearCount; return decision(true,"near");
     case citycull::Decision::Frustum: {

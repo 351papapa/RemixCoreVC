@@ -52,17 +52,11 @@ int g_frameCounter = 0;
 // Last frame in which a light was inside the frustum. This is separate from
 // CachedLight::frameLastUsed so a grace-period keep cannot keep stale bridge
 // entries alive forever.
-static std::unordered_map<uint64_t, int> g_cullLastVisibleFrame;
-// A source can still exist while its light is outside the current frustum.
-// Keep that activity separate from frameLastUsed (which only means visible)
-// so frustum rejection cannot make the cache dim/destroy/recreate the same
-// handle every few frames.
-static std::unordered_map<uint64_t, int> g_cullLastObservedFrame;
-// A light that was forced visible by NearKeepRadius stays visible until it
-// leaves NearExitRadius, even when the current camera frustum rejects it.
-// Without this latch the NearExitRadius INI value was silently ignored and a
-// light could pop as soon as it crossed the keep radius.
-static std::unordered_set<uint64_t> g_cullNearLatched;
+struct CullFrames {
+    int observed = 0;
+    int visible = 0;
+};
+static std::unordered_map<uint64_t, CullFrames> g_cullFrames;
 static unsigned int g_cullTested = 0;
 static unsigned int g_cullRejected = 0;
 static unsigned int g_cullGraceKept = 0;
@@ -75,13 +69,18 @@ static bool LightVisible(uint64_t hash, float px, float py, float pz,
     if (!std::isfinite(px) || !std::isfinite(py) || !std::isfinite(pz)) return true;
 
     ++g_cullTested;
-    g_cullLastObservedFrame[hash] = g_frameCounter;
+    auto cullIt = g_cullFrames.find(hash);
+    if (cullIt != g_cullFrames.end())
+        cullIt->second.observed = g_frameCounter;
     const bool allowed = LightCulling_Allow(hash, px, py, pz, kind, moving);
 #if REMIX_LIGHT_TRANSITION_TRACE
     LightTraceDecision(hash,px,py,pz,allowed,LightCulling_LastReason());
 #endif
     if (allowed) {
-        g_cullLastVisibleFrame[hash] = g_frameCounter;
+        if (cullIt != g_cullFrames.end())
+            cullIt->second.visible = g_frameCounter;
+        else
+            g_cullFrames.emplace(hash, CullFrames{g_frameCounter, g_frameCounter});
         ++g_cullAccepted;
     } else {
         ++g_cullRejected;
@@ -910,9 +909,7 @@ static void ResetSpotSphereCache() {
     for (auto& entry : g_spotSphereCache) {
         if (entry.second.handle && g_remixInitialized && g_remixInterface.DestroyLight)
             g_remixInterface.DestroyLight(entry.second.handle);
-        g_cullLastVisibleFrame.erase(entry.first);
-        g_cullLastObservedFrame.erase(entry.first);
-        g_cullNearLatched.erase(entry.first);
+        g_cullFrames.erase(entry.first);
     }
     g_spotSphereCache.clear();
 }
@@ -1763,9 +1760,9 @@ void SubmitAll() {
         // Use the newest visible/observed timestamp for GC so culling alone
         // never dims or destroys a live light handle.
         int lastActivity = it->second.frameLastUsed;
-        auto observed = g_cullLastObservedFrame.find(it->first);
-        if (observed != g_cullLastObservedFrame.end() && observed->second > lastActivity)
-            lastActivity = observed->second;
+        auto cullIt = g_cullFrames.find(it->first);
+        if (cullIt != g_cullFrames.end() && cullIt->second.observed > lastActivity)
+            lastActivity = cullIt->second.observed;
         int unusedFrames = g_frameCounter - lastActivity;
 
         // A source can be observed every frame while remaining outside the
@@ -1774,18 +1771,15 @@ void SubmitAll() {
         // has stayed outside for a short hysteresis window, release it; the
         // normal source pass recreates it when the camera comes back.
         if (g_lightCullingEnabled) {
-            auto visible = g_cullLastVisibleFrame.find(it->first);
             const int cullRetainFrames = 8; // ~133ms at 60 Hz
-            if (visible != g_cullLastVisibleFrame.end() &&
-                g_frameCounter - visible->second > cullRetainFrames) {
+            if (cullIt != g_cullFrames.end() &&
+                g_frameCounter - cullIt->second.visible > cullRetainFrames) {
                 if (it->second.handle) {
                     LightTraceDestroy(it->first,lastActivity>=g_frameCounter-1 ? "culled" : "source-absent");
                     SourceLogLifecycle("CACHE_DESTROY", it->first);
                     g_remixInterface.DestroyLight(it->second.handle);
                 }
-                g_cullLastVisibleFrame.erase(it->first);
-                g_cullLastObservedFrame.erase(it->first);
-                g_cullNearLatched.erase(it->first);
+                g_cullFrames.erase(cullIt);
                 it = g_lightCache.erase(it);
                 continue;
             }
@@ -1797,9 +1791,8 @@ void SubmitAll() {
                 SourceLogLifecycle("CACHE_DESTROY", it->first);
                 g_remixInterface.DestroyLight(it->second.handle);
             }
-            g_cullLastVisibleFrame.erase(it->first);
-            g_cullLastObservedFrame.erase(it->first);
-            g_cullNearLatched.erase(it->first);
+            if (cullIt != g_cullFrames.end())
+                g_cullFrames.erase(cullIt);
             it = g_lightCache.erase(it);
         }
         else if (unusedFrames > DIM_AFTER_FRAMES && !g_lightCullingEnabled) {
@@ -1822,9 +1815,7 @@ void SubmitAll() {
                 SourceLogLifecycle("CACHE_DESTROY", logHash);
                 g_remixInterface.DestroyLight(sit->second.handle);
             }
-            g_cullLastVisibleFrame.erase(sit->first);
-            g_cullLastObservedFrame.erase(sit->first);
-            g_cullNearLatched.erase(sit->first);
+            g_cullFrames.erase(sit->first);
             sit = g_searchlightCache.erase(sit);
         }
         else {
@@ -1836,17 +1827,16 @@ void SubmitAll() {
     auto spit = g_spotSphereCache.begin();
     while (spit != g_spotSphereCache.end()) {
         int lastActivity = spit->second.frameLastUsed;
-        auto observed = g_cullLastObservedFrame.find(spit->first);
-        if (observed != g_cullLastObservedFrame.end() && observed->second > lastActivity)
-            lastActivity = observed->second;
+        auto cullIt = g_cullFrames.find(spit->first);
+        if (cullIt != g_cullFrames.end() && cullIt->second.observed > lastActivity)
+            lastActivity = cullIt->second.observed;
         int unusedFrames = g_frameCounter - lastActivity;
         bool evict = unusedFrames > evictAfterFrames ||
             (!g_lightCullingEnabled && unusedFrames > DIM_AFTER_FRAMES);
         if (!evict && g_lightCullingEnabled) {
-            auto visible = g_cullLastVisibleFrame.find(spit->first);
             const int cullRetainFrames = 8;
-            if (visible != g_cullLastVisibleFrame.end() &&
-                g_frameCounter - visible->second > cullRetainFrames) {
+            if (cullIt != g_cullFrames.end() &&
+                g_frameCounter - cullIt->second.visible > cullRetainFrames) {
                 evict = true;
             }
         }
@@ -1856,9 +1846,8 @@ void SubmitAll() {
                 SourceLogLifecycle("CACHE_DESTROY", spit->first);
                 g_remixInterface.DestroyLight(spit->second.handle);
             }
-            g_cullLastVisibleFrame.erase(spit->first);
-            g_cullLastObservedFrame.erase(spit->first);
-            g_cullNearLatched.erase(spit->first);
+            if (cullIt != g_cullFrames.end())
+                g_cullFrames.erase(cullIt);
             spit = g_spotSphereCache.erase(spit);
         }
         else {

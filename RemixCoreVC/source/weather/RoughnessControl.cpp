@@ -6,6 +6,7 @@
 #include <windows.h>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <cmath>
 
 // ============================================================
@@ -38,24 +39,31 @@ static float g_lastWrittenLegacy = 0.0f;
 static float g_lastWrittenPBR = 0.0f;
 static int   g_lastWrittenArea = -1;
 static DWORD g_lastWrittenTick = 0;
+static char  g_lastWrittenLegacyStr[32] = { 0 };
+static char  g_lastWrittenPBRStr[32] = { 0 };
 
-static void WriteRoughnessIfChanged(float legacy, float pbr, int area)
+static void WriteRoughnessIfChanged(float legacy, float pbr, int area, bool fading)
 {
-    // SetConfigVariable crosses the game/runtime bridge and takes a mutex. The
-    // previous code did two synchronous writes on every drawing event even when
-    // weather and the indoor/outdoor state were unchanged. That turned a stable
-    // rain frame into periodic CPU stalls. Keep the transition smooth, but only
-    // send values when they materially changed.
-    if (g_haveWrittenValues && area == g_lastWrittenArea) {
-        const float delta = (fabsf(legacy - g_lastWrittenLegacy) > fabsf(pbr - g_lastWrittenPBR))
-            ? fabsf(legacy - g_lastWrittenLegacy) : fabsf(pbr - g_lastWrittenPBR);
-        if (delta < 0.0015f && DWORD(GetTickCount() - g_lastWrittenTick) < 50)
-            return;
-    }
+    if (!g_remixInterface.SetConfigVariable)
+        return;
 
     char legacyStr[32], pbrStr[32];
     _snprintf_s(legacyStr, sizeof(legacyStr), _TRUNCATE, "%f", legacy);
     _snprintf_s(pbrStr, sizeof(pbrStr), _TRUNCATE, "%f", pbr);
+
+    if (g_haveWrittenValues && area == g_lastWrittenArea) {
+        if (std::strcmp(legacyStr, g_lastWrittenLegacyStr) == 0 &&
+            std::strcmp(pbrStr, g_lastWrittenPBRStr) == 0)
+            return;
+
+        if (fading) {
+            const float delta = (fabsf(legacy - g_lastWrittenLegacy) > fabsf(pbr - g_lastWrittenPBR))
+                ? fabsf(legacy - g_lastWrittenLegacy) : fabsf(pbr - g_lastWrittenPBR);
+            if (delta < 0.0015f && DWORD(GetTickCount() - g_lastWrittenTick) < 50)
+                return;
+        }
+    }
+
     const remixapi_ErrorCode hrLegacy = g_remixInterface.SetConfigVariable(
         "rtx.legacyMaterial.roughnessConstant", legacyStr);
     const remixapi_ErrorCode hrPbr = g_remixInterface.SetConfigVariable(
@@ -65,6 +73,8 @@ static void WriteRoughnessIfChanged(float legacy, float pbr, int area)
         g_lastWrittenPBR = pbr;
         g_lastWrittenArea = area;
         g_lastWrittenTick = GetTickCount();
+        std::memcpy(g_lastWrittenLegacyStr, legacyStr, sizeof(g_lastWrittenLegacyStr));
+        std::memcpy(g_lastWrittenPBRStr, pbrStr, sizeof(g_lastWrittenPBRStr));
         g_haveWrittenValues = true;
     }
 }
@@ -155,7 +165,7 @@ void RoughnessControl_Update()
 
     // Indoor: use default roughness values, weather has no effect
     if (CGame::currArea != 0) {
-        WriteRoughnessIfChanged(g_defaultLegacyRoughness, g_defaultPBRRoughnessScale, CGame::currArea);
+        WriteRoughnessIfChanged(g_defaultLegacyRoughness, g_defaultPBRRoughnessScale, CGame::currArea, false);
         return;
     }
 
@@ -198,5 +208,5 @@ void RoughnessControl_Update()
         }
     }
 
-    WriteRoughnessIfChanged(g_blendedLegacyRoughness, g_blendedPBRRoughnessScale, 0);
+    WriteRoughnessIfChanged(g_blendedLegacyRoughness, g_blendedPBRRoughnessScale, 0, g_fading);
 }

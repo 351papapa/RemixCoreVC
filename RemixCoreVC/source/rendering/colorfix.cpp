@@ -40,6 +40,7 @@
 #include <vector>
 
 #include "colorfix.h"
+#include "WorldMeshModule.h"
 #include "DiagnosticLog.h"
 #include "CEntity.h"
 #include "CVehicle.h"
@@ -664,6 +665,7 @@ static tDrawIP oDrawIP = nullptr;
 static int __cdecl hkDrawIP(unsigned int pt, unsigned int mi,
     unsigned int nv, unsigned int si, unsigned int ni)
 {
+    worldmesh::flushOrdered();
     // WetTagProbe (Milestone 0): push wet tag over IPC only when it changes.
     SyncWetTag();
 
@@ -685,6 +687,7 @@ static tDrawP oDrawP = nullptr;
 
 static int __cdecl hkDrawP(unsigned int pt, unsigned int sv, unsigned int nv)
 {
+    worldmesh::flushOrdered();
     // WetTagProbe (Milestone 0): push wet tag over IPC only when it changes.
     SyncWetTag();
 
