@@ -1,4 +1,5 @@
 #include "AirtrainContrails.h"
+#include "RtxUiInjection.h"
 #include "CoreBisection.h"
 #include "CoreIniMigration.h"
 #include "WorldMeshModule.h"
@@ -28,14 +29,15 @@ public:
             vc_dff_capture::install();
             vc_native_water::install();
             airtrain_contrails::install();
+            rtx_ui_injection::install();
             if (RsGlobal.ps) vc_settings::start(RsGlobal.ps->window);
         };
-        plugin::Events::shutdownRwEvent += [] { airtrain_contrails::shutdown(); vc_settings::stop(); };
+        plugin::Events::shutdownRwEvent += [] { rtx_ui_injection::onDeviceLost(); airtrain_contrails::shutdown(); vc_settings::stop(); };
         plugin::Events::gameProcessEvent.before += [] { nativeipl::live::pump(); };
         plugin::Events::gameProcessEvent += [] { vc_settings::pollInput(); vc_native_water::poll(); };
         plugin::Events::drawHudEvent.after += [] { vc_settings::drawHud(); };
-        plugin::Events::d3dLostEvent.before += [] { vc_settings::invalidateDevice(); };
-        plugin::Events::d3dResetEvent.after += [] { vc_settings::resetDevice(); };
+        plugin::Events::d3dLostEvent.before += [] { rtx_ui_injection::onDeviceLost(); vc_settings::invalidateDevice(); };
+        plugin::Events::d3dResetEvent.after += [] { rtx_ui_injection::onDeviceReset(); vc_settings::resetDevice(); };
         // CGame::Process calls CPad::UpdatePads at this SDK-identified call site.
         static plugin::CdeclEvent<plugin::AddressListMulti<0x4A4412, GAME_10EN, plugin::H_CALL,
             0x4A4432, GAME_11EN, plugin::H_CALL, 0x4A42D2, GAME_STEAM, plugin::H_CALL>,
