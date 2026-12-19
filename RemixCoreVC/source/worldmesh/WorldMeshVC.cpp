@@ -367,6 +367,11 @@ class WorldMesh {
   size_t bytes = 0, readyCaptureBytes=0;
   uint64_t captureInvalidations=0;
   int mode = 0, buildBudget = 2, builtThisFrame = 0, maxVertices = 32000;
+  int directAttemptsThisFrame = 0, cacheReattachesThisFrame = 0, recoveryFramesLeft = 0;
+  bool lastCutsceneState = false, cutsceneStateKnown = false;
+  int lastAreaState = 0;
+  int activeBuildBudget() const { return recoveryFramesLeft > 0 ? (std::max)(buildBudget, 48) : buildBudget; }
+  int activePrewarmBudget() const { return recoveryFramesLeft > 0 ? (std::max)(prewarmBuildBudget, 12) : prewarmBuildBudget; }
   int modelMin = 0, modelMax = 65535;
   bool diagnostics = false;
   bool installed = false, ready = false, inScene = false, capabilityLogged = false;
@@ -497,6 +502,24 @@ class WorldMesh {
     entries.clear();bytes=0;pendingRetirements=0;
     assetCache.clear([this](MeshGroup& group){releaseGroup(group);});materialPool.clear();clearing=false;
     if(destroys!=before)log("cache cleared; destroyed="+std::to_string(destroys-before)+" live_bytes=0");
+  }
+  void clearForRestart() {
+    std::lock_guard<std::recursive_mutex> lock(mutex);
+    if(sceneThread){resetScanFrame=CTimer::m_FrameCounter;sectorReset=true;}
+    const auto before=destroys;
+    pendingOrderedIds.clear();setPendingOrderedFlag(false);
+    if(retainedReady)retained.Clear(++epoch);
+    clearSkins();
+    catalog.clear();capture.Reset();preparation.clear();seedCursor=0;seedPending=true;
+    // Keep clearing=false so valid API-only MeshGroups (and their shared MaterialPool leases)
+    // move into assetCache instead of destroying/recreating static world meshes on save load.
+    for (auto& pair : entries) release(pair.second);
+    entries.clear();bytes=0;pendingRetirements=0;
+    recoveryFramesLeft=120;
+    if(destroys!=before || assetCache.size())
+      log("restart clear; preserved_cached="+std::to_string(assetCache.size())+
+          " cached_bytes="+std::to_string(assetCache.bytes())+
+          " destroyed="+std::to_string(destroys-before));
   }
   void poll() {
     auto now = GetTickCount64(); if (now - lastPoll < 1000) return;
@@ -759,7 +782,21 @@ class WorldMesh {
     if(!pendingOrderedIds.empty())flushOrderedLocked();
     sceneThread=GetCurrentThreadId();
     sceneScan=uint64_t(CTimer::m_FrameCounter)+1;
-    ++frame; retirePreviousFrame();builtThisFrame = 0; prewarmedThisFrame=0; cameraSubmitted=false; poll();
+    ++frame; retirePreviousFrame();builtThisFrame = 0; prewarmedThisFrame=0; directAttemptsThisFrame=0; cacheReattachesThisFrame=0; cameraSubmitted=false; poll();
+    {
+      const bool cutNow = *reinterpret_cast<const unsigned char*>(0xA10B63) != 0;
+      const int areaNow = *reinterpret_cast<const int*>(0x978810);
+      if (!cutsceneStateKnown) {
+        cutsceneStateKnown = true;
+        lastCutsceneState = cutNow;
+        lastAreaState = areaNow;
+      } else if (cutNow != lastCutsceneState || areaNow != lastAreaState) {
+        lastCutsceneState = cutNow;
+        lastAreaState = areaNow;
+        if (recoveryFramesLeft < 90) recoveryFramesLeft = 90;
+      }
+      if (recoveryFramesLeft > 0) --recoveryFramesLeft;
+    }
     for(auto& done:capture.PollCompleted()) {
       auto it=entries.find(reinterpret_cast<GeometryVC*>(done.geometry));
       if(it==entries.end() || it->second.captureGeneration!=done.generation)continue;
@@ -1252,7 +1289,7 @@ class WorldMesh {
     if(retainedOpaqueStatics && !vegetation && (!e.direct || e.needsOrder))return false;
     if(early && e.groups.empty())return false;
     if (e.groups.empty()) {
-      if(frame<e.retry || builtThisFrame>=buildBudget || e.capturing) {
+      if(frame<e.retry || builtThisFrame>=activeBuildBudget() || e.capturing) {
         ++reasons[5];
         groupedFallbacks.hit(entity->m_nModelIndex,frame<e.retry?e.failure:(e.capturing?vcgroup::Failure::WaitingCapture:vcgroup::Failure::BuildBudget));
         return false;
@@ -1474,7 +1511,7 @@ class WorldMesh {
     }
   }
   bool earlyBuildBudgetStops(const Entry* entry) const {
-    if(builtThisFrame<buildBudget)return false;
+    if(builtThisFrame<activeBuildBudget())return false;
     if(!entry)return true;
     // Never bypass capture, retry, prewarm or geometry-lifetime bookkeeping.
     return entry->groups.empty() && entry->captureGeneration==0 && entry->directRetry==0 &&
@@ -1943,7 +1980,7 @@ public:
       self.validation.tick();
     };
     plugin::Events::renderSceneEvent.after += []{get().end();};
-    plugin::Events::restartGameEvent.before += []{get().validation.restore();get().clear();};
+    plugin::Events::restartGameEvent.before += []{get().validation.restore();get().clearForRestart();};
     plugin::Events::shutdownRwEvent.before += []{get().validation.restore();get().inScene=false;get().clear();get().closeOpaqueWorldState();};
     plugin::Events::d3dLostEvent.before += []{get().inScene=false;get().clear();get().closeOpaqueWorldState();get().ready=false;get().retainedReady=false;get().retainedFault=false;};
     plugin::Events::d3dResetEvent.after += []{get().clear();get().closeOpaqueWorldState();get().ready=false;get().retainedReady=false;get().retainedFault=false;};

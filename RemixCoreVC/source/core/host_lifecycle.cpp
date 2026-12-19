@@ -13,16 +13,62 @@
 #include "plugin.h"
 #include "RenderWare.h"
 #include "settings_panel/Panel.h"
+#include <cstdio>
+#include <cstdint>
 #include <windows.h>
 namespace vegetation_ipl { void install(); }
 namespace waterlab { bool install(); }
 namespace {
+void sanitizeSaveSlotsForVanillaFont() {
+    // Vanilla VC 1.0 CFont::GetNumberLines (0x550C70) indexes a 210-entry ASCII width table
+    // without bounds checks; CJK/non-Latin UTF-16 save titles (e.g. from wm_vcchs.asi) hang
+    // infinitely at 0x550DDF if wm_vcchs.asi is later disabled. Step aside whenever a CJK font
+    // hook is active.
+    if (GetModuleHandleA("wm_vcchs.asi") != nullptr) return;
+    if (*reinterpret_cast<const uint8_t*>(0x550C70) == 0xE9 ||
+        *reinterpret_cast<const uint8_t*>(0x551040) == 0xE9) return;
+    constexpr uintptr_t kSlotFileNameBase = 0x7DC148;
+    constexpr size_t    kSlotFileNameStride = 0x208;
+    constexpr uintptr_t kSlotSaveDateBase = 0x8121F8;
+    constexpr size_t    kSlotSaveDateStride = 0x8C;
+    for (int slot = 0; slot < 8; ++slot) {
+        auto* title = reinterpret_cast<uint16_t*>(kSlotFileNameBase + size_t(slot) * kSlotFileNameStride);
+        bool hasNonLatin = false;
+        for (int i = 0; i < 24 && title[i] != 0; ++i) {
+            if (title[i] >= 0x0100u) {
+                hasNonLatin = true;
+                break;
+            }
+        }
+        if (hasNonLatin) {
+            char ascii[24]{};
+            std::snprintf(ascii, sizeof(ascii), "Save Slot %d (CJK)", slot + 1);
+            int i = 0;
+            for (; ascii[i] != '\0' && i < 23; ++i) {
+                title[i] = static_cast<uint16_t>(static_cast<unsigned char>(ascii[i]));
+            }
+            title[i] = 0;
+        }
+        auto* date = reinterpret_cast<uint16_t*>(kSlotSaveDateBase + size_t(slot) * kSlotSaveDateStride);
+        for (int i = 0; i < 69 && date[i] != 0; ++i) {
+            if (date[i] >= 0x0100u) {
+                date[i] = static_cast<uint16_t>('?');
+            }
+        }
+    }
+}
 class RemixCoreLifecycle {
 public:
     RemixCoreLifecycle() {
         numos_world::install();
         worldmesh::registerEvents();
         texturehash::registerEvents();
+        static plugin::ThiscallEvent<plugin::AddressListMulti<
+            0x4971CC, GAME_10EN, plugin::H_CALL,
+            0x497298, GAME_10EN, plugin::H_CALL,
+            0x4A3DF2, GAME_10EN, plugin::H_CALL>,
+            plugin::PRIORITY_AFTER, plugin::ArgPickNone, void()> afterPopulateSlotInfo;
+        afterPopulateSlotInfo += [] { sanitizeSaveSlotsForVanillaFont(); };
         plugin::Events::initRwEvent += [] {
             nativeipl::install();
             vegetation_ipl::install();

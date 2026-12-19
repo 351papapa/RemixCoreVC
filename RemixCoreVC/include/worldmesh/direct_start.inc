@@ -6,17 +6,20 @@
     // retrying with its live state/resources. Consume that exception only once.
     if(frame<entry.directRetry && !(visible && entry.directPrewarmFailed))return false;
     // First visibility never overrides the frame's creation budget.
-    if((visible && builtThisFrame>=buildBudget) ||
-        (!visible && (prewarmedThisFrame>=prewarmBuildBudget || directPrewarmBytes>=64*1024*1024))) {
+    const int curBuildBudget = activeBuildBudget();
+    const int curPrewarmBudget = activePrewarmBudget();
+    const int maxDirectAttempts = (std::max)(curBuildBudget * 2, 64);
+    if((visible && (builtThisFrame>=curBuildBudget || directAttemptsThisFrame>=maxDirectAttempts || cacheReattachesThisFrame>=128)) ||
+        (!visible && (prewarmedThisFrame>=curPrewarmBudget || directPrewarmBytes>=64*1024*1024))) {
       if(visible){++directBudgetDeferrals;noteDirectFailure(activeEntity?activeEntity->m_nModelIndex:entry.model,early?2:1,unsigned(vcdirect::Failure::Budget));}
       return false;
     }
     if(visible) {
-      preparation.erase(geometry);++directVisibleAttempts;
+      preparation.erase(geometry);++directVisibleAttempts;++directAttemptsThisFrame;
 
     } else ++directPrewarmAttempts;
     entry.directPrewarmFailed=!visible;
-    if(visible)++builtThisFrame;else ++prewarmedThisFrame;
+    const uint64_t cacheHitsBefore = assetCacheHits;
     CpuTimer timer(cpuProfile?(visible?&directVisibleTicks:&directPrewarmTicks):nullptr);
     vcdirect::Failure result=vcdirect::Failure::Create;
     try { result=buildDirect(geometry,entry,cull,!visible); } catch(...) { ++failures; }
@@ -28,6 +31,13 @@
         result==vcdirect::Failure::Budget || result==vcdirect::Failure::Create;
       entry.directRetry=frame+(transient?1:300);entry.seen=frame;
       return false;
+    }
+    const bool wasCacheHit = assetCacheHits > cacheHitsBefore;
+    if (visible) {
+      if (wasCacheHit) ++cacheReattachesThisFrame;
+      else ++builtThisFrame;
+    } else if (!wasCacheHit) {
+      ++prewarmedThisFrame;
     }
     entry.directPrewarmFailed=false;
     entry.directPrewarmed=!visible;
@@ -97,7 +107,8 @@
     if(!nativePipelineSupported())return;
     seedPreparation();
     const auto initial=preparation.size();
-    for(size_t inspected=0;inspected<initial && inspected<64 && prewarmedThisFrame<prewarmBuildBudget &&
+    const int curPrewarmBudget = activePrewarmBudget();
+    for(size_t inspected=0;inspected<initial && inspected<64 && prewarmedThisFrame<curPrewarmBudget &&
         directPrewarmBytes<64*1024*1024;++inspected) {
       auto geometry=preparation.pop();if(!geometry)break;
       auto& entry=entries[geometry];
