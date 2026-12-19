@@ -97,6 +97,17 @@ Shot g_shot;
 Settings g_settings;
 enum class LightingRequest { None, Enable, Disable };
 std::atomic<LightingRequest> g_lightingRequest{LightingRequest::None};
+int g_cutsceneActivePublished = -1;
+
+void publishCutsceneActive(bool active) {
+    if (!g_remixInitialized || !g_remixInterface.SetGameValue)
+        return;
+    const int state = active ? 1 : 0;
+    if (state == g_cutsceneActivePublished)
+        return;
+    if (g_remixInterface.SetGameValue("__vc.cutscene.active", active ? "1" : "0") == REMIXAPI_ERROR_CODE_SUCCESS)
+        g_cutsceneActivePublished = state;
+}
 
 bool traceEnabled(const char* name) {
     char value[2]{};
@@ -411,6 +422,7 @@ void updateLighting(const Actor* subject, const Actor* partner, const CVector& c
 
 void update() {
     applyLightingRequest();
+    publishCutsceneActive(CCutsceneMgr::ms_running || TheCamera.m_bWideScreenOn);
     if (!g_settings.focus && !g_settings.lighting) {
         if (g_shot.active)
             clear();
@@ -567,13 +579,19 @@ void update() {
     updateLighting(subject, partner, position, forward, right, cut, now);
 }
 
+void shutdown() {
+    clear();
+    publishCutsceneActive(false);
+    g_cutsceneActivePublished = -1;
+}
+
 struct RegisterCutscenePhotography {
     RegisterCutscenePhotography() {
         if (plugin::GetGameVersion() != GAME_10EN)
             return;
         plugin::Events::initRwEvent += readSettings;
         plugin::Events::drawingEvent.before += update;
-        plugin::Events::shutdownRwEvent.before += clear;
+        plugin::Events::shutdownRwEvent.before += shutdown;
     }
 } g_register;
 }
