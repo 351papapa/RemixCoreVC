@@ -710,6 +710,7 @@ class WorldMesh {
           retained.GetStatus(&status)==REMIXAPI_ERROR_CODE_SUCCESS && status.epoch==epoch && !status.lastError;
       }
       retainedFault=!retainedReady;
+      if(retainedReady && recoveryFramesLeft<120)recoveryFramesLeft=120;
       catalog.startSession(retainedReady && retained.version==REMIXAPI_RETAINED_VERSION);
       compactVisibility={};
       if(compact && catalog.visibilityEnabled()) {
@@ -790,12 +791,13 @@ class WorldMesh {
         cutsceneStateKnown = true;
         lastCutsceneState = cutNow;
         lastAreaState = areaNow;
+        if (recoveryFramesLeft < 120) recoveryFramesLeft = 120;
       } else if (cutNow != lastCutsceneState || areaNow != lastAreaState) {
         lastCutsceneState = cutNow;
         lastAreaState = areaNow;
         if (recoveryFramesLeft < 90) recoveryFramesLeft = 90;
       }
-      if (recoveryFramesLeft > 0) --recoveryFramesLeft;
+      if (recoveryFramesLeft > 0 && ready && (mode != 3 || retainedReady)) --recoveryFramesLeft;
     }
     for(auto& done:capture.PollCompleted()) {
       auto it=entries.find(reinterpret_cast<GeometryVC*>(done.geometry));
