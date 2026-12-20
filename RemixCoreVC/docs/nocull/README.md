@@ -12,7 +12,7 @@ A culling/streaming fix for GTA: Vice City. It hooks entity visibility checks, r
 - **建筑射线遮挡**（`BuildingRayOcclusion`）：9 探针、300m 近圈保护、原生碰撞扫描代码保真
 - **宽视锥**（`WideFrustum`）：水平角度可配（默认 120°），不改相机 FOV
 - **FADE guard**：避免缺 LOD atomic 时渐隐渲染崩溃
-- 诊断日志 `GTAVC_NoCull_MVL.log`，配置位于 `VCRTXRemix\RemixCore.ini`
+- 诊断日志 `logs\NoCull.log`，配置位于 `VCRTXRemix\RemixCore.ini`
 
 ## Requirements
 
@@ -74,7 +74,7 @@ and model cooldowns are retained. This change does not fix or modify Remix Bridg
 queue synchronization; cutscene reproduction is required for in-game validation.
 
 `Enabled` 是全部 NoCull 运行时功能的总开关，关闭时所有包装器立即走原版路径，且在启动时阻止 `FlatWater360` 机器码补丁安装。其余参数为
-`RearRadius` / `ScanRadius` / `NearScanRadius`、`ExtraSectorScan`、`DisableOcclusionInRadius`、`Diagnostics`、`BuildingRayOcclusion`、`BuildingRayBudget(Ms)`、`BuildingNearKeepRadius`、`BuildingFrustumHorizontalDegrees`、`NativeFrontVisibility`、`ReflectionLodRadius`、`DistanceRing`、`InnerModelRadius`、`FlatWater360`、`StreamingRecovery`、`StreamingRecoveryCutscenes`、`CutsceneHdRadius`、`CutsceneLodRadius`、`AnimateOffscreenPeds`、`OffscreenPedAnimRadius`，以及 `[NoCull.GTAVC_NoCull_MVL] EnableLog`。日志总开关位于 `[Logging.GTAVC_NoCull_MVL]`。
+`RearRadius` / `ScanRadius` / `NearScanRadius`、`ExtraSectorScan`、`DisableOcclusionInRadius`、`Diagnostics`、`BuildingRayOcclusion`、`BuildingRayBudget(Ms)`、`BuildingNearKeepRadius`、`BuildingFrustumHorizontalDegrees`、`NativeFrontVisibility`、`ReflectionLodRadius`、`DistanceRing`、`InnerModelRadius`、`FlatWater360`、`StreamingRecovery`、`StreamingRecoveryCutscenes`、`CutsceneHdRadius`、`CutsceneLodRadius`、`AnimateOffscreenPeds`、`OffscreenPedAnimRadius`。日志总开关位于 `[PluginLogging.NoCull] EnableLog`。
 
 ## License
 

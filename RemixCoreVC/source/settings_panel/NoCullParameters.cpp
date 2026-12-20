@@ -16,8 +16,8 @@
 namespace vc_nocull_panel {
 namespace {
 constexpr const char* title = "视锥、LOD 与流送";
-constexpr const char* unavailable = "NoCull 模块未成功安装。请检查 GTAVC_NoCull_MVL.log。";
-constexpr const char* fileFailure = "无法读取或暂存全部 NoCull 设置，请检查 RemixCore.ini 的 GTAVC_NoCull_MVL 配置。";
+constexpr const char* unavailable = "NoCull 模块未成功安装。请检查 logs/NoCull.log。";
+constexpr const char* fileFailure = "无法读取或暂存全部 NoCull 设置，请检查 RemixCore.ini 的 NoCull 配置。";
 constexpr const char* parseFailure = "部分数值无效，当前进程已使用安全默认值；请重新调整该值后保存。";
 constexpr const char* masterHelp =
     "关闭后，视锥、LOD、扫描、流送、遮挡、角色动画和距离环都立即回退为原版路径。"
@@ -101,7 +101,7 @@ bool invalidValue = false;
 void initializeFields() {
     if (!fields.empty()) return;
     fields = {
-        makeBool("Culling","Enabled","启用 GTAVC NoCull MVL 全部功能","Enable all GTAVC NoCull MVL features",
+        makeBool("Culling","Enabled","启用 NoCull 反剔除全部功能","Enable all NoCull features",
                  masterHelp,"When off, frustum, LOD, scan, streaming, occlusion, animation and distance-ring paths immediately use native behavior. The separate FlatWater360 setting applies after restart.",
                  Group::Visibility,false,&state.enabled),
         makeBool("Culling","NativeFrontVisibility","使用原版前向可见性","Native front visibility",
@@ -362,11 +362,11 @@ void draw(const wchar_t* directory) {
     const bool zh = VcPanelUseChinese();
     ImGui::SeparatorText(zh ? title : "Frustum, LOD and streaming");
     if (!nocull::available()) {
-        ImGui::TextWrapped("%s", zh ? unavailable : "The NoCull module did not install. Check GTAVC_NoCull_MVL.log.");
+        ImGui::TextWrapped("%s", zh ? unavailable : "The NoCull module did not install. Check logs/NoCull.log.");
         return;
     }
 
-    const auto path = std::filesystem::path(directory) / L"VCRTXRemix" / L"GTAVC_NoCull_MVL.ini";
+    const auto path = std::filesystem::path(directory) / L"VCRTXRemix" / L"NoCull.ini";
     if (path != file) {
         file = path;
         reset();

@@ -73,7 +73,9 @@ inline bool migrateLegacyConfiguration(const std::filesystem::path& gameRoot) {
     const auto directory = gameRoot / L"VCRTXRemix";
     const auto target = directory / L"RemixCore.ini";
     constexpr wchar_t completionKey[] = L"LegacyMigrationVersion";
-    if (GetPrivateProfileIntW(L"RemixCore", completionKey, 0, target.c_str()) >= 1) return true;
+    constexpr int currentVersion = 2;
+    const int version = GetPrivateProfileIntW(L"RemixCore", completionKey, 0, target.c_str());
+    if (version >= currentVersion) return true;
 
     bool foundInput = false;
     std::vector<wchar_t> sections;
@@ -81,30 +83,40 @@ inline bool migrateLegacyConfiguration(const std::filesystem::path& gameRoot) {
         if (!readProfileList(target, nullptr, sections)) return false;
         for (const wchar_t* section = sections.data(); *section; section += std::wcslen(section) + 1) {
             std::wstring canonical;
-            if (_wcsnicmp(section, L"NoCull.", 7) == 0)
-                canonical = std::wstring(L"GTAVC_NoCull_MVL.") + (section + 7);
-            else if (_wcsnicmp(section, L"Logging.", 8) == 0)
-                canonical = std::wstring(L"PluginLogging.") + (section + 8);
-            else
+            if (_wcsnicmp(section, L"GTAVC_NoCull_MVL.", 17) == 0)
+                canonical = std::wstring(L"NoCull.") + (section + 17);
+            else if (_wcsicmp(section, L"PluginLogging.GTAVC_NoCull_MVL") == 0)
+                canonical = L"PluginLogging.NoCull";
+            else if (version < 1 && _wcsnicmp(section, L"Logging.", 8) == 0) {
+                const wchar_t* suffix = section + 8;
+                canonical = _wcsicmp(suffix, L"GTAVC_NoCull_MVL") == 0
+                    ? std::wstring(L"PluginLogging.NoCull")
+                    : std::wstring(L"PluginLogging.") + suffix;
+            } else
                 continue;
             foundInput = true;
             if (!migrateProfileSection(target, section, target, canonical.c_str())) return false;
         }
     }
 
-    for (const auto& item : sources) {
-        auto source = directory / item.name;
-        if (!legacyIniExists(source)) source = gameRoot / item.name;
-        if (!legacyIniExists(source)) continue;
-        foundInput = true;
-        if (!readProfileList(source, nullptr, sections)) return false;
-        for (const wchar_t* section = sections.data(); *section; section += std::wcslen(section) + 1) {
-            const auto canonical = std::wstring(item.prefix) + L"." + section;
-            if (!migrateProfileSection(source, section, target, canonical.c_str())) return false;
+    if (version < 1) {
+        for (const auto& item : sources) {
+            auto source = directory / item.name;
+            if (!legacyIniExists(source)) source = gameRoot / item.name;
+            if (!legacyIniExists(source)) continue;
+            foundInput = true;
+            if (!readProfileList(source, nullptr, sections)) return false;
+            for (const wchar_t* section = sections.data(); *section; section += std::wcslen(section) + 1) {
+                const std::wstring canonical =
+                    (_wcsicmp(item.prefix, L"PluginLogging") == 0 && _wcsicmp(section, L"GTAVC_NoCull_MVL") == 0)
+                        ? std::wstring(L"PluginLogging.NoCull")
+                        : std::wstring(item.prefix) + L"." + section;
+                if (!migrateProfileSection(source, section, target, canonical.c_str())) return false;
+            }
         }
     }
     return !foundInput || !legacyIniExists(target) ||
-        WritePrivateProfileStringW(L"RemixCore", completionKey, L"1", target.c_str());
+        WritePrivateProfileStringW(L"RemixCore", completionKey, L"2", target.c_str());
 }
 
 } // namespace coreini

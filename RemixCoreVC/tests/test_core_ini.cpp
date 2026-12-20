@@ -25,10 +25,11 @@ void testMigration(const std::filesystem::path& root) {
     const auto nocull = root / L"GTAVC_NoCull_MVL.ini";
     const auto lights = folder / L"RTXLights.ini";
     const auto vehicleLights = root / L"VehLights.ini";
-    writeValue(master, L"GTAVC_NoCull_MVL.Culling", L"RearRadius", L"123");
+    writeValue(master, L"NoCull.Culling", L"RearRadius", L"123");
     writeValue(master, L"PluginLogging.WaterLab", L"EnableLog", L"");
-    writeValue(master, L"NoCull.Culling", L"RearRadius", L"111");
-    writeValue(master, L"NoCull.Culling", L"SkylineLodRadius", L"222");
+    writeValue(master, L"GTAVC_NoCull_MVL.Culling", L"RearRadius", L"111");
+    writeValue(master, L"GTAVC_NoCull_MVL.Culling", L"SkylineLodRadius", L"222");
+    writeValue(master, L"PluginLogging.GTAVC_NoCull_MVL", L"EnableLog", L"0");
     writeValue(master, L"Logging.WaterLab", L"EnableLog", L"1");
     writeValue(master, L"Logging.DffCapture", L"EnableLog", L"0");
     writeValue(nocull, L"Culling", L"SkylineLodRadius", L"333");
@@ -38,21 +39,41 @@ void testMigration(const std::filesystem::path& root) {
     writeValue(vehicleLights, L"NativeLights", L"MaxPointsPerFrame", L"9");
 
     assert(coreini::migrateLegacyConfiguration(root));
-    assert(readValue(master, L"GTAVC_NoCull_MVL.Culling", L"RearRadius") == L"123");
-    assert(readValue(master, L"GTAVC_NoCull_MVL.Culling", L"SkylineLodRadius") == L"222");
-    assert(readValue(master, L"GTAVC_NoCull_MVL.Culling", L"BuildingRayBudget") == L"16");
+    assert(readValue(master, L"NoCull.Culling", L"RearRadius") == L"123");
+    assert(readValue(master, L"NoCull.Culling", L"SkylineLodRadius") == L"222");
+    assert(readValue(master, L"NoCull.Culling", L"BuildingRayBudget") == L"16");
+    assert(readValue(master, L"PluginLogging.NoCull", L"EnableLog") == L"0");
     assert(readValue(master, L"PluginLogging.WaterLab", L"EnableLog").empty());
     assert(readValue(master, L"PluginLogging.DffCapture", L"EnableLog") == L"0");
     assert(readValue(master, L"RTXLights.Lights", L"Color") == L"preferred");
     assert(coreini::readIntW(L"NativeLights", L"MaxPointsPerFrame", 0, vehicleLights.c_str()) == 9);
     assert(readValue(nocull, L"Culling", L"SkylineLodRadius") == L"333");
-    assert(readValue(master, L"RemixCore", L"LegacyMigrationVersion") == L"1");
+    assert(readValue(master, L"RemixCore", L"LegacyMigrationVersion") == L"2");
 
     writeValue(nocull, L"Culling", L"NewLegacyKey", L"1");
     writeValue(master, L"Logging.NewAlias", L"EnableLog", L"1");
+    writeValue(master, L"GTAVC_NoCull_MVL.Culling", L"PostV2Key", L"9");
     assert(coreini::migrateLegacyConfiguration(root));
-    assert(readValue(master, L"GTAVC_NoCull_MVL.Culling", L"NewLegacyKey") == L"(missing)");
+    assert(readValue(master, L"NoCull.Culling", L"NewLegacyKey") == L"(missing)");
+    assert(readValue(master, L"NoCull.Culling", L"PostV2Key") == L"(missing)");
     assert(readValue(master, L"PluginLogging.NewAlias", L"EnableLog") == L"(missing)");
+
+    // Existing v1 users upgrade [GTAVC_NoCull_MVL.*] -> [NoCull.*] without re-importing stale standalone files.
+    const auto v1Root = root / L"V1Upgrade";
+    const auto v1Cfg = v1Root / L"VCRTXRemix";
+    std::filesystem::create_directories(v1Cfg);
+    const auto v1Master = v1Cfg / L"RemixCore.ini";
+    writeValue(v1Master, L"RemixCore", L"LegacyMigrationVersion", L"1");
+    writeValue(v1Master, L"GTAVC_NoCull_MVL.Culling", L"RearRadius", L"450");
+    writeValue(v1Master, L"GTAVC_NoCull_MVL.Culling", L"InnerModelRadius", L"200");
+    writeValue(v1Master, L"PluginLogging.GTAVC_NoCull_MVL", L"EnableLog", L"0");
+    writeValue(v1Root / L"GTAVC_NoCull_MVL.ini", L"Culling", L"StaleStandaloneKey", L"999");
+    assert(coreini::migrateLegacyConfiguration(v1Root));
+    assert(readValue(v1Master, L"NoCull.Culling", L"RearRadius") == L"450");
+    assert(readValue(v1Master, L"NoCull.Culling", L"InnerModelRadius") == L"200");
+    assert(readValue(v1Master, L"PluginLogging.NoCull", L"EnableLog") == L"0");
+    assert(readValue(v1Master, L"NoCull.Culling", L"StaleStandaloneKey") == L"(missing)");
+    assert(readValue(v1Master, L"RemixCore", L"LegacyMigrationVersion") == L"2");
 
     const auto fresh = root / L"StandaloneUpgrade";
     std::filesystem::create_directory(fresh);

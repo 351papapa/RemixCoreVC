@@ -8,13 +8,14 @@
 #include <cstdio>
 #include <cstring>
 #include <cerrno>
+namespace nocull_log {
 inline bool PluginLogEnabled() {
   static const bool enabled=[] {
     wchar_t exe[MAX_PATH]{};
     DWORD n=GetModuleFileNameW(nullptr,exe,MAX_PATH);
     if(!n || n>=MAX_PATH)return true;
     const auto ini=vcconfig::path(std::filesystem::path(exe).parent_path(),L"PluginLogging.ini");
-    return nocull_ini::readIntW(L"GTAVC_NoCull_MVL",L"EnableLog",1,ini.c_str())!=0;
+    return nocull_ini::readIntW(L"NoCull",L"EnableLog",1,ini.c_str())!=0;
   }();
   return enabled;
 }
@@ -29,3 +30,4 @@ inline errno_t PluginLogWFopenS(FILE** file,const wchar_t* path,const wchar_t* m
   if(!PluginLogEnabled()){if(file)*file=nullptr;return EACCES;}
   return _wfopen_s(file,path,mode);
 }
+} // namespace nocull_log

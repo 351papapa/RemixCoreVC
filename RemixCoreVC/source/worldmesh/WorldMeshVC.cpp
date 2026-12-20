@@ -1957,7 +1957,7 @@ public:
     char sectorStats[2]{};
     const auto envSize=GetEnvironmentVariableA("VC_SECTOR_FEED_STATS",sectorStats,sizeof(sectorStats));
     sectorDiagnostics=envSize?envSize==1 && sectorStats[0]=='1':
-        GetPrivateProfileIntW(L"GTAVC_NoCull_MVL.Culling",L"SectorFeedDiagnostics",0,ini.c_str())==1;
+        worldmesh_ini::readIntW(L"Culling",L"SectorFeedDiagnostics",0,vcconfig::path(root,L"NoCull.ini").c_str())==1;
     std::error_code ec;std::filesystem::create_directories(root/L"logs",ec);
     char attributesOption[2]{};
     const auto attributesLength=GetEnvironmentVariableA("RTX_VC_API_LEGACY_VERTEX_ATTRIBUTES_V2",attributesOption,sizeof(attributesOption));

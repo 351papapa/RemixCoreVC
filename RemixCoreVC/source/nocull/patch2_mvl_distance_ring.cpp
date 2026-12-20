@@ -28,6 +28,7 @@
 #include <algorithm>
 #include <vector>
 #include "ConfigIni.h"
+#include "../../include/nocull/LogSwitch.h"
 #include "NativePairedLodPolicy.h"
 #include "OffscreenSectorFeed.h"
 #ifdef REMIXCORE_EMBEDDED
@@ -291,7 +292,7 @@ static std::string configPath() {
     char exe[MAX_PATH]{};
     DWORD n=GetModuleFileNameA(nullptr,exe,MAX_PATH);
     if (!n || n>=MAX_PATH) return {};
-    return vcconfig::path(std::filesystem::path(exe).parent_path(),L"GTAVC_NoCull_MVL.ini").string();
+    return vcconfig::path(std::filesystem::path(exe).parent_path(),L"NoCull.ini").string();
 }
 static float readRadius(const char* ini, const char* key, float fallback) {
     char b[64], *end;
@@ -2443,9 +2444,9 @@ static void installRuntime(HMODULE module) {
     nocullPerfBaseline=GetEnvironmentVariableW(L"REMIXCORE_NOCULL_PERF_BASELINE",perfBaseline,2)==1 && perfBaseline[0]==L'1';
     if(module)DisableThreadLibraryCalls(module);
     char path[MAX_PATH], msg[160];
-    strcpy_s(path, GameLogPath("GTAVC_NoCull_MVL.log"));
-    if(PluginLogEnabled()) logFile=CreateFileA(path,GENERIC_WRITE,FILE_SHARE_READ,NULL,CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL,NULL);
-    logText("NoCull MVL-compatible v21 experimental x86; nearby off-screen ped animation update plus culling/LOD recovery.\r\n");
+    strcpy_s(path, GameLogPath("NoCull.log"));
+    if(nocull_log::PluginLogEnabled()) logFile=CreateFileA(path,GENERIC_WRITE,FILE_SHARE_READ,NULL,CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL,NULL);
+    logText("NoCull v21 experimental x86; nearby off-screen ped animation update plus culling/LOD recovery.\r\n");
     const auto iniPath=configPath();
     const char* ini=iniPath.c_str();
     masterEnabled=nocull_ini::readIntA("Culling","Enabled",1,ini)!=0;

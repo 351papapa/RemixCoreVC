@@ -149,7 +149,7 @@ int wmain(int argc,wchar_t** argv) {
             {L"SkyBrightness.ini",L"SkyBrightness"}, {L"ParticleEffects.ini",L"ParticleEffects"},
             {L"ParticleAnchors.ini",L"ParticleAnchors"}, {L"WaterLab.ini",L"WaterLab"},
             {L"WaterWaves.ini",L"WaterWaves"}, {L"VegetationIPL.ini",L"VegetationIPL"},
-            {L"GTAVC_NoCull_MVL.ini",L"GTAVC_NoCull_MVL"}, {L"WorldMeshVC.ini",L"WorldMeshVC"},
+            {L"NoCull.ini",L"NoCull"}, {L"GTAVC_NoCull_MVL.ini",L"NoCull"}, {L"WorldMeshVC.ini",L"WorldMeshVC"},
             {L"DffCapture.ini",L"DffCapture"}, {L"PluginLogging.ini",L"PluginLogging"},
         };
         const auto fresh=dir/L"FreshInstallation", freshCfg=fresh/L"VCRTXRemix";
@@ -166,7 +166,7 @@ int wmain(int argc,wchar_t** argv) {
         const auto waterRoot=fresh/L"WaterWaves.ini", waterSub=freshCfg/L"WaterWaves.ini";
         const auto vegetation=freshCfg/L"VegetationIPL.ini", vegetationRoot=fresh/L"VegetationIPL.ini";
         const auto worldRoot=fresh/L"WorldMeshVC.ini", worldSub=freshCfg/L"WorldMeshVC.ini";
-        const auto noCull=fresh/L"GTAVC_NoCull_MVL.ini", capture=fresh/L"DffCapture.ini";
+        const auto noCull=fresh/L"NoCull.ini", capture=fresh/L"DffCapture.ini";
         const auto logging=freshCfg/L"PluginLogging.ini";
         const std::string staleWater="[Water]\nWalkDist=999\n", staleVegetation="[Settings]\nEnabled=off\n";
         save(waterRoot,staleWater);
@@ -229,7 +229,7 @@ int wmain(int argc,wchar_t** argv) {
         const auto expectedMaster=utf16(
             L"[WaterWaves.Water]\r\nWalkDist=90\r\n"
             L"[VegetationIPL.Settings]\r\nEnabled=on\r\n"
-            L"[GTAVC_NoCull_MVL.General]\r\nEnabled=1\r\n"
+            L"[NoCull.General]\r\nEnabled=1\r\n"
             L"[WorldMeshVC.WorldMesh]\r\nMode=2\r\n"
             L"[DffCapture.Settings]\r\nEnabled=0\r\n"
             L"[PluginLogging.noipl]\r\nEnableLog=0\r\n");
