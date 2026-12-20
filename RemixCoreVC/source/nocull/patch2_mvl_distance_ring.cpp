@@ -687,7 +687,7 @@ static CPool<CBuilding>* selectionPool;
 static std::vector<Selection> selections;
 static std::vector<CEntity*> suppressed;
 static char traceModel[32];
-static unsigned long long selectedCount, suppressedCount;
+static unsigned long long selectedCount, suppressedCount, outerSelectedCount;
 
 static bool activeOutsideCutscenes() {
     return masterEnabled && nativeFrontEnabled && ringEnabled && !nativeFrontDepth && Scene.m_pCamera &&
@@ -785,12 +785,174 @@ static void record(CBuilding* nearEntity, CBuilding* lod) {
     if (diagnostics) ++selectedCount;
 }
 
+static CBuilding* uniqueNearAnySimple(CBuilding* lod, const CSimpleModelInfo* related) {
+    const auto& pos = lod->pos;
+    if (!aerialWorldBounds(pos.x, pos.y)) return nullptr;
+    using nativePairedLod::pivotTolerance;
+    const int x0 = std::clamp(CWorld::GetSectorIndexX(pos.x - pivotTolerance), 0, NUMSECTORS_X - 1);
+    const int x1 = std::clamp(CWorld::GetSectorIndexX(pos.x + pivotTolerance), 0, NUMSECTORS_X - 1);
+    const int y0 = std::clamp(CWorld::GetSectorIndexY(pos.y - pivotTolerance), 0, NUMSECTORS_Y - 1);
+    const int y1 = std::clamp(CWorld::GetSectorIndexY(pos.y + pivotTolerance), 0, NUMSECTORS_Y - 1);
+    CBuilding* result = nullptr;
+    for (int y = y0; y <= y1; ++y) {
+        for (int x = x0; x <= x1; ++x) {
+            auto* sector = CWorld::GetSector(x, y);
+            CPtrList* const lists[] = {&sector->m_buildingList, &sector->m_buildingOverlapList};
+            for (auto* list : lists) {
+                for (auto* node = list->GetNode(); node; node = node->m_pPrev) {
+                    auto* nearEntity = static_cast<CBuilding*>(node->m_pVoid);
+                    if (nearEntity == result || nearEntity->m_nType != 1 || nearEntity->bIsBigBuilding ||
+                        nearEntity->m_nAreaCode != lod->m_nAreaCode ||
+                        reinterpret_cast<const CSimpleModelInfo*>(ringEntityModel(nearEntity)) != related ||
+                        !samePlacement(nearEntity, lod)) continue;
+                    if (result) return nullptr;
+                    result = nearEntity;
+                }
+            }
+        }
+    }
+    return result;
+}
+
+static CEntity** visibleEntityPtrs() {
+    // Open Limit Adjuster (VisibleEntityPtrs = unlimited) relocates CRenderer::ms_aVisibleEntityPtrs
+    // away from 0x7D54F8 and patches all 6 instruction operands (e.g. 0x4C9F80: 8B 34 AD <addr>).
+    if (*reinterpret_cast<const unsigned char*>(0x4C9F80) == 0x8B &&
+        *reinterpret_cast<const unsigned char*>(0x4C9F81) == 0x34 &&
+        *reinterpret_cast<const unsigned char*>(0x4C9F82) == 0xAD) {
+        if (auto** live = *reinterpret_cast<CEntity** const*>(0x4C9F83))
+            return live;
+    }
+    return CRenderer::ms_aVisibleEntityPtrs;
+}
+
+static bool inNativeVisibleList(const CEntity* entity) {
+    if (!entity || static_cast<unsigned short>(entity->m_nScanCode) != *reinterpret_cast<const unsigned short*>(0xA1098E))
+        return false;
+    const int count = CRenderer::ms_nNoOfVisibleEntities;
+    auto** const begin = visibleEntityPtrs();
+    if (!begin || count <= 0 || count > 16384) return false;
+    return std::find(begin, begin + count, entity) != begin + count;
+}
+
+static bool submittedInNativeScan(const CEntity* nearEntity, const CSimpleModelInfo* nearInfo) {
+    if (!nearEntity) return false;
+    if (inNativeVisibleList(nearEntity)) return true;
+    // Entities sent to CVisibilityPlugins::InsertEntityIntoSortedList (alpha-fading or drawLast)
+    // return VIS_INVISIBLE, leaving m_nScanCode == currentScan and bOffscreen (byte[0x55] & 4) == 0.
+    // Offscreen or COcclusion-culled entities return VIS_OFFSCREEN, setting bOffscreen == 1.
+    const unsigned short currentScan = *reinterpret_cast<const unsigned short*>(0xA1098E);
+    const auto* raw = reinterpret_cast<const unsigned char*>(nearEntity);
+    if (nearEntity->m_pRwObject && static_cast<unsigned short>(nearEntity->m_nScanCode) == currentScan &&
+        (raw[0x55] & 4u) == 0 && nearInfo) {
+        // raw[0x54] & 0x10 is CEntity::bDrawLast (flagsD bit 4 in VC 1.0 EN / reVC Entity.h).
+        if (nearInfo->m_nVisibility != 255 || nearInfo->m_nFlags.bDrawLast || (raw[0x54] & 0x10u) != 0)
+            return true;
+    }
+    return false;
+}
+
+static bool relatedSubmittedOrInnerNearby(const CBuilding* lod, const CSimpleModelInfo* related) {
+    if (!lod || !related) return false;
+    constexpr float matchRadius = 80.0f;
+    constexpr float matchRadiusSq = matchRadius * matchRadius;
+    const auto& pos = lod->pos;
+    // Fast check: was any nearby near-entity of the related model already submitted by ScanSectorPoly?
+    const int count = CRenderer::ms_nNoOfVisibleEntities;
+    auto** const begin = visibleEntityPtrs();
+    if (begin && count > 0 && count <= 16384) {
+        for (int i = 0; i < count; ++i) {
+            const CEntity* e = begin[i];
+            if (!e || e->m_nType != 1 || e->bIsBigBuilding ||
+                e->m_nAreaCode != lod->m_nAreaCode) continue;
+            if (reinterpret_cast<const CSimpleModelInfo*>(ringEntityModel(const_cast<CEntity*>(e))) != related)
+                continue;
+            const float dx = e->pos.x - pos.x, dy = e->pos.y - pos.y;
+            if (dx * dx + dy * dy <= matchRadiusSq) return true;
+        }
+    }
+    // Also check sectors around offset-pivot LODs for any matching near entity that either
+    // entered CVisibilityPlugins sorted list or lies inside ringRadius (so scanExtra will draw it).
+    if (!aerialWorldBounds(pos.x, pos.y)) return false;
+    const int x0 = std::clamp(CWorld::GetSectorIndexX(pos.x - matchRadius), 0, NUMSECTORS_X - 1);
+    const int x1 = std::clamp(CWorld::GetSectorIndexX(pos.x + matchRadius), 0, NUMSECTORS_X - 1);
+    const int y0 = std::clamp(CWorld::GetSectorIndexY(pos.y - matchRadius), 0, NUMSECTORS_Y - 1);
+    const int y1 = std::clamp(CWorld::GetSectorIndexY(pos.y + matchRadius), 0, NUMSECTORS_Y - 1);
+    for (int y = y0; y <= y1; ++y) {
+        for (int x = x0; x <= x1; ++x) {
+            auto* sector = CWorld::GetSector(x, y);
+            CPtrList* const lists[] = {&sector->m_buildingList, &sector->m_buildingOverlapList};
+            for (auto* list : lists) {
+                for (auto* node = list->GetNode(); node; node = node->m_pPrev) {
+                    auto* e = static_cast<CBuilding*>(node->m_pVoid);
+                    if (!e || e->m_nType != 1 || e->bIsBigBuilding ||
+                        e->m_nAreaCode != lod->m_nAreaCode || !e->bIsVisible || e->bRemoveFromWorld) continue;
+                    if (reinterpret_cast<const CSimpleModelInfo*>(ringEntityModel(e)) != related) continue;
+                    const float dx = e->pos.x - pos.x, dy = e->pos.y - pos.y;
+                    if (dx * dx + dy * dy > matchRadiusSq) continue;
+                    if (ringDistanceSq(e) <= ringRadiusSq || submittedInNativeScan(e, related)) return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+// Fill the mid-range culling gap (InnerModelRadius < d < min(GetNearDistance(), 300m)) across all 360 deg:
+// ScanSectorPoly only visits sectors overlapping the 2D frustum triangle (missing side-frustum-edge
+// buildings whose 3D bounding sphere pokes into the frustum, and culling COcclusion-occluded buildings),
+// while scanExtra only covers <= InnerModelRadius. Because ScanSectorPoly has already completed before
+// ScanBigBuildingList runs, checking whether the near HD building was actually submitted in Step 1
+// eliminates both rear dead-zones and side-frustum-edge / occlusion angle gaps with zero overlap.
+static bool outerOffscreenLod(CBuilding* lod) {
+    if (!activeOutsideCutscenes() || !lod || !lod->bIsBigBuilding || lod->m_nType != 1 ||
+        lod->m_nAreaCode != 0 || !lod->bIsVisible || lod->bRemoveFromWorld) return false;
+    const float nativeLodDist = *reinterpret_cast<const float*>(0x69022C);
+    if (!(ringNativeDistance(lod) < nativeLodDist)) return false;
+    const float innerMargin = ringRadius > 4.0f ? (ringRadius - 4.0f) : 0.0f;
+    const float lodRingSq = ringDistanceSq(lod);
+    if (lodRingSq <= innerMargin * innerMargin) return false;
+    if (!keepBigLod(lod) || !ringPairedLodEntity(lod)) return false;
+    auto* info = reinterpret_cast<CSimpleModelInfo*>(ringEntityModel(lod));
+    if (!info || !info->m_pLodModelInfo) return false;
+    if (auto* nearEntity = uniqueNearAnySimple(lod, info->m_pLodModelInfo)) {
+        if (!nearEntity->bIsVisible || nearEntity->bRemoveFromWorld) return false;
+        if (ringDistanceSq(nearEntity) <= ringRadiusSq) return false;
+        return !submittedInNativeScan(nearEntity, info->m_pLodModelInfo);
+    }
+    if (!(lodRingSq > ringRadiusSq)) return false;
+    return !relatedSubmittedOrInnerNearby(lod, info->m_pLodModelInfo);
+}
+
+static bool midRangeOffscreenCacheBypass(CEntity* lod) {
+    if (!activeOutsideCutscenes() || !lod || !lod->bIsBigBuilding || lod->m_nType != 1 ||
+        lod->m_nAreaCode != 0 || !lod->bIsVisible || lod->bRemoveFromWorld) return false;
+    const float nativeLodDist = *reinterpret_cast<const float*>(0x69022C);
+    const float maxDist = (std::max)(nativeLodDist + 20.0f, ringRadius + 20.0f);
+    if (!(entityDistanceSq(lod) <= maxDist * maxDist)) return false;
+    return ringPairedLodEntity(lod);
+}
+
+static void noteOuterSelected(const CBuilding* lod) {
+    if (diagnostics) ++outerSelectedCount;
+    if (traceModel[0] && lod) {
+        const auto* info = CModelInfo::GetModelInfo(lod->m_nModelIndex);
+        if (info && _stricmp(info->m_szName, traceModel) == 0) {
+            char line[200];
+            sprintf_s(line, "NATIVE_PAIRED_LOD_OUTER frame=%u lod=%d pos=(%.3f,%.3f,%.3f)\r\n",
+                      CTimer::m_FrameCounter, lod->m_nModelIndex,
+                      lod->pos.x, lod->pos.y, lod->pos.z);
+            logText(line);
+        }
+    }
+}
+
 static void finalizeNativeVisibleList() {
     if (selections.empty() || selectionFrame != CTimer::m_FrameCounter || !activeOutsideCutscenes()) return;
     auto* pool = CPools::ms_pBuildingPool;
     const int count = CRenderer::ms_nNoOfVisibleEntities;
-    if (!pool || pool != selectionPool || count <= 0 || static_cast<unsigned>(count) > visibleBudget) return;
-    auto** const begin = CRenderer::ms_aVisibleEntityPtrs;
+    auto** const begin = visibleEntityPtrs();
+    if (!pool || pool != selectionPool || !begin || count <= 0 || static_cast<unsigned>(count) > 8192u) return;
     auto** const end = begin + count;
     suppressed.clear();
     for (const auto& selection : selections) {
@@ -1144,7 +1306,8 @@ static bool outsideSharedDistance(void* entity) {
 static bool __cdecl bypassCachedVisibility(void* entity) {
     return installed && ((masterEnabled && fixedRangeVegetation(entity)) ||
         (outsideSharedDistance(entity) && ringMarkedVegetationEntity(entity)) ||
-        pairedReflectionLod::candidateLod(static_cast<CEntity*>(entity)));
+        pairedReflectionLod::candidateLod(static_cast<CEntity*>(entity)) ||
+        pairedReflectionLod::midRangeOffscreenCacheBypass(static_cast<CEntity*>(entity)));
 }
 
 // The retail big-building scan can reuse a previous visible result without calling SetupBig.
@@ -1358,7 +1521,10 @@ static int __cdecl bigSetupWrapper(void* ent) {
     const bool cutsceneHd = !fixedRange && cutsceneHdEntity(ent);
     auto* nearForLod = distantVegetation::installed && !vegetation && !cutsceneHd
         ? pairedReflectionLod::offscreenNear(static_cast<CBuilding*>(ent)) : nullptr;
-    const int setupVerdict = fixedRange ? ringNativeBig(ent) : ringSetupBig(ent, cutsceneHd, nearForLod != nullptr);
+    const bool outerOffscreenLod = distantVegetation::installed && !nearForLod && !vegetation && !cutsceneHd &&
+        pairedReflectionLod::outerOffscreenLod(static_cast<CBuilding*>(ent));
+    const int setupVerdict = fixedRange ? ringNativeBig(ent)
+        : ringSetupBig(ent, cutsceneHd, nearForLod != nullptr || outerOffscreenLod);
     const bool scopedOutdoorLod = useOutdoorVegetationNativeFrustum(ent);
     if (diagnostics && scopedOutdoorLod) {
         ++outdoorLodBigChecks;
@@ -1393,6 +1559,8 @@ static int __cdecl bigSetupWrapper(void* ent) {
         (recoverFreshInstance(ent, v) || recoverStartupLod(ent, v))) v = 1;
     if (nearForLod && setupVerdict == 1 && v == 1)
         pairedReflectionLod::record(nearForLod, static_cast<CBuilding*>(ent));
+    else if (outerOffscreenLod && setupVerdict == 1 && v == 1)
+        pairedReflectionLod::noteOuterSelected(static_cast<CBuilding*>(ent));
     diagnoseSkylineLod(ent,id,setupVerdict,v);
     diagnoseLodCandidate(ent, v, raw, entityDistanceSq(ent), fresh, v != raw);
     return v;
@@ -1829,7 +1997,7 @@ static bool scanFixedRangeNear(CBuilding* ent) {
     if (visibleBudgetReached()) return false;
     // Preserve the authored reach for in-frustum entities in sectors the stock
     // scan missed. Use the same scan code and native area and occlusion tests.
-    if (ent->m_nScanCode == *(const unsigned short*)0xA1098E) return true;
+    if (static_cast<unsigned short>(ent->m_nScanCode) == *(const unsigned short*)0xA1098E) return true;
     if (nativeFrontEnabled ? !nativeFrontEntity(ent)
                            : !((bool(__thiscall*)(void*))originalSimple)(ent)) return true;
     void* node[3] = {ent, nullptr, nullptr};
@@ -1965,8 +2133,9 @@ static void reportScan() {
     sprintf_s(b,"NATIVE_FRONT calls=%u depth=%u gameFov=%.2f\r\n",nativeFrontCalls,nativeFrontDepth,*(float*)0x696658);logText(b);
     sprintf_s(b,"RING active=%d radius=%.1f pairs=%u vegetationSkipped=%u inner=%u outerHDHidden=%u lodEvaluations=%u occlusionBypass=%d\r\n",ringEnabled,ringRadius,ringPairCount,ringVegetationPairs,ringInnerCount,ringOuterHidden,ringBigCount,skipOcclusion);
     logText(b);
-    sprintf_s(b, "NATIVE_PAIRED_LOD frame=%u selected=%llu replaced=%llu\r\n", scanFrames,
-        pairedReflectionLod::selectedCount, pairedReflectionLod::suppressedCount);
+    sprintf_s(b, "NATIVE_PAIRED_LOD frame=%u selected=%llu replaced=%llu outer=%llu\r\n", scanFrames,
+        pairedReflectionLod::selectedCount, pairedReflectionLod::suppressedCount,
+        pairedReflectionLod::outerSelectedCount);
     logText(b);
     sprintf_s(b,"SCAN frame=%u candidates=%u forced=%u occlusionBypass=%u verdicts[hidden,visible,offscreen,stream]=%u,%u,%u,%u maxVisible=%.1f maxRequest=%.1f list=%u capFrames=%u\r\n",
         scanFrames,scanCandidates,forcedVisibility,bypassedOcclusion,
