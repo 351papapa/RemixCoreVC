@@ -1585,6 +1585,74 @@ static void Flame_RenderPlate() {
     RwRenderStateSet(rwRENDERSTATECULLMODE, oCull);
 }
 
+// Load supplemental user/modder no-rain AABBs from VCRTXRemix\ExtraNoRainZones.txt
+// Supports two formats (comments: #, ;, //; optional cull/end keywords ignored):
+//   6 values : minX maxX minY maxY minZ maxZ   (commas or spaces; auto-ordered)
+//   10-11 vals (GTA VC cull.ipl): cx cy cz x1 y1 z1 x2 y2 z2 flags [wanted]  (included when flags & 8)
+struct ExtraNoRainBox {
+    float minX, maxX, minY, maxY, minZ, maxZ;
+};
+
+static bool ReadExtraNoRainZones(std::vector<ExtraNoRainBox>& out, ULONGLONG& outStamp) {
+    out.clear();
+    outStamp = 0;
+    const char* path = "VCRTXRemix\\ExtraNoRainZones.txt";
+    WIN32_FILE_ATTRIBUTE_DATA attr{};
+    if (!GetFileAttributesExA(path, GetFileExInfoStandard, &attr) ||
+        (attr.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+        return false;
+    }
+    const ULONGLONG mtime = (ULONGLONG(attr.ftLastWriteTime.dwHighDateTime) << 32) | attr.ftLastWriteTime.dwLowDateTime;
+    const ULONGLONG fsize = (ULONGLONG(attr.nFileSizeHigh) << 32) | attr.nFileSizeLow;
+    outStamp = mtime ^ (fsize * 1315423911ULL);
+
+    FILE* f = nullptr;
+    if (fopen_s(&f, path, "r") != 0 || !f) return false;
+    char buf[512];
+    while (fgets(buf, sizeof(buf), f)) {
+        char* p = buf;
+        while (*p == ' ' || *p == '\t') ++p;
+        if (*p == '\0' || *p == '\r' || *p == '\n' || *p == '#' || *p == ';') continue;
+        if (p[0] == '/' && p[1] == '/') continue;
+        // Strip inline comments and replace commas with spaces.
+        for (char* q = p; *q; ++q) {
+            if (*q == '#' || *q == ';' || (*q == '/' && q[1] == '/')) { *q = '\0'; break; }
+            if (*q == ',') *q = ' ';
+        }
+        double v[12]{};
+        int n = 0;
+        char* cur = p;
+        while (n < 12) {
+            while (*cur == ' ' || *cur == '\t') ++cur;
+            if (*cur == '\0' || *cur == '\r' || *cur == '\n') break;
+            char* endp = nullptr;
+            const double val = strtod(cur, &endp);
+            if (endp == cur || !std::isfinite(val)) { n = 0; break; }
+            v[n++] = val;
+            cur = endp;
+        }
+        float x0 = 0.0f, x1 = 0.0f, y0 = 0.0f, y1 = 0.0f, z0 = 0.0f, z1 = 0.0f;
+        if (n == 6) {
+            x0 = float(std::min(v[0], v[1])); x1 = float(std::max(v[0], v[1]));
+            y0 = float(std::min(v[2], v[3])); y1 = float(std::max(v[2], v[3]));
+            z0 = float(std::min(v[4], v[5])); z1 = float(std::max(v[4], v[5]));
+        } else if (n == 10 || n == 11) {
+            const int flags = int(v[9]);
+            if (!(flags & 8)) continue;
+            x0 = float(std::min(v[3], v[6])); x1 = float(std::max(v[3], v[6]));
+            y0 = float(std::min(v[4], v[7])); y1 = float(std::max(v[4], v[7]));
+            z0 = float(std::min(v[5], v[8])); z1 = float(std::max(v[5], v[8]));
+        } else {
+            continue;
+        }
+        if (x0 < x1 && y0 < y1 && z0 < z1) {
+            out.push_back({x0, x1, y0, y1, z0, z1});
+        }
+    }
+    fclose(f);
+    return true;
+}
+
 // VC 1.0 FindAttributesForCoors reads 16-byte attribute zones.
 // Read relocated operand addresses so compatible limit-adjuster table moves survive.
 static void PublishWetnessNoRainZones() {
@@ -1606,6 +1674,18 @@ static void PublishWetnessNoRainZones() {
     const Zone* zones = *reinterpret_cast<const Zone* const*>(zoneCode + 3);
     if (count < 0 || count > 4096 || !zones) return;
 
+    // Check supplemental file mtime cheaply so edits hot-reload without periodic CPU spikes.
+    ULONGLONG curExtraStamp = 0;
+    {
+        WIN32_FILE_ATTRIBUTE_DATA attr{};
+        if (GetFileAttributesExA("VCRTXRemix\\ExtraNoRainZones.txt", GetFileExInfoStandard, &attr) &&
+            !(attr.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+            const ULONGLONG mtime = (ULONGLONG(attr.ftLastWriteTime.dwHighDateTime) << 32) | attr.ftLastWriteTime.dwLowDateTime;
+            const ULONGLONG fsize = (ULONGLONG(attr.nFileSizeHigh) << 32) | attr.nFileSizeLow;
+            curExtraStamp = mtime ^ (fsize * 1315423911ULL);
+        }
+    }
+
     // The zone table is static for a map and its address only changes when the
     // game reloads the table. Rebuilding a 565-row wire string every second was
     // a periodic CPU and allocator spike, especially visible while rain was
@@ -1613,29 +1693,47 @@ static void PublishWetnessNoRainZones() {
     // already published value.
     static const Zone* lastZones = nullptr;
     static int lastCount = -1;
+    static ULONGLONG lastExtraStamp = ~0ULL;
     static DWORD lastScan = 0;
-    if (zones == lastZones && count == lastCount && DWORD(now - lastScan) < 15000)
+    if (zones == lastZones && count == lastCount && curExtraStamp == lastExtraStamp && DWORD(now - lastScan) < 15000)
         return;
     lastZones = zones;
     lastCount = count;
+    lastExtraStamp = curExtraStamp;
     lastScan = now;
-    unsigned int included = 0;
+
+    unsigned int gameIncluded = 0;
+    unsigned int extraIncluded = 0;
     std::string records;
-    for (int i = 0; i < count; ++i) {
+    for (int i = 0; i < count && (gameIncluded + extraIncluded) < 4096; ++i) {
         const auto& z = zones[i];
         if (!(z.flags & 8) || z.minX >= z.maxX || z.minY >= z.maxY || z.minZ >= z.maxZ) continue;
         char line[128];
         sprintf_s(line, " %d %d %d %d %d %d", z.minX, z.maxX, z.minY, z.maxY, z.minZ, z.maxZ);
         records += line;
-        ++included;
+        ++gameIncluded;
     }
+
+    std::vector<ExtraNoRainBox> extraBoxes;
+    ULONGLONG parsedStamp = 0;
+    if (ReadExtraNoRainZones(extraBoxes, parsedStamp)) {
+        for (const auto& b : extraBoxes) {
+            if ((gameIncluded + extraIncluded) >= 4096) break;
+            char line[160];
+            sprintf_s(line, " %.3f %.3f %.3f %.3f %.3f %.3f", b.minX, b.maxX, b.minY, b.maxY, b.minZ, b.maxZ);
+            records += line;
+            ++extraIncluded;
+        }
+    }
+
+    const unsigned int included = gameIncluded + extraIncluded;
     const std::string wire = "1 " + std::to_string(included) + records;
     static RemixQueuedFrameState s_norainChannel;
     if (wire != lastSent && vehremix::s_iface.SetGameValue &&
         vehremix::ApiSucceeded(s_norainChannel.Send(vehremix::s_iface, "__wetness.norain_zones_v1", wire.c_str(), "__vc.queuedGameValues.version"))) {
         lastSent = wire;
-        char message[128];
-        sprintf_s(message, "[VehLightsRTX] Published %u wetness no-rain zones\n", included);
+        char message[160];
+        sprintf_s(message, "[VehLightsRTX] Published %u wetness no-rain zones (%u game + %u extra)\n", included, gameIncluded, extraIncluded);
         OutputDebugStringA(message);
         if (FILE* log = modulelog::open<modulelog::Environment>("WetnessZones.log", "a")) {
             fputs(message, log);

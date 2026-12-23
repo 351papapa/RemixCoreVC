@@ -18,7 +18,7 @@
     </ClCompile>
     <ClCompile Include="source\core\host_lifecycle.cpp" />
     <ClCompile Include="source\rendering\AirtrainContrails.cpp" />
-    <ClCompile Include="source\rendering\CutscenePhotography.cpp;source\rendering\NoCutsceneShadow.cpp;source\rendering\RtxUiInjection.cpp;source\rendering\ScreenBars.cpp" />
+    <ClCompile Include="source\rendering\CutscenePhotography.cpp;source\rendering\NoCutsceneShadow.cpp;source\rendering\RtxUiInjection.cpp;source\rendering\ScopeViewfinderFix.cpp;source\rendering\ScreenBars.cpp" />
     <ClCompile Include="source\ipl\NoIplPolicy.cpp;source\ipl\NoIplCatalog.cpp;source\ipl\NoIplConfig.cpp;source\ipl\NativeIplFilter.cpp;source\ipl\NativeIplLive.cpp;source\ipl\NativeIplResources.cpp" />
     <ClCompile Include="source\settings_panel\NoIplParameters.cpp">
       <PreprocessorDefinitions>NOMINMAX;UNICODE;_UNICODE;WIN32_LEAN_AND_MEAN;_WIN32_WINNT=0x0A00;%(PreprocessorDefinitions)</PreprocessorDefinitions>
